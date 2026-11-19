@@ -17,6 +17,7 @@ from ccx.claude import spawn
 from ccx.codex.daemon.daemon import CodexDaemon
 from ccx.ops.creation_steps import prepare_worker
 from ccx.errors import SessionUnavailable
+from ccx.store import paths
 from ccx.store.root import CreationConflict, CreationIndeterminate, NativeActionDenied, StorageIntegrityError, require_ccx_active
 from ccx.store.store import CreationReservation, converted_binding_digest
 from test_generation_store import A, B, C, fixture_root, put, short_root as short_root
@@ -44,10 +45,16 @@ def offline(tmp_path, monkeypatch):
 
 
 def _converted(store, cwd: Path, worker_id: str, engine: str, *,
-               imported_from=None, forked_from=None, spawned_by=None):
+               imported_from=None, forked_from=None, spawned_by=None,
+               native_sid_matches_worker=False):
     """Test-only staged triplet: no provider submission or original ACK."""
     initial = prepare_worker(store, engine=engine, cwd=str(cwd), worker_id=worker_id)
     record = dict(initial.record)
+    if engine == "claude" and native_sid_matches_worker:
+        # Converted legacy workers may retain a native Claude session whose
+        # UUID is also the CCX worker UUID (new workers mint distinct IDs).
+        record["native"] = {**record["native"], "sessionId": worker_id}
+        record["transcript"] = str(paths.transcript_path_for(str(cwd), worker_id))
     if imported_from is not None:
         # An actual historical import's native session is the resumed session.
         imported_from = {**imported_from, "sessionId": record["native"]["sessionId"]}
@@ -131,6 +138,56 @@ def test_converted_claude_import_and_fork_read_same_original_sid_without_recopy(
         transcript.write_text('{"type":"user"}\n')
         assert spawn._verified_full_uuid_host_start(row["workerId"]) == row["workerId"]
     assert offline.import_native_owner(parent["native"]["sessionId"])["worker_id"] == A
+
+
+def test_converted_claude_fork_source_may_share_worker_and_native_session_id(
+    offline, tmp_path, monkeypatch,
+):
+    native_home = tmp_path / "claude-home"
+    native_home.mkdir(mode=0o700)
+    monkeypatch.setattr(paths, "CLAUDE_HOME", native_home)
+    source, _ = _converted(
+        offline, tmp_path, A, "claude", native_sid_matches_worker=True,
+    )
+    assert source["native"]["sessionId"] == source["workerId"] == A
+    original = Path(source["transcript"])
+    original.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (native_home / "projects").chmod(0o700)
+    original.parent.chmod(0o700)
+    original.write_text("\n".join(json.dumps(row) for row in (
+        {"type": "user", "uuid": "u1", "sessionId": A,
+         "message": {"content": "hello"}},
+        {"type": "assistant", "uuid": "a1", "sessionId": A,
+         "message": {"content": [{"type": "text", "text": "done"}],
+                     "stop_reason": "end_turn"}},
+    )) + "\n")
+    original.chmod(0o600)
+
+    planned = forking.plan(A)
+    assert planned["fork_anchor"]["sourceWorkerId"] == A
+    assert planned["fork_anchor"]["sourceNativeSessionId"] == A
+    assert planned["fork_anchor"]["resumeAt"] == "a1"
+    before = offline.record(A)
+    with pytest.raises(CreationIndeterminate, match="fork settings changed"):
+        prepare_worker(
+            offline, engine="claude", cwd=planned["cwd"], worker_id=A,
+            fork_anchor=planned["fork_anchor"], **planned["launch"],
+        )
+    assert offline.record(A) == before  # a child cannot reuse its source ID
+    child = prepare_worker(
+        offline, engine="claude", cwd=planned["cwd"], worker_id=C,
+        fork_anchor=planned["fork_anchor"], **planned["launch"],
+    )
+    assert child.created is True
+    assert child.record["forkAnchor"] == planned["fork_anchor"]
+    assert len({A, C, child.record["native"]["sessionId"]}) == 3
+    assert offline.record(A) == before  # planning and preparation never revive source
+    again = prepare_worker(
+        offline, engine="claude", cwd=planned["cwd"], worker_id=C,
+        fork_anchor=planned["fork_anchor"], **planned["launch"],
+    )
+    assert again.created is False
+    assert again.record["native"]["sessionId"] == child.record["native"]["sessionId"]
 
 
 def test_converted_claim_immutable_cannot_create_or_fake_submission(offline, tmp_path):

@@ -238,7 +238,9 @@ def prepare_worker(
                             "resumeAt", "transcript", "cwd", "createArgs", "seed",
                             "overrides", "forkedAtMs"}
                 or anchor.get("engine") != "claude"
-                or source_id in {chosen, source_sid} or source_sid == chosen
+                # Converted Claude workers may use their worker UUID as the
+                # original native SID. Only the fork child's ID must differ.
+                or chosen in {source_id, source_sid}
                 or anchor.get("cwd") != directory or anchor.get("createArgs") != args
                 or not isinstance(anchor.get("resumeAt"), str)
                 or not 0 < len(anchor["resumeAt"]) <= 256
