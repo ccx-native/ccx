@@ -861,7 +861,7 @@ def test_unsettled_original_refuses_immediate_strict_send_without_pending_receip
         # effect/semantic receipt would remain pending and refuse the fork.
         record = store.record(worker_id)
         forking._settled(record)
-        forking._no_pending_effects(store.resolve(worker_id), record)
+        forking._no_pending_effects(store, store.resolve(worker_id), record)
 
         # Give the disposable fake's transcript a complete native UUID-bound
         # assistant row, then drive the real fork CLI and native copy/PTY fake.

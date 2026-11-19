@@ -321,7 +321,50 @@ def _settled(record: dict) -> None:
         raise SessionUnavailable("Source worker has no verified conversation; inspect it before forking")
 
 
-def _no_pending_effects(owner, record: dict) -> None:
+def _superseded_claude_preparation(store, owner, record: dict, row: dict) -> bool:
+    """An unowned, replay-fenced send predating a completed managed turn.
+
+    This does not resolve the delivery: its original outcome remains unknown
+    and its submitted native intent remains impossible to replay. It only
+    establishes that the old preparation is not current source activity.
+    Owned/possibly written deliveries are never covered by this exception.
+    """
+    if (row.get("state") != "prepared" or row.get("route") is not None
+            or row.get("placement") is not None or row.get("turnRef") is not None
+            or row.get("targetTurnRef") is not None
+            or row.get("ownedAtMs") is not None or row.get("acceptedAtMs") is not None
+            or row.get("maybeWritten") is not False or row.get("attempts") != 0
+            or row.get("evidence") is not None or row.get("evidenceUuid") is not None
+            or row.get("evidenceOffset") is not None
+            or row.get("evidenceStatus") is not None):
+        return False
+    last = record.get("lastSettledTurn") or {}
+    settled_at = last.get("settledAtMs")
+    created_at, updated_at = row.get("createdAtMs"), row.get("updatedAtMs")
+    if (last.get("outcome") != "completed"
+            or not isinstance(last.get("turnRef"), str)
+            or not last["turnRef"].startswith("ccx-turn:claude:v1:")
+            or type(last.get("turn")) is not int or last["turn"] <= 0
+            or type(settled_at) is not int
+            or record.get("lastSettledAt") != settled_at
+            or type(created_at) is not int or type(updated_at) is not int
+            or not 0 < created_at <= updated_at < settled_at):
+        return False
+    from ccx.claude.delivery import spec_digest
+    effect = store.read_receipt(owner.worker, "claude-delivery", row["deliveryId"])
+    return (isinstance(effect, dict)
+            and effect.get("state") == "submitted-unknown"
+            and effect.get("dispatchPermitSha256") is None
+            and effect.get("action") == "send"
+            and effect.get("family") == "claude-delivery"
+            and effect.get("workerId") == owner.worker_id
+            and effect.get("engine") == "claude"
+            and effect.get("generation") == store.generation
+            and effect.get("operationId") == row["deliveryId"]
+            and effect.get("intentSha256") == spec_digest(row))
+
+
+def _no_pending_effects(store, owner, record: dict) -> None:
     """Existing original semantic receipts/compact journal, no new tracker."""
     if owner.engine == "claude":
         from ccx.claude.delivery import iter_receipts
@@ -334,8 +377,12 @@ def _no_pending_effects(owner, record: dict) -> None:
     # An accepted receipt's settlement is optional observation metadata (steer
     # and unobserved async sends never get one); the native settled point
     # below is the authority for accepted work, so only admission refuses.
-    if any(row["state"] in {"prepared", "owned", "submitted"}
-           for row in iter_receipts(owner.worker)):
+    for row in iter_receipts(owner.worker):
+        if row["state"] not in {"prepared", "owned", "submitted"}:
+            continue
+        if (owner.engine == "claude"
+                and _superseded_claude_preparation(store, owner, record, row)):
+            continue
         raise _conflict(record, "source_busy", "source has a pending original send")
 
 
@@ -578,7 +625,7 @@ def plan(target: str, *, worker_id: str | None = None,
     record = store.record(owner.worker)
     _settled(record)
     store.authorize_native_action(owner.worker, "send")  # original claim, no provider call
-    _no_pending_effects(owner, record)
+    _no_pending_effects(store, owner, record)
     if owner.engine == "claude":
         point = _claude_point(store, owner, record, deadline)
     else:
@@ -593,7 +640,7 @@ def plan(target: str, *, worker_id: str | None = None,
     # native point itself is immutable, even if later activity starts.
     current = store.record(owner.worker)
     _settled(current)
-    _no_pending_effects(owner, current)
+    _no_pending_effects(store, owner, current)
     if (current.get("recordRevision") != record.get("recordRevision")
             or current.get("native") != record.get("native")):
         raise _conflict(record, "source_busy", "source changed while planning its fork")

@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 
 from ccx.codex import runtime as codex_runtime
+from ccx.claude import delivery as claude_delivery
 from ccx import constants
 from ccx.ops import forking
 from ccx.store import paths
@@ -14,7 +15,8 @@ from ccx.rpc import rpc
 from ccx.errors import OperationConflict, SessionUnavailable
 from ccx.ops.creation_steps import prepare_worker, activate_prepared_worker
 from ccx.store.identity import InvalidTarget, UnknownWorker
-from ccx.store.root import CreationIndeterminate, NativeActionDenied, require_ccx_active
+from ccx.store.root import (CreationIndeterminate, NativeActionDenied,
+                            NativeEffectIndeterminate, require_ccx_active)
 from ccx.store.store import fingerprint_v2
 from test_generation_store import A, B, C, short_root as short_root
 
@@ -192,6 +194,118 @@ def test_f1a_owned_native_sources_settled_settings_and_preclaim_refusals(
     store.mutate_record(C, patches={"lifecycle.state": "idle"})
     with pytest.raises(NativeActionDenied):
         forking.plan(C)
+
+
+@pytest.mark.parametrize("source_state", ["idle", "idle-killed", "dead"])
+def test_fork_ignores_only_historical_unowned_replay_fenced_claude_send(
+    sources, monkeypatch, source_state,
+):
+    store, original, _observed = sources
+    delivery_id = str(uuid4())
+    old_time = 1_700_000_000_000
+    with monkeypatch.context() as patch:
+        patch.setattr(claude_delivery, "now_ms", lambda: old_time)
+        prepared, fresh = claude_delivery.prepare(
+            A, delivery_id, "an uncertain historical message", mode="new_turn_only",
+        )
+    assert fresh and prepared["state"] == "prepared"
+    intent = store.begin_native_intent(
+        A, action="send", family="claude-delivery", operation_id=delivery_id,
+        intent_sha256=claude_delivery.spec_digest(prepared),
+    )
+    # The native dispatch may have reached an earlier host; there is no ACK
+    # and no semantic ownership. Its original ID is durably non-replayable.
+    store.dispatch_native_intent_once(intent, bounded_submit=lambda _budget: {"ok": False})
+    assert store.read_receipt(A, "claude-delivery", delivery_id)["state"] == "submitted-unknown"
+
+    # Incomplete or pre-existing history is NOT proof that the old send is
+    # quiescent. A later host-owned completed turn changes that conclusion.
+    with pytest.raises(OperationConflict, match="pending original send"):
+        forking.plan(A)
+    store.mutate_record(A, patches={
+        "lifecycle.state": source_state,
+        "lastSettledAt": old_time + 1000,
+        "lastSettledTurn": {
+            "turnRef": "ccx-turn:claude:v1:verified-later-turn",
+            "turn": 1, "outcome": "completed", "settledAtMs": old_time + 1000,
+        },
+    })
+    original_bytes = original.read_bytes()
+    source_before = store.record(A)
+    planned = forking.plan(A)
+    assert planned["fork_anchor"]["resumeAt"] == "a1"
+    assert original.read_bytes() == original_bytes
+    assert store.record(A) == source_before  # no source revival or mutations
+    assert claude_delivery.read_receipt(A, delivery_id) == prepared
+    assert store.read_receipt(A, "claude-delivery", delivery_id)["state"] == "submitted-unknown"
+    with pytest.raises(NativeEffectIndeterminate, match="submitted native operation has unknown result"):
+        store.begin_native_intent(
+            A, action="send", family="claude-delivery", operation_id=delivery_id,
+            intent_sha256=claude_delivery.spec_digest(prepared),
+        )
+
+    # A post-turn retry of the semantic receipt or a newly owned send no longer
+    # qualifies for the historical-preparation exception.
+    with monkeypatch.context() as patch:
+        patch.setattr(claude_delivery, "now_ms", lambda: old_time + 1500)
+        claude_delivery.mark_retryable_refusal(
+            A, delivery_id, code="busy", message="retry later",
+        )
+    with pytest.raises(OperationConflict, match="pending original send"):
+        forking.plan(A)
+    claude_delivery.mark_owned(A, delivery_id, route="new_turn")
+    with pytest.raises(OperationConflict, match="pending original send"):
+        forking.plan(A)
+
+
+def test_fork_never_ignores_a_retryable_prepared_claude_send(sources, monkeypatch):
+    store, _original, _observed = sources
+    token = str(uuid4())
+    with monkeypatch.context() as patch:
+        patch.setattr(claude_delivery, "now_ms", lambda: 1_700_000_000_000)
+        prepared, _ = claude_delivery.prepare(
+            A, token, "prepared but not submitted", mode="new_turn_only",
+        )
+    store.mutate_record(A, patches={
+        "lastSettledAt": 1_700_000_000_100,
+        "lastSettledTurn": {
+            "turnRef": "ccx-turn:claude:v1:later-completion",
+            "turn": 1, "outcome": "completed", "settledAtMs": 1_700_000_000_100,
+        },
+    })
+    with pytest.raises(OperationConflict, match="pending original send"):
+        forking.plan(A)
+    store.begin_native_intent(
+        A, action="send", family="claude-delivery", operation_id=token,
+        intent_sha256=claude_delivery.spec_digest(prepared),
+    )
+    # The original permit still authorizes exactly one submission, so its
+    # existence cannot be mistaken for the already-submitted replay fence.
+    assert store.read_receipt(A, "claude-delivery", token)["state"] == "prepared"
+    with pytest.raises(OperationConflict, match="pending original send"):
+        forking.plan(A)
+
+
+def test_fork_historical_prepared_does_not_hide_concurrent_new_send(sources, monkeypatch):
+    store, _original, _observed = sources
+    store.mutate_record(A, patches={
+        "lastSettledAt": 1_700_000_000_100,
+        "lastSettledTurn": {
+            "turnRef": "ccx-turn:claude:v1:last-completed",
+            "turn": 1, "outcome": "completed", "settledAtMs": 1_700_000_000_100,
+        },
+    })
+    original_point = forking._claude_point
+
+    def concurrent_delivery(*args):
+        point = original_point(*args)
+        claude_delivery.prepare(A, str(uuid4()), "new pending send", mode="new_turn_only")
+        return point
+
+    with monkeypatch.context() as patch:
+        patch.setattr(forking, "_claude_point", concurrent_delivery)
+        with pytest.raises(OperationConflict, match="pending original send"):
+            forking.plan(A)
 
 
 def _publish_frozen_child(store, selected, child_id=C, native_sid=None):
