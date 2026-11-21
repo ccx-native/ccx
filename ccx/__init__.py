@@ -2,88 +2,193 @@
 
 from __future__ import annotations
 
-from .client import CcxClient
-from ccx.codex.client import CodexClient
-from ccx.codex.types import (
-    CodexApprovalResult,
-    CodexCompactResult,
-    CodexContext,
-    CodexControlResult,
-    CodexReport,
-    CodexReconcileResult,
-    CodexResumeResult,
-    CodexSessionInfo,
-    CodexTelemetryPage,
-    CodexTurnResult,
-    CodexUsage,
-    CodexWaitResult,
-)
-from .errors import (
-    BudgetStopped,
-    CapabilityUnsupported,
-    CompactFailed,
-    CreatePartialFailure,
-    CompactIndeterminate,
-    CcxError,
-    CursorInvalidated,
-    DeliveryRejected,
-    InvalidRequest,
-    AmbiguousWorker,
-    OperationConflict,
-    OperationTimeout,
-    ProviderProtocolError,
-    PayloadTooLarge,
-    SessionNotFound,
-    SessionUnavailable,
-    SessionWaiting,
-    SpawnFailed,
-    SteerIndeterminate,
-    SendIndeterminate,
-    TurnIncomplete,
-    WorkerApiError,
-    WorkerApiPermanent,
-    WorkerApiTransient,
-    WorkerRateLimited,
-    ControllerError,
-    ControllerLaunchRequired,
-    ControllerOperationIndeterminate,
-    ControllerReplayMismatch,
-    ControllerLiveStateLost,
-)
-from .types import (
-    ClaudeContext,
-    ClaudeTask,
-    CompactOperationResult,
-    CompactResult,
-    Event,
-    ModelCatalog,
-    ModelInfo,
-    PendingInput,
-    Question,
-    Report,
-    SemanticDeliveryResult,
-    SendResult,
-    SessionInfo,
-    SessionStatus,
-    SteerResult,
-    Usage,
-    WaitResult,
-)
-from ccx.ops.steer_ops import SteerJournalBusy
-from .workers import WorkerClient, evaluate_quota
-from ccx.ops.creation import new_worker_id
-from ccx.store.discovery import resolve_worker
-from ccx.notify.client import ParentNotificationClient
-from ccx.controllers.controller import (
-    ControllerInput,
-    Task,
-    TaskFuture,
-    TaskOutput,
-    controller,
-    current,
-    task,
-    task_output,
-)
+import importlib
+from typing import TYPE_CHECKING, Any
+
+# Public names load on first use. Claude runs `ccx hooks-relay` synchronously
+# on every hook, and importing the clients here cost it about 80 ms each time.
+_LAZY = {
+    "CcxClient": "ccx.client",
+    "CodexClient": "ccx.codex.client",
+    "CodexApprovalResult": "ccx.codex.types",
+    "CodexCompactResult": "ccx.codex.types",
+    "CodexContext": "ccx.codex.types",
+    "CodexControlResult": "ccx.codex.types",
+    "CodexReport": "ccx.codex.types",
+    "CodexReconcileResult": "ccx.codex.types",
+    "CodexResumeResult": "ccx.codex.types",
+    "CodexSessionInfo": "ccx.codex.types",
+    "CodexTelemetryPage": "ccx.codex.types",
+    "CodexTurnResult": "ccx.codex.types",
+    "CodexUsage": "ccx.codex.types",
+    "CodexWaitResult": "ccx.codex.types",
+    "BudgetStopped": "ccx.errors",
+    "CapabilityUnsupported": "ccx.errors",
+    "CompactFailed": "ccx.errors",
+    "CreatePartialFailure": "ccx.errors",
+    "CompactIndeterminate": "ccx.errors",
+    "CcxError": "ccx.errors",
+    "CursorInvalidated": "ccx.errors",
+    "DeliveryRejected": "ccx.errors",
+    "InvalidRequest": "ccx.errors",
+    "AmbiguousWorker": "ccx.errors",
+    "OperationConflict": "ccx.errors",
+    "OperationTimeout": "ccx.errors",
+    "ProviderProtocolError": "ccx.errors",
+    "PayloadTooLarge": "ccx.errors",
+    "SessionNotFound": "ccx.errors",
+    "SessionUnavailable": "ccx.errors",
+    "SessionWaiting": "ccx.errors",
+    "SpawnFailed": "ccx.errors",
+    "SteerIndeterminate": "ccx.errors",
+    "SendIndeterminate": "ccx.errors",
+    "TurnIncomplete": "ccx.errors",
+    "WorkerApiError": "ccx.errors",
+    "WorkerApiPermanent": "ccx.errors",
+    "WorkerApiTransient": "ccx.errors",
+    "WorkerRateLimited": "ccx.errors",
+    "ControllerError": "ccx.errors",
+    "ControllerLaunchRequired": "ccx.errors",
+    "ControllerOperationIndeterminate": "ccx.errors",
+    "ControllerReplayMismatch": "ccx.errors",
+    "ControllerLiveStateLost": "ccx.errors",
+    "ClaudeContext": "ccx.types",
+    "ClaudeTask": "ccx.types",
+    "CompactOperationResult": "ccx.types",
+    "CompactResult": "ccx.types",
+    "Event": "ccx.types",
+    "ModelCatalog": "ccx.types",
+    "ModelInfo": "ccx.types",
+    "PendingInput": "ccx.types",
+    "Question": "ccx.types",
+    "Report": "ccx.types",
+    "SemanticDeliveryResult": "ccx.types",
+    "SendResult": "ccx.types",
+    "SessionInfo": "ccx.types",
+    "SessionStatus": "ccx.types",
+    "SteerResult": "ccx.types",
+    "Usage": "ccx.types",
+    "WaitResult": "ccx.types",
+    "SteerJournalBusy": "ccx.ops.steer_ops",
+    "WorkerClient": "ccx.workers",
+    "evaluate_quota": "ccx.workers",
+    "new_worker_id": "ccx.ops.creation",
+    "resolve_worker": "ccx.store.discovery",
+    "ParentNotificationClient": "ccx.notify.client",
+    "ControllerInput": "ccx.controllers.controller",
+    "Task": "ccx.controllers.controller",
+    "TaskFuture": "ccx.controllers.controller",
+    "TaskOutput": "ccx.controllers.controller",
+    "controller": "ccx.controllers.controller",
+    "current": "ccx.controllers.controller",
+    "task": "ccx.controllers.controller",
+    "task_output": "ccx.controllers.controller",
+}
+
+if TYPE_CHECKING:
+    from .client import CcxClient
+    from ccx.codex.client import CodexClient
+    from ccx.codex.types import (
+        CodexApprovalResult,
+        CodexCompactResult,
+        CodexContext,
+        CodexControlResult,
+        CodexReport,
+        CodexReconcileResult,
+        CodexResumeResult,
+        CodexSessionInfo,
+        CodexTelemetryPage,
+        CodexTurnResult,
+        CodexUsage,
+        CodexWaitResult,
+    )
+    from .errors import (
+        BudgetStopped,
+        CapabilityUnsupported,
+        CompactFailed,
+        CreatePartialFailure,
+        CompactIndeterminate,
+        CcxError,
+        CursorInvalidated,
+        DeliveryRejected,
+        InvalidRequest,
+        AmbiguousWorker,
+        OperationConflict,
+        OperationTimeout,
+        ProviderProtocolError,
+        PayloadTooLarge,
+        SessionNotFound,
+        SessionUnavailable,
+        SessionWaiting,
+        SpawnFailed,
+        SteerIndeterminate,
+        SendIndeterminate,
+        TurnIncomplete,
+        WorkerApiError,
+        WorkerApiPermanent,
+        WorkerApiTransient,
+        WorkerRateLimited,
+        ControllerError,
+        ControllerLaunchRequired,
+        ControllerOperationIndeterminate,
+        ControllerReplayMismatch,
+        ControllerLiveStateLost,
+    )
+    from .types import (
+        ClaudeContext,
+        ClaudeTask,
+        CompactOperationResult,
+        CompactResult,
+        Event,
+        ModelCatalog,
+        ModelInfo,
+        PendingInput,
+        Question,
+        Report,
+        SemanticDeliveryResult,
+        SendResult,
+        SessionInfo,
+        SessionStatus,
+        SteerResult,
+        Usage,
+        WaitResult,
+    )
+    from ccx.ops.steer_ops import SteerJournalBusy
+    from .workers import WorkerClient, evaluate_quota
+    from ccx.ops.creation import new_worker_id
+    from ccx.store.discovery import resolve_worker
+    from ccx.notify.client import ParentNotificationClient
+    from ccx.controllers.controller import (
+        ControllerInput,
+        Task,
+        TaskFuture,
+        TaskOutput,
+        controller,
+        current,
+        task,
+        task_output,
+    )
+
+
+def __getattr__(name: str) -> Any:
+    module = _LAZY.get(name)
+    if module is None:
+        # `import ccx; ccx.errors.X` worked when this file imported the
+        # submodules eagerly; keep any submodule reachable that way.
+        try:
+            return importlib.import_module(f"{__name__}.{name}")
+        except ModuleNotFoundError as exc:
+            if exc.name != f"{__name__}.{name}":
+                raise
+        raise AttributeError(f"module 'ccx' has no attribute {name!r}") from None
+    value = getattr(importlib.import_module(module), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY))
+
 
 __all__ = [
     "CcxClient",

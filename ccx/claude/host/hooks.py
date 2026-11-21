@@ -314,6 +314,31 @@ def _relay_elicitation(short: str, data: dict) -> dict:
     return _elicitation_response(action, decision.get("content"))
 
 
+def fast_hooks_relay(argv: list[str]) -> bool:
+    """Run `hooks-relay SHORT EVENT` without importing the CLI.
+
+    Claude waits on this relay for every hook: UserPromptSubmit before each
+    turn, PreToolUse and PostToolUse around each tool. The CLI parser imports
+    every command module, about 100 ms per hook. This keeps the one check
+    the CLI applies to the relay: the store must be active.
+    """
+    if (len(argv) != 3 or argv[0] != "hooks-relay"
+            or any(arg.startswith("-") for arg in argv[1:])):
+        return False
+    from types import SimpleNamespace
+    from ccx.constants import CCX_ROOT
+    from ccx.store.root import GenerationError, require_ccx_active
+    from ccx.system.pipes import quiet_broken_stdout
+    with quiet_broken_stdout():
+        try:
+            require_ccx_active(CCX_ROOT)
+        except (GenerationError, OSError) as exc:
+            sys.stderr.write(f"ccx unavailable: {exc}\n")
+            raise SystemExit(3) from None
+        cmd_hooks_relay(SimpleNamespace(cmd="hooks-relay", short=argv[1], event=argv[2]))
+    return True
+
+
 def cmd_hooks_relay(args):
     """Read JSON hook payload from stdin, forward to the host socket as a hook-event op,
     print the hook's response to stdout.

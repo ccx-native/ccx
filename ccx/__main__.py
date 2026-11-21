@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-if __package__:
-    from ccx.cli.main import main
-else:
+if not __package__:
     # Hosts and hooks may re-exec this file directly after the parent command
     # was invoked as `python -m ccx`. In direct-script mode Python does not know
     # the package parent, so add it before importing ccx.cli absolutely.
@@ -21,8 +19,16 @@ else:
     sys.path = [p for p in sys.path if p.replace("\\", "/") != package_dir]
     if root not in sys.path:
         sys.path.insert(0, root)
+
+
+def _run() -> None:
+    import sys
+    from ccx.claude.host.hooks import fast_hooks_relay
+    if fast_hooks_relay(sys.argv[1:]):
+        return
     from ccx.cli.main import main
+    main()
 
 
 if __name__ == "__main__":
-    main()
+    _run()

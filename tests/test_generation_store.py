@@ -1329,6 +1329,29 @@ def test_ccx_init_cli_is_explicit_and_no_legacy_bypass(tmp_path):
 
 
 
+def test_hooks_relay_skips_cli_and_client_imports(tmp_path):
+    """Claude waits on the relay for every hook; it must stay a light process."""
+    import subprocess
+    import sys
+    root = fixture_root(tmp_path / "relay-root")
+    main_file = Path(__file__).parent.parent / "ccx" / "__main__.py"
+    probe = (
+        "import runpy, sys\n"
+        f"sys.argv = [{str(main_file)!r}, 'hooks-relay', '{A}', 'UserPromptSubmit']\n"
+        f"runpy.run_path({str(main_file)!r}, run_name='__main__')\n"
+        "heavy = [m for m in ('ccx.cli.main', 'ccx.cli.parser', 'ccx.client', 'ccx.workers')"
+        " if m in sys.modules]\n"
+        "sys.stderr.write('HEAVY=' + ','.join(heavy))\n"
+    )
+    env = {**os.environ, "CCX_ROOT": str(root),
+           "PYTHONPATH": str(Path(__file__).parent.parent)}
+    relay = subprocess.run([sys.executable, "-B", "-c", probe], env=env, input="",
+                           capture_output=True, text=True, timeout=20)
+    assert relay.returncode == 0, relay.stderr
+    assert relay.stdout.strip() == "{}"
+    assert relay.stderr.endswith("HEAVY="), relay.stderr
+
+
 def test_cli_read_initializes_but_internal_relay_and_pure_rpc_do_not(tmp_path):
     import subprocess
     import sys
@@ -1717,3 +1740,21 @@ def test_x1_runtime_reader_closes_child_fd_on_success_and_failure(tmp_path, monk
             os.fstat(opened[0])  # EBADF: closed, never retained across calls
     finally:
         os.close(parent)
+
+
+def test_lazy_package_keeps_public_names_and_submodules():
+    import subprocess
+    import sys
+    probe = (
+        "import sys, ccx\n"
+        "assert 'ccx.client' not in sys.modules\n"
+        "assert all(hasattr(ccx, name) for name in ccx.__all__)\n"
+        "assert ccx.errors.CcxError is ccx.CcxError\n"
+        "assert ccx.WorkerClient.__module__ == 'ccx.workers'\n"
+        "try:\n    ccx.no_such_name\nexcept AttributeError:\n    pass\n"
+        "else:\n    raise SystemExit('missing name resolved')\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).parent.parent)}
+    result = subprocess.run([sys.executable, "-B", "-c", probe], env=env,
+                            capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
