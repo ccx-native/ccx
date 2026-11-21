@@ -79,6 +79,12 @@ DEFAULT_PTY_COLS = 120
 DEFAULT_PTY_ROWS = 40
 WARMUP_S = 4.0                        # post-IDLE settle before allowing sends (after a turn)
 PTY_QUIESCENCE_S = 1.5                # PTY must be quiet this long after IDLE-entry → Ink-ready
+# A send's first paste uses shorter gates than the compact paste and the
+# retry/residue clears above. A paste Claude drops is still caught by the
+# SEND_FIRST_ACK_S retry. While a subagent redraws the TUI, PTY quiet proves
+# nothing, so the first paste keeps WARMUP_S there.
+SEND_SETTLE_S = 0.5                   # after IDLE-entry, before a send's first paste
+SEND_QUIET_S = 0.5                    # PTY quiet before a send's first paste
 PTY_WRITE_TIMEOUT_S = 2.0             # bounded drain for a complete write to the non-blocking PTY
 PASTE_SUBMIT_DELAY_S = 0.01           # let Ink apply a completed bracketed paste before Enter
 # Ink turns large/multiline bracketed pastes into a collapsed attachment

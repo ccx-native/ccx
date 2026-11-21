@@ -98,6 +98,7 @@ from ccx.constants import (
     POST_COMPACT_HOLD_GRACE_S,
     PASTE_SUBMIT_DELAY_S,
     PTY_QUIESCENCE_S,
+    SEND_SETTLE_S,
     PTY_WRITE_TIMEOUT_S,
     S,
     SEND_FIRST_ACK_S,
@@ -136,7 +137,7 @@ from ccx.claude.usage import _merge_caps, cap_tripped, fetch_usage, read_usage_c
 from ccx.claude.host.events import _count_lines, _elicitation_request, _hook_tool_use_id, _oldest_native_gate, _open_event_journal, _permission_preview, _rotate_events_file, _stamp_event, _subagent_finished_event, _tool_finished_event, _tool_started_event
 from ccx.claude.host.hooks import _read_interrupt_marker, _read_new_api_error
 from ccx.prompt_images import split_prompt_images
-from ccx.claude.host.pty import paste_image, clear_input_bytes, drain_bytes, get_winsize_rows, inline_paste_newline_cap, paste_bytes, paste_chunks, prompt_paste, pty_tail_reason, set_winsize, stalled_paste_clear_action, unstick_bytes, write_all
+from ccx.claude.host.pty import first_paste_due, paste_image, clear_input_bytes, drain_bytes, get_winsize_rows, inline_paste_newline_cap, paste_bytes, paste_chunks, prompt_paste, pty_tail_reason, set_winsize, stalled_paste_clear_action, unstick_bytes, write_all
 from ccx.claude.host.subagents import _hook_subagent_id, _native_hook_descendant, _subagent_tool_finished_event, _subagent_tool_started_event, clear_subagent_taint, hook_fired_ms, note_subagent_taint, notification_elicitation_dialog, notification_elicitation_settled, notification_sets_waiting, subagent_boundary_reply
 from ccx.claude.host.successor import bind_accepted_original_new_turn, compact_displaced_by_prompt, compact_settle_fence, guarded_hook_is_late_while_tainted, hook_prompt_id, input_ready_pty_read, input_surface_write_blocked, interrupt_native_idle_after_escape, post_compact_hold_may_release, queued_steer_needs_successor_hold, settling_grace_elapsed, successor_attribution, successor_hold_quiescence_is_fresh, successor_hold_should_release
 
@@ -688,6 +689,8 @@ def _run_host(args):
         "pty_buf": bytearray(),
         # Gate new turns until the idle warmup and PTY quiescence finish.
         "earliest_send_at": 0.0,
+        # The shorter post-IDLE settle for a send's first paste.
+        "earliest_paste_at": 0.0,
         # Wall-clock of the most recent PTY-output byte. Used together with
         # PTY_QUIESCENCE_S to detect "Ink finished rendering and is input-ready."
         "last_pty_read": 0.0,
@@ -834,6 +837,7 @@ def _run_host(args):
         state["bg_idle_grace"] = False
         if new_state == S.IDLE:
             state["earliest_send_at"] = now + (WARMUP_S if settle_s is None else settle_s)
+            state["earliest_paste_at"] = now + (SEND_SETTLE_S if settle_s is None else settle_s)
         if new_state in TERMINAL_STATES:
             if reason is not None:
                 state["pending_last_error"] = reason
@@ -2919,6 +2923,35 @@ def _run_host(args):
         })
         return True
 
+    def first_paste_at(now: float) -> float | None:
+        return first_paste_due(
+            ready_pty_read=pty_read_for_input_ready(now),
+            subagent_tainted=bool(state["subagent_taint"]),
+            earliest_send_at=state.get("earliest_send_at", 0.0),
+            earliest_paste_at=state.get("earliest_paste_at", 0.0),
+        )
+
+    def semantic_wake_in(now: float) -> float | None:
+        """Seconds until the idle pump's next timed step for a waiting send.
+
+        Without it the loop sleeps up to a full select timeout past the
+        moment the first paste may be staged or its Enter is due.
+        """
+        slot = current_semantic_slot()
+        if (slot is None or state["current"] != S.IDLE
+                or slot.get("phase") not in {"new_turn", "new_turn_fallback"}):
+            return None
+        due = slot.get("submit_due")
+        if due is None:
+            if slot.get("writes") or slot.get("paste_staged"):
+                return None
+            due = first_paste_at(now)
+            if due is None:
+                return None
+        # A gate already open here is blocked by something else; keep the
+        # ordinary timeout rather than spinning.
+        return due - now + .005 if due > now else None
+
     def semantic_idle_pump() -> None:
         slot = current_semantic_slot()
         if slot is None:
@@ -2989,9 +3022,8 @@ def _run_host(args):
         if not writes and not slot.get("paste_staged"):
             # Only the first staging may discount subagent rendering; retry
             # decisions below keep raw PTY activity (input_ready_pty_read).
-            first_pty = pty_read_for_input_ready(now)
-            if (now < state.get("earliest_send_at", 0.0)
-                    or not (first_pty > 0 and (now - first_pty) >= PTY_QUIESCENCE_S)):
+            due = first_paste_at(now)
+            if due is None or now < due:
                 return
             stage_semantic_idle_paste(slot, retry=False)
             return
@@ -5028,6 +5060,9 @@ def _run_host(args):
                 select_timeout = INTERRUPT_NATIVE_POLL_S if fast_observe else 1.0
                 if hub.busy():
                     select_timeout = min(select_timeout, .05)
+                wake = semantic_wake_in(time.time())
+                if wake is not None:
+                    select_timeout = min(select_timeout, wake)
                 r, writable, _ = select.select(rlist, wlist, [], select_timeout)
             except (InterruptedError, OSError):
                 continue

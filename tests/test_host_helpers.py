@@ -1187,3 +1187,21 @@ def test_parent_hook_drained_during_idle_grace_cannot_finalize_old_candidate():
     assert not H_successor.settling_grace_elapsed(state, obs, now=999.0, grace_s=2.0)
     assert not H_successor.settling_grace_elapsed(state, newer, now=999.0, grace_s=2.0)
     assert H_successor.settling_grace_elapsed(state, newer, now=1001.1, grace_s=2.0)
+
+
+def test_first_paste_due_uses_short_send_gates():
+    from ccx.constants import SEND_QUIET_S, SEND_SETTLE_S, WARMUP_S
+    idle_at, last_pty = 1000.0, 1000.2
+    gates = dict(earliest_send_at=idle_at + WARMUP_S, earliest_paste_at=idle_at + SEND_SETTLE_S)
+    # No PTY output yet: Claude has not drawn its input surface.
+    assert H_pty.first_paste_due(ready_pty_read=0.0, subagent_tainted=False, **gates) is None
+    # A send waits for the short settle and short quiet, not the 4 s warmup.
+    due = H_pty.first_paste_due(ready_pty_read=last_pty, subagent_tainted=False, **gates)
+    assert due == max(idle_at + SEND_SETTLE_S, last_pty + SEND_QUIET_S)
+    assert due < idle_at + WARMUP_S
+    # Late PTY output pushes the paste back until the editor is quiet again.
+    later = H_pty.first_paste_due(ready_pty_read=idle_at + 3, subagent_tainted=False, **gates)
+    assert later == idle_at + 3 + SEND_QUIET_S
+    # A running subagent keeps redrawing, so the long warmup still gates.
+    tainted = H_pty.first_paste_due(ready_pty_read=last_pty, subagent_tainted=True, **gates)
+    assert tainted == idle_at + WARMUP_S

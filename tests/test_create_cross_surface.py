@@ -423,7 +423,8 @@ def test_initial_prompt_claude_real_host_cli_python_and_worker_no_second_paste(
                 time.sleep(.08)
         receipt = read_receipt(f"claude:{A}", "create:initial")
         assert receipt["state"] in ("owned", "accepted")
-        assert receipt["promptText"] == prompt
+        # Acceptance drops the stored prompt; a fast host may already be there.
+        assert receipt["promptText"] == (prompt if receipt["state"] == "owned" else None)
         assert receipt["route"] == "new_turn"
         until = time.monotonic() + 10
         while time.monotonic() < until:

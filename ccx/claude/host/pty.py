@@ -17,6 +17,7 @@ from ccx.constants import (
     PASTE_STAGED_MAX_DELAY_S,
     PASTE_STAGED_THRESHOLD_BYTES,
     PTY_QUIESCENCE_S,
+    SEND_QUIET_S,
     PTY_WRITE_TIMEOUT_S,
 )
 
@@ -138,6 +139,20 @@ def clear_input_bytes() -> bytes:
     exit confirmation, so a second press within 800ms would exit the worker:
     the host spaces these presses at least ``CLEAR_INPUT_MIN_GAP_S`` apart."""
     return b"\x03"
+
+
+def first_paste_due(*, ready_pty_read: float, subagent_tainted: bool,
+                    earliest_send_at: float, earliest_paste_at: float) -> float | None:
+    """When a send's first paste may be staged; None before any PTY output.
+
+    ``ready_pty_read`` is the input-ready PTY read (input_ready_pty_read).
+    While a subagent redraws the TUI, PTY quiet proves nothing, so the long
+    post-IDLE warmup gates the paste instead of the short send settle.
+    """
+    if ready_pty_read <= 0:
+        return None
+    settle = earliest_send_at if subagent_tainted else earliest_paste_at
+    return max(settle, ready_pty_read + SEND_QUIET_S)
 
 
 def stalled_paste_clear_action(slot: dict, now: float, last_pty: float) -> str | None:
