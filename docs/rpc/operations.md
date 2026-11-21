@@ -45,7 +45,9 @@ See [workers and turns](workers.md) for live versus recorded state.
 | `input.decide` | **`target`**, **`request_id`**, **`response_id`**, **`decision`**, `reason` | `input`. Permissions on both engines; `reason` is Claude-only. |
 | `input.respond` | **`target`**, **`request_id`**, **`response_id`**, **`action`**, `content` | `input`. Claude MCP forms only. |
 
-`literal_text: true` sends `text` as text only, without attaching image path lines; retries with the same `delivery_id` must repeat the same value.
+`literal_text: true` sends `text` exactly as written: a line that is only an
+image path stays text instead of becoming an image. A retry with the same
+`delivery_id` must use the same value.
 
 `mode` is `new_turn_only` (default) or `auto`. Claude reconciliation requires
 `delivery_id`; `turn_id` lookup is Codex-only. Use the saved delivery id for

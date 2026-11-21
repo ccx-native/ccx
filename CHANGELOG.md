@@ -7,7 +7,8 @@ All notable changes to ccx are documented here. The format follows
 
 ### Added
 
-- RPC `turn.send` accepts `literal_text: true` to send image path lines as text.
+- RPC `turn.send` accepts `literal_text: true`, which sends the text exactly as
+  written: a line that is only an image path stays text.
 
 ## [0.3.0] - 2026-11-13
 
