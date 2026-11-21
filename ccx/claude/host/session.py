@@ -302,6 +302,7 @@ def _semantic_slot_from_receipt(receipt: dict, hot: dict | None = None) -> dict:
     return {
         "delivery_id": receipt["deliveryId"],
         "text": receipt.get("promptText") or hot.get("text") or "",
+        "literal_text": receipt.get("literalText", False),
         "mode": receipt.get("requestedMode"), "route": route,
         "target_turn_ref": receipt.get("targetTurnRef"),
         "cap": receipt.get("cap"),
@@ -2218,10 +2219,10 @@ def _run_host(args):
         except OSError:
             return DEFAULT_PTY_ROWS
 
-    def stage_paste(text: str) -> tuple[float, int] | None:
+    def stage_paste(text: str, *, literal: bool = False) -> tuple[float, int] | None:
         """Stage images to completion, then write the remaining inline text."""
         state.pop("paste_failure_reason", None)
-        images, text = split_prompt_images(text)
+        images, text = ([], text) if literal else split_prompt_images(text)
         for path in images:
             if not paste_image(master_fd, path, write=write_pty,
                                on_read=read_pty_output, output=lambda: state["pty_buf"]):
@@ -2259,10 +2260,10 @@ def _run_host(args):
                     return None
         return PASTE_SUBMIT_DELAY_S, len(chunks) + len(images)
 
-    def write_paste(text: str, submit: bool = True) -> bool:
+    def write_paste(text: str, submit: bool = True, *, literal: bool = False) -> bool:
         """Write a prompt to the worker's PTY. Returns True on success.
         ``submit=False`` omits the trailing \\r (see paste_bytes)."""
-        staged = stage_paste(text)
+        staged = stage_paste(text, literal=literal)
         if staged is None:
             return False
         if not submit:
@@ -2836,7 +2837,7 @@ def _run_host(args):
                     "reason": "semantic write intent not yet durable"}
 
         before_ms = int((time.time() - 0.1) * 1000)
-        if not write_paste(slot["text"]):
+        if not write_paste(slot["text"], literal=slot.get("literal_text", False)):
             semantic_paste_write_failed(slot, "pty-write-failed")
             return {"ok": False, "delivered": False, "pending": True,
                     "error": slot.get("write_failure_reason") or "PTY write failed"}
@@ -2897,7 +2898,7 @@ def _run_host(args):
     def stage_semantic_idle_paste(slot: dict, *, retry: bool) -> bool:
         if not prepare_semantic_write(slot):
             return False
-        staged = stage_paste(slot["text"])
+        staged = stage_paste(slot["text"], literal=slot.get("literal_text", False))
         if staged is None:
             semantic_paste_write_failed(slot, "pty-write-failed")
             return False
@@ -3317,6 +3318,7 @@ def _run_host(args):
             delivery_id = msg.get("delivery_id")
             text = msg.get("text") or ""
             mode = msg.get("mode") or "auto"
+            literal_text = msg.get("literal_text", False)
             try:
                 cap = validate_semantic_cap(msg.get("cap"))
             except ClaudeDeliveryError as exc:
@@ -3347,6 +3349,7 @@ def _run_host(args):
                     "promptSha256": hashlib.sha256(raw_prompt).hexdigest(),
                     "promptByteCount": len(raw_prompt),
                     "requestedMode": mode, "callerMetadata": None, "cap": cap,
+                    **({"literalText": True} if literal_text else {}),
                 })
                 original = read_semantic_receipt(short, delivery_id)
                 if (not isinstance(original, dict)
@@ -3385,7 +3388,7 @@ def _run_host(args):
             try:
                 receipt, _created = prepare_semantic_delivery(
                     short, delivery_id, text, mode=mode,
-                    cap=cap, timeout=SEMANTIC_LOCK_TIMEOUT_S,
+                    cap=cap, literal_text=literal_text, timeout=SEMANTIC_LOCK_TIMEOUT_S,
                 )
             except (ClaudeDeliveryConflict, ClaudeDeliveryError, ClaudeDeliveryBusy) as exc:
                 client_sock.sendall((json.dumps({
@@ -3536,6 +3539,7 @@ def _run_host(args):
             state["semantic_delivery"] = {
                 "delivery_id": delivery_id,
                 "text": text,
+                "literal_text": receipt.get("literalText", False),
                 "mode": mode,
                 "route": route,
                 "target_turn_ref": target_turn_ref,
@@ -4003,6 +4007,7 @@ def _run_host(args):
             current = read_record(short)
             result = {
                 "ok": True,
+                "features": ["literal_text"],
                 "workerId": short,
                 "engine": "claude",
                 "generation": store.generation,

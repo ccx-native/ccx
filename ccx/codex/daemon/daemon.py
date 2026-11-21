@@ -798,6 +798,7 @@ class CodexDaemon:
                     else "ready" if self.ready.is_set() else "booting"
                 ),
                 "runtimeId": self.instance_id,
+                "features": ["literal_text"],
                 "pid": os.getpid(),
                 "appServerPid": (
                     self.client.process.pid if self.client else None

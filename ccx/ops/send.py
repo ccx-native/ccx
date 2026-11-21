@@ -21,6 +21,7 @@ def send_turn(
     target: str, text: str, *, delivery_id: str,
     mode: str = "new_turn_only", timeout: float | None = None,
     cap: dict | None = None,
+    literal_text: bool = False,
     notify_parent: bool = False,
     settle: bool = False,
     caller_metadata: dict[str, Any] | None = None,
@@ -68,6 +69,8 @@ def send_turn(
             def _native_submit(handle, native_id, prompt, token, budget):
                 msg = {"op": "deliver", "text": prompt,
                        "delivery_id": token, "mode": mode}
+                if literal_text:
+                    msg["literal_text"] = True
                 if cap is not None:
                     msg["cap"] = cap
                 return _rpc(handle, msg, timeout=budget)
@@ -114,7 +117,7 @@ def send_turn(
                 real_native_transport=real_native_transport,
                 expected_generation=expected_generation,
                 parent=parent, caller_metadata=metadata, settle=settle,
-                cap=cap,
+                cap=cap, literal_text=literal_text,
             )
         except codex_delivery.DeliveryReceiptConflict as exc:
             raise OperationConflict(
@@ -153,6 +156,7 @@ def send_turn(
     try:
         prior = claude_delivery.require_matching(
             handle, delivery_id, text, mode=mode, cap=cap,
+            literal_text=literal_text,
         )
     except claude_delivery.ClaudeDeliveryConflict as exc:
         if not notify_parent:
@@ -237,6 +241,12 @@ def send_turn(
                     "Claude worker connection could not be verified for this session; "
                     "check its status; no delivery receipt written"
                 )
+            if literal_text and "literal_text" not in (response.get("features") or []):
+                raise SessionUnavailable(
+                    "Claude host does not support literal_text; restart the worker "
+                    "before retrying; no delivery receipt written",
+                    short=worker_id[:8],
+                )
             if mode == "steer_only":
                 # A revived worker can have an owned new-turn receipt before
                 # Claude reports the native BUSY state. Wait only for a recent
@@ -305,6 +315,7 @@ def send_turn(
     try:
         existing, _fresh = claude_delivery.prepare(
             handle, delivery_id, text, mode=mode, cap=cap, timeout=timeout,
+            literal_text=literal_text,
             **({"caller_metadata": metadata} if parent is not None else {}),
         )
     except claude_delivery.ClaudeDeliveryConflict as exc:
@@ -728,6 +739,7 @@ def _send_codex_original(
     caller_metadata: dict[str, Any] | None = None,
     settle: bool = False,
     cap: dict | None = None,
+    literal_text: bool = False,
 ) -> dict[str, Any]:
     """Codex half of EXISTING protocol_ops.send_turn, original semantic IDs."""
     from ccx.codex import delivery as codex_delivery
@@ -750,6 +762,7 @@ def _send_codex_original(
         # resume, new semantic receipt or turn/start side effect.
         codex_delivery.require_matching(
             handle, delivery_id, text, mode=mode, cap=cap,
+            literal_text=literal_text,
             **({"caller_metadata": caller_metadata} if parent is not None else {}),
         )
     if original is None or original.get("state") == "prepared":
@@ -782,10 +795,21 @@ def _send_codex_original(
             except DeliveryRejected as error:
                 error.delivery_id = delivery_id
                 raise
+        if real_native_transport and literal_text:
+            from ccx.codex.runtime import daemon_rpc
+            status = daemon_rpc({"op": "daemon-status", "workers": False}, timeout=.5)
+            if (not isinstance(status, dict) or status.get("ok") is not True
+                    or "literal_text" not in (status.get("features") or [])):
+                raise SessionUnavailable(
+                    "Codex daemon does not support literal_text; run "
+                    "`ccx shutdown --engine codex` before retrying; no delivery receipt written",
+                    short=worker_id[:8],
+                )
     # Existing owned/submitted/accepted/rejected receipts are read-only and
     # must never start a provider merely to reconcile the same delivery id.
     receipt, _fresh = codex_delivery.prepare(
         handle, delivery_id, text, mode=mode, cap=cap,
+        literal_text=literal_text,
         **({"caller_metadata": caller_metadata} if parent is not None else {}),
     )
     if parent is not None:

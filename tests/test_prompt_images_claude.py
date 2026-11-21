@@ -183,3 +183,68 @@ def test_placeholder_detection_survives_cell_diff_cursor_moves():
     raw = (b"\x1b[0m\x1b8\x1b(B\x0f\x1b[?2004h\x1b[?25l\x1b[2D\x1b[5B\r"
            b"\x1b[2C\x1b[5A[Image\x1b[10G#3]\r\x1b[47C\x1b[4B\x1b[K\r\r\n")
     assert P.image_placeholders(raw) == {3}
+
+
+@pytest.mark.parametrize('route', ['idle', 'boundary', 'held-fallback'])
+@pytest.mark.parametrize('text_kind', ['image-only', 'paths', 'indented', 'code-block', 'spaces', 'blank-lines'])
+def test_literal_semantic_pastes_preserve_all_text(monkeypatch, images, tmp_path, route, text_kind):
+    from test_image_paste_split import claude_checks_image
+    fake = FakePTY(monkeypatch)
+    env, slot, _, _, _ = host_env(fake)
+    spaced = tmp_path / 'path with spaces.webp'
+    spaced.write_bytes(b'fixture image')
+    prompts = {
+        'image-only': images[0],
+        'paths': '\n'.join(images),
+        'indented': f'  {images[0]}  \n\t{images[1]}\n',
+        'code-block': f'```\n{images[0]}\n{images[1]}\n```\n',
+        'spaces': str(spaced),
+        'blank-lines': f'\n\n{images[0]}\r\n\r\n{images[1]}\r\n\r\n',
+    }
+    text = prompts[text_kind]
+    # Recover from the durable receipt, including when the hot journal has no
+    # interpretation flag (or contains a conflicting transient value).
+    rebuilt = H._semantic_slot_from_receipt({
+        'deliveryId': slot['delivery_id'], 'promptText': text, 'literalText': True,
+        'requestedMode': 'auto', 'route': 'new_turn' if route == 'idle' else 'steer',
+        'targetTurnRef': None if route == 'idle' else 'target',
+    }, {'literal_text': False})
+    slot.update(rebuilt)
+    assert slot['literal_text'] is True
+    env['split_prompt_images'] = lambda _: pytest.fail('literal paste extracted images')
+    env['paste_image'] = lambda *a, **k: pytest.fail('literal paste attached an image')
+    if route == 'boundary':
+        fake.state.update(current=H.S.BUSY, active_turn_ref='target')
+        slot.update(phase='steer_boundary', maybe_written=False)
+        env['queued_prompt_accepted'] = lambda *a, **k: True
+        # An interrupted target holds the same slot for a later input boundary.
+        fake.state['interrupt_observation'] = {
+            'turn_ref': 'target', 'passive': False, 'interrupt_at': 1,
+        }
+        result = env['boundary_deliver_semantic']({'transcript_path': '/fixture/transcript.jsonl'})
+        assert result['pending'] and not fake.writes
+        fake.state.pop('interrupt_observation')
+        result = env['boundary_deliver_semantic']({'transcript_path': '/fixture/transcript.jsonl'})
+        assert result['delivered']
+        assert fake.writes.pop()[1] == b'\r'
+    else:
+        if route == 'held-fallback':
+            slot.update(phase='steer_boundary', maybe_written=False)
+            env['semantic_target_completed']('target')
+            assert slot['phase'] == 'new_turn_fallback' and slot['literal_text'] is True
+            fake.state.update(current=H.S.IDLE, active_turn_ref=None)
+        assert env['stage_semantic_idle_paste'](slot, retry=False)
+    payload = b''.join(data for _, data in fake.writes)
+    chunks = P.paste_chunks(text, P.inline_paste_newline_cap(40))
+    assert ''.join(chunks) == text
+    assert payload == b''.join(P.paste_bytes(chunk) for chunk in chunks)
+    assert all(not claude_checks_image(chunk) for chunk in chunks)
+    assert payload.replace(b'\x1b[200~', b'').replace(b'\x1b[201~', b'') == text.encode()
+
+
+def test_default_rebuilt_slot_has_no_literal_interpretation():
+    slot = H._semantic_slot_from_receipt({
+        'deliveryId': 'fixture-default-slot', 'promptText': '/fixture/image.png',
+        'requestedMode': 'auto', 'route': 'steer',
+    }, {'literal_text': True})
+    assert slot['literal_text'] is False

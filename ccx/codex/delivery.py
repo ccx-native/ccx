@@ -166,6 +166,7 @@ def intent_spec(entry: dict[str, Any]) -> dict[str, Any]:
         "requestedMode": mode,
         "callerMetadata": entry.get("callerMetadata"),
         "cap": entry.get("cap"),
+        **({"literalText": True} if entry.get("literalText") else {}),
         "clientUserMessageId": (
             entry["clientUserMessageId"] if mode == "new_turn_only" else None
         ),
@@ -204,6 +205,7 @@ def _assert_semantics(
     *,
     caller_metadata: Any = _CALLER_METADATA_UNSET,
     cap: dict | None = None,
+    literal_text: bool = False,
 ) -> None:
     digest, byte_count = _prompt_identity(text)
     metadata_conflict = (
@@ -216,10 +218,11 @@ def _assert_semantics(
         or requested_mode(entry) != mode
         or metadata_conflict
         or entry.get("cap") != cap
+        or entry.get("literalText", False) != literal_text
     ):
         raise DeliveryReceiptConflict(
             "delivery_id is already owned by different prompt content, mode, "
-            "caller metadata, or cap"
+            "caller metadata, cap, or literal_text"
         )
 
 
@@ -231,6 +234,7 @@ def prepare(
     mode: str = "new_turn_only",
     caller_metadata: Any = _CALLER_METADATA_UNSET,
     cap: dict | None = None,
+    literal_text: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     if not valid_delivery_id(delivery_id):
         raise DeliveryReceiptError(
@@ -249,6 +253,7 @@ def prepare(
                 mode,
                 caller_metadata=caller_metadata,
                 cap=cap,
+                literal_text=literal_text,
             )
             return prior, False
         digest, byte_count = _prompt_identity(text)
@@ -263,6 +268,7 @@ def prepare(
             "promptByteCount": byte_count,
             "requestedMode": mode,
             "cap": cap,
+            **({"literalText": True} if literal_text else {}),
             "callerMetadata": (
                 None
                 if caller_metadata is _CALLER_METADATA_UNSET
@@ -307,6 +313,7 @@ def require_matching(
     mode: str = "new_turn_only",
     caller_metadata: Any = _CALLER_METADATA_UNSET,
     cap: dict | None = None,
+    literal_text: bool = False,
 ) -> dict[str, Any]:
     value = read_receipt(short, delivery_id)
     if value is None:
@@ -319,6 +326,7 @@ def require_matching(
         mode,
         caller_metadata=caller_metadata,
         cap=cap,
+        literal_text=literal_text,
     )
     return value
 

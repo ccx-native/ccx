@@ -181,6 +181,7 @@ def spec_digest(receipt: dict) -> str:
         "requestedMode": receipt["requestedMode"],
         "callerMetadata": receipt.get("callerMetadata"),
         "cap": receipt.get("cap"),
+        **({"literalText": True} if receipt.get("literalText") else {}),
     })
 
 
@@ -252,6 +253,7 @@ def _assert_same(
     *,
     caller_metadata: Any = _CALLER_METADATA_UNSET,
     cap: dict | None = None,
+    literal_text: bool = False,
 ) -> None:
     digest, byte_count = _prompt_identity(text)
     metadata_conflict = (
@@ -264,22 +266,24 @@ def _assert_same(
         or entry.get("requestedMode") != mode
         or metadata_conflict
         or entry.get("cap") != cap
+        or entry.get("literalText", False) != literal_text
     ):
         raise ClaudeDeliveryConflict(
             "delivery_id is already owned by different prompt, mode, caps, "
-            "or caller metadata"
+            "literal_text, or caller metadata"
         )
 
 
 def require_matching(
     target: str, delivery_id: str, text: str, *, mode: str,
     cap: dict | None = None,
+    literal_text: bool = False,
 ) -> dict[str, Any] | None:
     """Read-only exact original content/mode/cap check; never prepare."""
     cap = validate_cap(cap)
     prior = read_receipt(target, delivery_id)
     if prior is not None:
-        _assert_same(prior, text, mode, cap=cap)
+        _assert_same(prior, text, mode, cap=cap, literal_text=literal_text)
     return prior
 
 
@@ -292,6 +296,7 @@ def prepare(
     timeout: float | None = None,
     caller_metadata: Any = _CALLER_METADATA_UNSET,
     cap: dict | None = None,
+    literal_text: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     if not valid_delivery_id(delivery_id):
         raise ClaudeDeliveryError(
@@ -311,6 +316,7 @@ def prepare(
                 mode,
                 caller_metadata=caller_metadata,
                 cap=cap,
+                literal_text=literal_text,
             )
             return prior, False
         digest, byte_count = _prompt_identity(text)
@@ -326,6 +332,7 @@ def prepare(
             "promptText": text,
             "requestedMode": mode,
             "cap": cap,
+            **({"literalText": True} if literal_text else {}),
             "callerMetadata": (
                 None
                 if caller_metadata is _CALLER_METADATA_UNSET

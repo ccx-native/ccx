@@ -86,6 +86,7 @@ _ALLOWED_PARAMS: dict[str, frozenset[str]] = {
         "text",
         "delivery_id",
         "mode",
+        "literal_text",
         "notify_parent",
         "caller_metadata",
     }),
@@ -816,6 +817,8 @@ def _op_turn_send(
         kwargs["caller_metadata"] = _optional_object(
             params, "caller_metadata"
         )
+    if "literal_text" in params:
+        kwargs["literal_text"] = _optional_bool(params, "literal_text", False)
     return send_turn(
         _required_text(params, "target"),
         _required_text(params, "text"),

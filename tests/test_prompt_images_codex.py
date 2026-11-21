@@ -14,8 +14,10 @@ from test_generation_store import B, add_worker, short_root  # noqa: F401
 
 
 @pytest.mark.parametrize('route', ['new_turn', 'steer'])
-@pytest.mark.parametrize('text_kind', ['mixed', 'image-only', 'plain', 'missing'])
-def test_native_input_items_and_confirmation_id(short_root, tmp_path, monkeypatch, route, text_kind):
+@pytest.mark.parametrize('text_kind', ['mixed', 'image-only', 'plain', 'missing', 'whitespace'])
+@pytest.mark.parametrize('literal', [False, True])
+@pytest.mark.parametrize('auto', [False, True])
+def test_native_input_items_and_confirmation_id(short_root, tmp_path, monkeypatch, route, text_kind, literal, auto):
     monkeypatch.setattr(constants, 'CCX_ROOT', short_root)
     store = add_worker(short_root, B, 'codex', confirmed=True)
     thread_id = store.record(B)['native']['threadId']
@@ -29,16 +31,23 @@ def test_native_input_items_and_confirmation_id(short_root, tmp_path, monkeypatc
     elif text_kind == 'image-only':
         text = '\n'.join(str(path) for path in paths)
         expected = image_items
+    elif text_kind == 'whitespace':
+        text = f'  {paths[0]}\r\n\r\n```\r\n{paths[1]}\r\n```\r\n  End  \r\n'
+        expected = image_items + [{'type': 'text', 'text': '```\r\n```\r\n  End  \r\n'}]
     else:
         text = 'plain text' if text_kind == 'plain' else str(tmp_path / 'missing.png')
         expected = [{'type': 'text', 'text': text}]
-    mode = 'new_turn_only' if route == 'new_turn' else 'steer_only'
+    mode = 'auto' if auto else 'new_turn_only' if route == 'new_turn' else 'steer_only'
     token = 'fixture-' + route + '-' + text_kind
-    receipt, _ = D.prepare(B, token, text, mode=mode)
+    receipt, _ = D.prepare(B, token, text, mode=mode, literal_text=literal)
+    if literal:
+        expected = [{'type': 'text', 'text': text}]
+        monkeypatch.setattr('ccx.codex.daemon.native.split_prompt_images',
+                            lambda _: pytest.fail('literal send extracted images'))
     intent = store.begin_native_intent(
         B, family='codex-send', action='send', operation_id=token,
         intent_sha256=_digest(D.intent_spec(receipt)))
-    if route == 'new_turn':
+    if mode == 'new_turn_only':
         receipt = D.mark_submitted(B, token)
     native_calls = []
 

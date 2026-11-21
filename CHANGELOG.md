@@ -3,6 +3,12 @@
 All notable changes to ccx are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- RPC `turn.send` accepts `literal_text: true` to send image path lines as text.
+
 ## [0.3.0] - 2026-11-13
 
 ### Added
