@@ -12,10 +12,9 @@ All notable changes to ccx are documented here. The format follows
 
 ### Fixed
 
-- When `CCX_ROOT` is too long to hold its sockets, they now always go under
-  `/tmp/ccx-u<uid>`. They used to follow `XDG_RUNTIME_DIR`, so a worker
-  started without it (for example by a service) could not be reached from a
-  shell that had it, or the reverse.
+- When `CCX_ROOT` is too long for socket paths, ccx now always uses
+  `/tmp/ccx-u<uid>`. This fixes unreachable workers when shells and services
+  have different `XDG_RUNTIME_DIR` settings.
 
 ## [0.3.0] - 2026-11-13
 
