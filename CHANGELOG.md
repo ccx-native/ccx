@@ -10,6 +10,12 @@ All notable changes to ccx are documented here. The format follows
 - RPC `turn.send` accepts `literal_text: true`, which sends the text exactly as
   written: a line that is only an image path stays text.
 
+### Changed
+
+- Claude workers send the next message about 0.5 s after startup or the
+  previous turn ends, down from 4–5 s. Claude Code's hook helper starts
+  about 100 ms faster before each turn and around each tool call.
+
 ### Fixed
 
 - When `CCX_ROOT` is too long for socket paths, ccx now always uses
