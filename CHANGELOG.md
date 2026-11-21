@@ -10,6 +10,13 @@ All notable changes to ccx are documented here. The format follows
 - RPC `turn.send` accepts `literal_text: true`, which sends the text exactly as
   written: a line that is only an image path stays text.
 
+### Fixed
+
+- When `CCX_ROOT` is too long to hold its sockets, they now always go under
+  `/tmp/ccx-u<uid>`. They used to follow `XDG_RUNTIME_DIR`, so a worker
+  started without it (for example by a service) could not be reached from a
+  shell that had it, or the reverse.
+
 ## [0.3.0] - 2026-11-13
 
 ### Added

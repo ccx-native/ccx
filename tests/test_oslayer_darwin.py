@@ -183,14 +183,12 @@ def test_darwin_short_runtime_choice_no_planner_writes(monkeypatch, socket_tmp_p
         return real_lstat(path, *args, **kwargs)
     monkeypatch.setattr(oslayer.os, "lstat", controlled)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(fake_private))
-    assert oslayer._darwin_runtime_base(purpose="transport", suffix_bytes=1).path == fake_private
     before = set(tmp_path.iterdir())
-    # Deep XDG becomes too long, but the fixed /private/tmp UID leaf fits.
-    selected = oslayer._darwin_runtime_base(
-        purpose="transport",
-        suffix_bytes=105 - len(os.fsencode(fake_private)),
-    )
+    # Transport ignores a usable XDG base: every process on a root must
+    # agree on the socket directory whatever its environment.
+    selected = oslayer._darwin_runtime_base(purpose="transport", suffix_bytes=1)
     assert selected == oslayer.RuntimeChoice(Path(f"/private/tmp/ccx-u{os.getuid()}"), True)
+    assert oslayer._darwin_runtime_base(purpose="live_vars", suffix_bytes=1).path == fake_private
     assert before == set(tmp_path.iterdir())
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "missing"))
     assert oslayer._darwin_runtime_base(purpose="live_vars", suffix_bytes=60).may_create
@@ -429,12 +427,14 @@ def test_linux_runtime_choice_always_typed_no_write(monkeypatch, socket_tmp_path
     monkeypatch.setattr(oslayer.sys, 'platform', 'linux')
     monkeypatch.setenv('XDG_RUNTIME_DIR', str(socket_tmp_path))
     before = list(socket_tmp_path.iterdir())
-    assert oslayer.runtime_base(purpose='transport') == oslayer.RuntimeChoice(socket_tmp_path)
+    with_xdg = oslayer.runtime_base(purpose='transport')
     assert oslayer.runtime_base(purpose='live_vars') == oslayer.RuntimeChoice(socket_tmp_path)
     assert list(socket_tmp_path.iterdir()) == before
     monkeypatch.delenv('XDG_RUNTIME_DIR')
     runtime = oslayer.runtime_base(purpose='transport')
     assert runtime.path == Path(f'/tmp/ccx-u{os.getuid()}')
+    # Transport never follows XDG_RUNTIME_DIR, so it is the same either way.
+    assert with_xdg == runtime
     assert isinstance(runtime.may_create, bool)
     assert not oslayer.runtime_base(purpose='live_vars').may_create
 
@@ -500,6 +500,31 @@ def test_linux_long_root_without_xdg_binds_private_short_socket(tmp_path, monkey
                 base.rmdir()  # only if still empty; never remove another owner's content
             except OSError:
                 pass
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux AF_UNIX transport')
+def test_long_root_sockets_ignore_xdg_runtime_dir(tmp_path, monkeypatch, socket_tmp_path):
+    """A process without XDG_RUNTIME_DIR and one with it share the sockets.
+
+    A backend without it started a host; a shell with it resumed or stopped
+    that worker and looked in another directory (2026-11-21).
+    """
+    from ccx.rpc import transport
+    from ccx.store.root import require_ccx_active
+    from test_generation_store import A, add_worker, fixture_root
+
+    root = fixture_root(tmp_path / ('long-root-' * 19))
+    add_worker(root, A)
+    store = require_ccx_active(root)
+    monkeypatch.delenv('XDG_RUNTIME_DIR', raising=False)
+    plain = [transport.plan_transport(store, target='claude:' + A),
+             transport.plan_transport(store, role='codexd')]
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(socket_tmp_path))
+    xdg = [transport.plan_transport(store, target='claude:' + A),
+           transport.plan_transport(store, role='codexd')]
+    assert [plan.final for plan in plain] == [plan.final for plan in xdg]
+    assert all(plan.fallback and plan.parent.parent == Path(f'/tmp/ccx-u{os.getuid()}')
+               for plan in xdg)
 
 
 def test_darwin_libproc_is_loaded_only_once(monkeypatch):

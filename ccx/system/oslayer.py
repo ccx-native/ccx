@@ -273,12 +273,16 @@ def arm_parent_death(parent_pid: int) -> None:
 def runtime_base(
     *, purpose: Literal["transport", "live_vars"], suffix_bytes: int = 0,
 ) -> RuntimeChoice | None:
-    """Choose an existing private XDG base without writing to the filesystem.
+    """Choose a private runtime base without writing to the filesystem.
 
-    An inherited XDG_RUNTIME_DIR may belong to a different user (for example
-    when using su without -); transport refuses it, while live-vars can use
-    the per-user directory under the system temporary base.
+    Transport always uses the per-user directory under /tmp: every process
+    on a CCX root must find the same worker and daemon sockets, and
+    XDG_RUNTIME_DIR differs between a login shell and a service. Live-vars
+    prefers a private XDG_RUNTIME_DIR; an inherited one may belong to a
+    different user (for example after su without -), so it is checked.
     """
+    if purpose == "transport":
+        return _short_private_runtime_base(Path("/tmp"), suffix_bytes)
     private = None
     text = os.environ.get("XDG_RUNTIME_DIR")
     if text and os.path.isabs(text):
@@ -290,11 +294,6 @@ def runtime_base(
             if (stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()
                     and not st.st_mode & 0o077):
                 private = Path(text)
-    if purpose == "transport":
-        if (private is not None
-                and len(os.fsencode(private)) + suffix_bytes <= UNIX_SUN_PATH_BYTES):
-            return RuntimeChoice(private)
-        return _short_private_runtime_base(Path("/tmp"), suffix_bytes)
     if purpose == "live_vars":
         return RuntimeChoice(private or Path(tempfile.gettempdir()))
     raise ValueError(f"unsupported runtime purpose: {purpose}")
@@ -541,11 +540,14 @@ def _darwin_open_root_dir(path: Path) -> Iterator[tuple[Path, int]]:
 def _darwin_runtime_base(
     *, purpose: Literal["transport", "live_vars"], suffix_bytes: int = 0,
 ) -> RuntimeChoice:
-    """Select a short private base without any filesystem writes."""
+    """Select a short private base without any filesystem writes.
+
+    Transport never follows XDG_RUNTIME_DIR; see runtime_base.
+    """
     if purpose not in ("transport", "live_vars") or suffix_bytes < 0:
         raise ValueError(f"unsupported Darwin runtime selection: {purpose}")
     xdg = os.environ.get("XDG_RUNTIME_DIR")
-    if xdg and os.path.isabs(xdg):
+    if purpose == "live_vars" and xdg and os.path.isabs(xdg):
         try:
             st = os.lstat(xdg)
         except OSError:

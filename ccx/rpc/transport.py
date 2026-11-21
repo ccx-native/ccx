@@ -181,7 +181,7 @@ def plan_transport(store: GenerationStore, *, target: str | None = None,
         if choice is None:
             raise TransportError(
                 f"CCX root {store.root} is too long for Unix socket paths (108 bytes); "
-                "use a shorter CCX_ROOT or a private XDG_RUNTIME_DIR")
+                "use a shorter CCX_ROOT")
         runtime = choice.path
         _trust_dir(runtime, may_be_missing=choice.may_create)
         if not _fits(runtime / "x.sock"):

@@ -79,17 +79,19 @@ def test_transport_deep_root_uses_private_fallback_and_no_worker_alias(
     if oslayer.UNIX_SUN_PATH_BYTES == 104:
         assert plan_transport(ctx, target=A).parent.parent == runtime
     else:
-        # Linux now uses the same guarded sticky-tmp UID fallback as Darwin
-        # when there is no private XDG base. Planning must remain read-only;
-        # the Linux bind/connect and hostile leaf cases run separately.
+        # Linux uses the same guarded sticky-tmp UID fallback as Darwin.
+        # Planning must remain read-only; the Linux bind/connect and hostile
+        # leaf cases run separately.
         selected = plan_transport(ctx, target=A)
         assert selected.fallback
         assert selected.parent.parent == Path("/tmp") / f"ccx-u{os.getuid()}"
         assert oslayer.fits_unix_path(selected.final)
-    # A private XDG_RUNTIME_DIR is the default fallback when none is passed.
+    without_xdg = plan_transport(ctx, target=A)
+    # A private XDG_RUNTIME_DIR never moves the sockets: processes with and
+    # without it must reach the same host and daemon.
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
     default = plan_transport(ctx, target=A)
-    assert default.final == plan.final
+    assert default.final == without_xdg.final
     # Callers (host, codexd) pass no trusted_runtime: creation must agree.
     ensure_transport_parent(ctx, default)
 
