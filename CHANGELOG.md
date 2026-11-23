@@ -21,6 +21,15 @@ All notable changes to ccx are documented here. The format follows
 - When `CCX_ROOT` is too long for socket paths, ccx now always uses
   `/tmp/ccx-u<uid>`. This fixes unreachable workers when shells and services
   have different `XDG_RUNTIME_DIR` settings.
+- An `auto` send to Claude during compaction or a question now gets a busy
+  refusal, and you can send it again with the same delivery ID once the
+  worker is free. Before, ccx asked you to reconcile and refused every later
+  send with that ID.
+- A Claude send refused during compaction now gives `compaction-busy` instead
+  of `busy`.
+- A report for a Codex compaction turn now says there is no reply
+  (`invalid_request`, reason `compaction_turn`). Before, it said the worker
+  was unavailable.
 
 ## [0.3.0] - 2026-11-13
 

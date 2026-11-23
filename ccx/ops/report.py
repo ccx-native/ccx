@@ -445,6 +445,11 @@ def report_worker(
                 expected_source=store.codex_source(owner.worker),
                 timeout=max(0.001, deadline - time.monotonic()),
             )
+            if turn_reports.codex_compaction_turn(handle, record, native_turn, thread):
+                error = InvalidRequest(
+                    "This is a compaction turn; it has no reply to report")
+                error.reason = "compaction_turn"
+                raise error
         else:
             thread = None
         exact = turn_reports.exact_report(store, owner, turn_ref, thread=thread)

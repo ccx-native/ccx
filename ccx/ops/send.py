@@ -172,6 +172,11 @@ def send_turn(
         # A prepared semantic receipt can coexist with an already submitted
         # original native effect. Never revive or dispatch this old ID again.
         effect = store.read_receipt(handle, "claude-delivery", delivery_id)
+        if (effect is not None and effect.get("state") == "submitted-unknown"
+                and prior is not None and prior.get("lastRefusalAtMs")):
+            # The host refused this token and wrote nothing: retry it.
+            store.reopen_refused_native_intent(handle, "claude-delivery", delivery_id)
+            effect = store.read_receipt(handle, "claude-delivery", delivery_id)
         if effect is not None and effect.get("state") != "prepared":
             raise NativeEffectIndeterminate(
                 "original Claude delivery already submitted; reconcile exact id, never revive/replay"
@@ -389,6 +394,7 @@ def send_turn(
     # Leave the semantic receipt PREPARED until the host takes ownership.
     # If we pre-mark it owned, the real host correctly interprets deliver as
     # a replay and returns without ever sending bytes to the PTY.
+    dispatched_ms = int(time.time() * 1000)
     response = store.dispatch_native_intent_once(
         attempt,
         bounded_submit=lambda budget: _native_submit(
@@ -439,6 +445,18 @@ def send_turn(
                          and observed.get("targetTurnRef")))):
             store.revalidate()
             return public(observed)
+        if (response.get("ok") is True and observed is not None
+                and observed.get("state") == "prepared"
+                and (observed.get("lastRefusalAtMs") or 0) >= dispatched_ms):
+            # The host refused (compaction, open question...) and wrote
+            # nothing. Refuse plainly; the same delivery_id can be retried.
+            store.reopen_refused_native_intent(handle, "claude-delivery", delivery_id)
+            raise DeliveryRejected(
+                observed.get("lastRefusalMessage") or "Worker is busy; retry later.",
+                short=worker_id[:8], state=observed.get("lastRefusalState"),
+                refusal=observed.get("lastRefusalCode"), delivery_id=delivery_id,
+                delivery_status="pending",
+            )
         raise NativeEffectIndeterminate(
             "host ownership of the message is unconfirmed"
             + (f" ({response['error']})" if response.get("error") else "")
@@ -578,7 +596,8 @@ def _ensure_original_claude_ready(
         lc = current.get("lifecycle") or {}
         state = reply.get("state") if isinstance(reply, dict) and reply.get("ok") is True else None
         if state in ("busy", "waiting"):
-            refusal = "busy" if state == "busy" else "state_unavailable"
+            refusal = ("compaction-busy" if reply.get("compacting") is True
+                       else "busy" if state == "busy" else "state_unavailable")
             raise DeliveryRejected(
                 f"Worker is {state}; wait until idle to send a new message.",
                 short=worker_id[:8], refusal=refusal, state=state,

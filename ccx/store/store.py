@@ -2330,3 +2330,26 @@ class GenerationStore:
             ):
                 raise StorageIntegrityError("semantic receipt identity mismatch")
             return value
+
+    def reopen_refused_native_intent(self, target: str, family: str,
+                                     operation_id: str) -> None:
+        """Return a submitted-unknown fence to prepared after a host refusal.
+
+        Only for a delivery whose host recorded a refusal and wrote nothing.
+        The host still drops a second delivery of a token it already owns.
+        """
+        with self.lease():
+            owner, _ = self._owned(target)
+            key = hashlib.sha256(operation_id.encode("utf-8")).hexdigest()
+            with self._gen("receipts", family, owner.engine, owner.worker_id) as fd:
+                with _flock_at(fd, key + ".lock", exclusive=True):
+                    self.revalidate()
+                    record = _read_json(fd, key + ".json")
+                    if (record is None or record.get("state") != "submitted-unknown"
+                            or record.get("workerId") != owner.worker_id
+                            or record.get("operationId") != operation_id
+                            or record.get("generation") != self.generation):
+                        return
+                    record["state"] = "prepared"
+                    record["dispatchPermitSha256"] = None
+                    _write_json(fd, key + ".json", record)

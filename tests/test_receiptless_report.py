@@ -480,16 +480,30 @@ def test_codex_exact_report_survives_journal_gaps_but_not_contradictions(
             ops_report.report_worker("codex:" + wid, turn_ref=ref)
 
 
-def test_codex_exact_report_never_reports_a_native_compaction_turn(
+def test_codex_compaction_turn_report_is_a_definitive_refusal(
     original_codex, monkeypatch,
 ):
-    store, _cwd, wid, native_id = original_codex
-    thread = {
-        "id": native_id, "threadSource": f"ccx-worker:{wid}",
-        "turns": [{"id": "native-turn-8", "status": "completed",
-                   "items": [{"type": "contextCompaction", "id": "c1"}]}],
+    from ccx.rpc.local_rpc import _error_from_exception
+
+    store, _cwd, wid, thread_id = original_codex
+    _journal_turn(wid, thread_id)
+    history = {
+        "id": thread_id, "threadSource": f"ccx-worker:{wid}",
+        "turns": [
+            {"id": "compact-latest", "status": "completed", "items": []},
+            {"id": "compact-older", "status": "completed",
+             "items": [{"type": "contextCompaction", "id": "c1"}]},
+        ],
     }
-    monkeypatch.setattr(codex_runtime, "read_thread", lambda *_a, **_k: thread)
-    with pytest.raises(SessionUnavailable, match="Completed Codex turn is unavailable"):
-        ops_report.report_worker("codex:" + wid,
-                                 turn_ref="ccx-turn:codex:v1:native-turn-8")
+    monkeypatch.setattr(codex_runtime, "read_thread",
+                        lambda *_a, **_kw: history)
+    store.mutate_record("codex:" + wid, patches={
+        "lastCompact": {"turnId": "compact-latest"},
+    })
+    for turn in ("compact-latest", "compact-older"):
+        with pytest.raises(InvalidRequest, match="compaction turn") as refused:
+            ops_report.report_worker(
+                "codex:" + wid, turn_ref=f"ccx-turn:codex:v1:{turn}")
+        error = _error_from_exception("r1", refused.value)["error"]
+        assert error["code"] == "invalid_request"
+        assert error["details"]["reason"] == "compaction_turn"

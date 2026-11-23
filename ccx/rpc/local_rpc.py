@@ -1185,6 +1185,8 @@ def _error_from_exception(
             request_id, "runtime_unavailable", str(error), details=details
         )
     if isinstance(error, InvalidRequest):
+        if getattr(error, "reason", None) is not None:
+            details["reason"] = error.reason
         return _error(
             request_id, "invalid_request", str(error), details=details
         )

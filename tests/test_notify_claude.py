@@ -19,7 +19,7 @@ from ccx.notify import daemon as notifyd
 from ccx.controllers import orchestrator
 from ccx.notify import registry as parent_notify
 from ccx.ops import common as protocol_ops
-from ccx.errors import InvalidRequest, OperationConflict, SessionUnavailable
+from ccx.errors import DeliveryRejected, InvalidRequest, OperationConflict, SessionUnavailable
 from ccx.notify.client import ParentNotificationClient
 from ccx.store.store import GenerationStore
 from ccx.store.root import NativeEffectIndeterminate
@@ -220,7 +220,7 @@ def test_original_claude_semantic_receipt_registration_precedes_one_native_input
     assert native_writes==[token]
 
 
-def test_claude_r1_submitted_unknown_prepared_refusal_is_never_replayed(owners,monkeypatch,capsys):
+def test_claude_host_refusal_is_a_plain_refusal_and_same_id_retries(owners,monkeypatch,capsys):
     from ccx.cli.commands import _common as commands
     from argparse import Namespace
     root,store=_activated_child(owners)
@@ -237,20 +237,36 @@ def test_claude_r1_submitted_unknown_prepared_refusal_is_never_replayed(owners,m
         return {'ok':True,'delivery':{'delivery_id':original_id,'status':'pending',
                                       'owned':False}}
 
-    with pytest.raises(NativeEffectIndeterminate):
+    # The host recorded a refusal and wrote nothing: a plain, retryable refusal.
+    with pytest.raises(DeliveryRejected) as refused:
         ops_send.send_turn('claude:'+A,'postpreflight busy child',
             delivery_id=token,notify_parent=True,_native_submit=host_refused)
+    assert (refused.value.refusal,refused.value.delivery_status)==('busy','pending')
     assert writes==[token]
     receipt=claude_delivery.read_receipt('claude:'+A,token)
     assert receipt['state']=='prepared' and receipt['lastRefusalCode']=='busy'
-    assert store.read_receipt('claude:'+A,'claude-delivery',token)['state']=='submitted-unknown'
+    assert claude_delivery.public_receipt(receipt)['recommended_action']=='retry_same_id'
+    assert store.read_receipt('claude:'+A,'claude-delivery',token)['state']=='prepared'
     events=parent_notify.iter_registrations()
     assert len(events)==1 and events[0]['state']=='armed'
     assert notify_settle.settlement_for_registration(events[0]) is None
-    with pytest.raises(NativeEffectIndeterminate):
+    # The same id reaches the host again, as reconcile's retry_same_id says.
+    with pytest.raises(DeliveryRejected):
         ops_send.send_turn('claude:'+A,'postpreflight busy child',
             delivery_id=token,notify_parent=True,_native_submit=host_refused)
-    assert writes==[token] and len(parent_notify.iter_registrations())==1
+    assert writes==[token,token] and len(parent_notify.iter_registrations())==1
+    # A lost reply with no host refusal stays uncertain and is never replayed.
+    def no_answer(handle,sid,prompt,original_id,budget):
+        writes.append(original_id)
+        return {'ok':False,'error':'connection reset'}
+    other='claude-host-lost-reply'
+    with pytest.raises(NativeEffectIndeterminate):
+        ops_send.send_turn('claude:'+A,'lost reply child',delivery_id=other,
+                           _native_submit=no_answer)
+    with pytest.raises(NativeEffectIndeterminate):
+        ops_send.send_turn('claude:'+A,'lost reply child',delivery_id=other,
+                           _native_submit=no_answer)
+    assert writes==[token,token,other]
     assert parent_notify.read_registration(events[0]['eventId'])['state']=='armed'
 
     # CLI maps the same ordinary AND notified uncertainty to original-token exit 6.

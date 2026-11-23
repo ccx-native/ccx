@@ -167,6 +167,25 @@ def codex_native_turn_evidence(
     return {"status": terminals[0]["status"], "error": terminals[0].get("error")}
 
 
+def codex_compaction_turn(
+    child: str, record: dict, turn_id: str, thread: dict | None,
+) -> bool:
+    """Is R a compaction turn, by the worker record, its journal or Codex history?"""
+    from ccx.codex.evidence import build_index, read_journal
+
+    if turn_id in ((record.get("activeCompact") or {}).get("turnId"),
+                   (record.get("lastCompact") or {}).get("turnId")):
+        return True
+    for turn in (thread or {}).get("turns") or []:
+        if isinstance(turn, dict) and turn.get("id") == turn_id and any(
+                isinstance(item, dict) and item.get("type") == "contextCompaction"
+                for item in turn.get("items") or []):
+            return True
+    index = build_index(read_journal(child), health=record.get("evidence"))
+    return any(item.get("itemType") == "contextCompaction"
+               for item in index["items"].get(turn_id, {}).values())
+
+
 def _codex_journal_contradicts(
     child: str, record: dict, thread_id: str, turn_id: str,
 ) -> bool:

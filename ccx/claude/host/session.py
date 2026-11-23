@@ -3443,7 +3443,8 @@ def _run_host(args):
                 if mode == "new_turn_only":
                     # A strict send cannot borrow another delivery's queued
                     # input surface, even while native state still reads IDLE.
-                    refusal_code = "busy"
+                    refusal_code = ("compaction-busy" if state.get("compacting") is not None
+                                    or state.get("compact_clear") is not None else "busy")
                     refusal_message = f"worker busy: {blocker}"
                 else:
                     refusal_code = ("compaction-busy" if state.get("compacting") is not None
