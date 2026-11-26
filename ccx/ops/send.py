@@ -210,13 +210,19 @@ def send_turn(
             raise
     if prior is None or prior.get("state") == "prepared":
         if real_native_transport:
-            # Strict sends may revive; auto may revive only a
-            # recorded stopped original, never a served BUSY/BOOTING turn.
+            # Strict sends may revive; auto may revive only a stopped
+            # original, never a served BUSY/BOOTING turn. A host killed
+            # without its final write (a container restart) leaves a live
+            # state behind, so a host proven dead also counts as stopped.
             # Same-token native effects were fenced before this branch.
+            from ccx.store.liveness import owned_process
+            lifecycle = rec.get("lifecycle") or {}
             if (mode == "new_turn_only"
-                    or (mode == "auto" and
-                        (rec.get("lifecycle") or {}).get("state")
-                        in ("dead", "crashed", "idle-killed", "budget-stopped"))):
+                    or (mode == "auto" and (
+                        lifecycle.get("state")
+                        in ("dead", "crashed", "idle-killed", "budget-stopped")
+                        or owned_process(lifecycle.get("hostPid"),
+                                         lifecycle.get("hostStart")) == "dead"))):
                 ensure_ready(handle, expected_generation=store.generation)
             rec = store.record(handle)
             # No real host -> no first semantic/native receipt creation.

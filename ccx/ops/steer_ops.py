@@ -721,7 +721,7 @@ def finalize_dead_claude_steers(
 ) -> list[str]:
     """Once the previous child is positively dead, settle fenced native steers.
 
-    Never-written owned receipts with no hot entry can be rejected directly.
+    Never-written owned steers with no hot entry can be rejected directly.
     Otherwise, one owner-pinned fd and one bounded scan per unresolved delivery. An
     unreadable/replaced source, unproved child death, absent fence or malformed
     JSONL leaves the receipt unresolved. Hot journal first, then semantic:
@@ -751,8 +751,10 @@ def finalize_dead_claude_steers(
     # even if the native transcript is missing or unreadable.
     for receipt in iter_receipts(owner.worker):
         token = receipt["deliveryId"]
-        if (receipt.get("state") == "owned" and not receipt.get("maybeWritten")
-                and token not in hot_ids):
+        # A new turn the host owned but never wrote is left for the next
+        # host, which delivers it, as before the steer queue.
+        if (receipt.get("state") == "owned" and receipt.get("route") == "steer"
+                and not receipt.get("maybeWritten") and token not in hot_ids):
             mark_rejected(
                 owner.worker, token, code="proven_undelivered",
                 message="previous native Claude child exited before delivery was written",

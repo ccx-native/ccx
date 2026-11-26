@@ -26,6 +26,9 @@ All notable changes to ccx are documented here. The format follows
 
 ### Fixed
 
+- An `auto` send now restarts an idle Claude worker whose host was killed
+  without shutting down, for example by a container restart. Before, it failed
+  with `unavailable` until a `new_turn_only` send restarted it.
 - An invalid `turn.send` mode now gets an error that names the valid modes,
   `new_turn_only` and `auto`. Before, it pointed to `turn.steer`, which is not
   an RPC operation.

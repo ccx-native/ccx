@@ -177,6 +177,9 @@ def test_terminal_steer_public_consumers_never_expose_pending_or_retry(
 def test_dead_child_rejects_unwritten_queued_steers_without_transcript(owners, tmp_path, monkeypatch):
     store, handle, path, head = _fixture(owners, tmp_path, monkeypatch)
     queued = ["queued-a", "queued-b"]
+    # An owned, never-written new turn stays for the next host to deliver.
+    claude_delivery.prepare(handle, "new-turn", "new-turn", mode="new_turn_only")
+    claude_delivery.mark_owned(handle, "new-turn", route="new_turn")
     for token in queued:
         claude_delivery.prepare(handle, token, token, mode="steer_only")
         claude_delivery.mark_owned(handle, token, route="steer",
@@ -194,3 +197,4 @@ def test_dead_child_rejects_unwritten_queued_steers_without_transcript(owners, t
         assert receipt["status"] == "rejected" and receipt["rejection_code"] == "proven_undelivered"
         assert receipt["recommended_action"] == "none"
     assert claude_delivery.read_receipt(handle, head)["state"] == "owned"
+    assert claude_delivery.read_receipt(handle, "new-turn")["state"] == "owned"
