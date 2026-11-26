@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -61,7 +62,8 @@ def host_env(fake):
     runner = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_run_host')
     names = {'stage_paste', 'write_paste', 'stage_semantic_idle_paste',
              'semantic_paste_write_failed', 'semantic_idle_pump',
-             'boundary_deliver_semantic', 'semantic_user_prompt', 'semantic_target_completed'}
+             'semantic_steer_pump', 'semantic_user_prompt', 'semantic_target_completed',
+             'semantic_foreign_turn_start', 'reclaim_missed_turn', 'handle_client_msg'}
     bodies = [n for n in runner.body if isinstance(n, ast.FunctionDef) and n.name in names]
     assert len(bodies) == len(names)
     events, rejected, accepted = [], [], []
@@ -82,7 +84,8 @@ def host_env(fake):
                ensure_turn_instance=lambda *a, **k: 'fixture-turn',
                semantic_hot=lambda _: None,
                semantic_accept=lambda *a, **k: accepted.append(k),
-               semantic_foreign_turn_start=lambda _: pytest.fail('foreign UPS'),
+               first_paste_at=lambda now: now,
+               set_state=lambda value: fake.state.update(current=value),
                rec={'transcript': '/fixture/transcript.jsonl'})
     exec(compile(ast.Module(body=bodies, type_ignores=[]), '<real host image staging>', 'exec'), env)
     return env, slot, events, rejected, accepted
@@ -138,9 +141,8 @@ def test_timeout_uses_existing_clear_and_reject_path(monkeypatch, images, route)
     else:
         fake.state.update(current=H.S.BUSY, active_turn_ref='target')
         slot.update(phase='steer_boundary', route='steer', target_turn_ref='target', maybe_written=False)
-        result = env['boundary_deliver_semantic']({'transcript_path': '/fixture/transcript.jsonl'})
-        assert not result['ok']
-        assert images[0] in result['error']
+        env['semantic_steer_pump']()
+        assert images[0] in slot['write_failure_reason']
         env['semantic_target_completed']('target')
         assert slot['target_settled']
         fake.state.update(current=H.S.IDLE, active_turn_ref=None)
@@ -216,16 +218,15 @@ def test_literal_semantic_pastes_preserve_all_text(monkeypatch, images, tmp_path
     if route == 'boundary':
         fake.state.update(current=H.S.BUSY, active_turn_ref='target')
         slot.update(phase='steer_boundary', maybe_written=False)
-        env['queued_prompt_accepted'] = lambda *a, **k: True
         # An interrupted target holds the same slot for a later input boundary.
         fake.state['interrupt_observation'] = {
             'turn_ref': 'target', 'passive': False, 'interrupt_at': 1,
         }
-        result = env['boundary_deliver_semantic']({'transcript_path': '/fixture/transcript.jsonl'})
-        assert result['pending'] and not fake.writes
+        env['semantic_steer_pump']()
+        assert not fake.writes
         fake.state.pop('interrupt_observation')
-        result = env['boundary_deliver_semantic']({'transcript_path': '/fixture/transcript.jsonl'})
-        assert result['delivered']
+        env['semantic_steer_pump']()
+        assert slot['phase'] == 'await_evidence'
         assert fake.writes.pop()[1] == b'\r'
     else:
         if route == 'held-fallback':
@@ -248,3 +249,93 @@ def test_default_rebuilt_slot_has_no_literal_interpretation():
         'requestedMode': 'auto', 'route': 'steer',
     }, {'literal_text': True})
     assert slot['literal_text'] is False
+
+
+@pytest.mark.parametrize("guard", ["settling", "interrupt", "input_surface", "permission",
+                                  "observed_input", "permission_queue", "compacting",
+                                  "stop_held"])
+def test_immediate_steer_pump_guards(monkeypatch, guard):
+    fake = FakePTY(monkeypatch)
+    env, slot, events, _, _ = host_env(fake)
+    slot.update(phase="steer_boundary", route="steer", target_turn_ref="target",
+                maybe_written=False, text="held steer")
+    fake.state.update(current=H.S.BUSY, active_turn_ref="target")
+    if guard == "settling":
+        fake.state["settling_turn_ref"] = "target"
+    elif guard == "interrupt":
+        fake.state["interrupt_observation"] = {"turn_ref": "target", "passive": False,
+                                               "interrupt_at": 1}
+    elif guard == "input_surface":
+        env["input_surface_write_blocked"] = lambda _: True
+    elif guard == "stop_held":
+        fake.state["stop_held_turn_ref"] = "target"
+    else:
+        fake.state[{"permission": "pending_permission"}.get(guard, guard)] = True
+    env["semantic_steer_pump"]()
+    assert not fake.writes and not events
+    assert slot["phase"] == "steer_boundary"
+    for key in ("settling_turn_ref", "interrupt_observation", "pending_permission",
+                "observed_input", "permission_queue", "compacting", "stop_held_turn_ref"):
+        fake.state.pop(key, None)
+    env["input_surface_write_blocked"] = lambda _: False
+    env["semantic_steer_pump"]()
+    assert slot["phase"] == "await_evidence" and len(slot["writes"]) == 1
+    assert events[-1]["type"] == "semantic_paste_submitted" and events[-1]["route"] == "steer"
+    writes = list(fake.writes)
+    env["semantic_steer_pump"]()
+    assert fake.writes == writes
+
+
+@pytest.mark.parametrize("source", ["foreign", "matching", "missed"])
+def test_unwritten_steer_survives_foreign_start_and_runs_after_idle(monkeypatch, source):
+    fake = FakePTY(monkeypatch)
+    env, slot, events, rejected, accepted = host_env(fake)
+    slot.update(route="steer", phase="new_turn_fallback", target_turn_ref="old",
+                maybe_written=False, text="steer text")
+    if source == "missed":
+        fake.state["turns"] = 1
+        env["reclaim_missed_turn"]()
+        assert fake.state["current"] == H.S.BUSY
+        assert events[-1]["type"] == "turn_start_missed"
+    else:
+        assert not env["semantic_user_prompt"]("steer text" if source == "matching" else "foreign text")
+        fake.state.update(current=H.S.BUSY, active_turn_ref="foreign")
+    assert slot["phase"] == "new_turn_fallback" and slot["target_settled"]
+    assert slot["target_turn_ref"] == "old" and not slot["maybe_written"]
+    assert not rejected and not accepted
+    env["semantic_idle_pump"]()
+    assert not fake.writes
+    fake.state.update(current=H.S.IDLE, active_turn_ref=None)
+    env["semantic_idle_pump"]()
+    fake.advance(1)
+    env["semantic_idle_pump"]()
+    assert fake.writes[-1][1] == b"\r"
+    assert b"steer text" in b"".join(data for _, data in fake.writes)
+    assert not rejected
+
+
+def test_unwritten_strict_send_still_preempted(monkeypatch):
+    fake = FakePTY(monkeypatch)
+    env, slot, events, rejected, accepted = host_env(fake)
+    slot.update(route="new_turn", phase="new_turn", maybe_written=False, text="strict text")
+    assert not env["semantic_user_prompt"]("foreign text")
+    assert rejected[0]["code"] == "preempted"
+    assert not events and not accepted and not fake.writes
+
+
+def test_post_tool_use_ack_does_not_write_or_wait(monkeypatch):
+    fake = FakePTY(monkeypatch)
+    env, slot, events, _, _ = host_env(fake)
+    slot.update(route="steer", phase="steer_boundary", target_turn_ref="target",
+                maybe_written=False, text="held steer")
+    fake.state.update(current=H.S.BUSY, active_turn_ref="target")
+    hooks, replies = [], []
+    env.update(store=SimpleNamespace(revalidate=lambda: None),
+               on_hook_event=lambda event, data: hooks.append((event, data)))
+    sock = SimpleNamespace(sendall=lambda payload: replies.append(json.loads(payload)))
+    data = {"transcript_path": "/fixture/transcript.jsonl"}
+    env["handle_client_msg"](sock, {"op": "hook-event", "event": "PostToolUse", "data": data})
+    assert hooks == [("PostToolUse", data)]
+    assert replies == [{"ok": True, "delivered": False}]
+    assert not fake.writes and not events and fake.now == 100
+    assert slot["phase"] == "steer_boundary"

@@ -66,6 +66,18 @@ def test_claude_same_prefix_separate_receipts_and_conflicting_spec(owners):
     assert delivery.read_receipt(B, "same-token")["promptText"] == "second"
 
 
+def test_owned_timestamp_preserves_queue_order_on_clock_ties(owners, monkeypatch):
+    monkeypatch.setattr(delivery, "now_ms", lambda: 1000)
+    prior = None
+    for token in ("first", "second", "third"):
+        delivery.prepare(A, token, token, mode="steer_only")
+        row = delivery.mark_owned(A, token, route="steer", target_turn_ref="old-turn",
+                                  owned_after_ms=prior)
+        prior = row["ownedAtMs"]
+    assert [delivery.read_receipt(A, token)["ownedAtMs"]
+            for token in ("first", "second", "third")] == [1000, 1001, 1002]
+
+
 def test_claude_rejected_semantic_retry_keeps_original(owners):
     root, store = owners
     delivery.prepare(A, "id", "text", mode="new_turn_only")

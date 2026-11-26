@@ -51,8 +51,7 @@ def _subagent_tool_finished_event(data: dict, duration_ms: int | None) -> dict:
 def subagent_boundary_reply(data) -> dict | None:
     """Hook-event reply for a subagent PostToolUse/SubagentStop, else None.
 
-    Steering is pasted only at the parent's own tool boundaries, where Claude's
-    main loop is paused on the hook."""
+    Subagent hooks are not parent input boundaries."""
     if _hook_subagent_id(data) is None:
         return None
     return {"ok": True, "delivered": False, "reason": "subagent hook"}

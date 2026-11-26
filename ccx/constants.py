@@ -128,17 +128,11 @@ POST_COMPACT_HOLD_GRACE_S = 10.0      # a compact that settles while a real turn
                                       # so the hold is bounded: this much combined hook AND PTY
                                       # silence releases it. A live turn renders its spinner
                                       # continuously, so it never approaches the grace.
-BOUNDARY_SEND_ACK_S = 4.0             # hook relay RPC timeout headroom; singleton steer uses its
-                                      # own short boundary ACK budget below
-BOUNDARY_SEND_POLL_S = 0.02           # native singleton steer enqueue-ack poll cadence
+BOUNDARY_SEND_ACK_S = 4.0             # hook relay RPC timeout headroom
 HOOK_RELAY_RETRY_S = 30.0             # a parent hook relay retries a busy host (full listen backlog) this long
 HOOK_RELAY_RETRY_POLL_S = 0.05        # pause between those connect attempts
 # Durable steering (`ccx steer`). A steer is journaled before it is written to
 # the PTY, so absence of quick evidence is never a reason to write it again.
-STEER_BOUNDARY_ACK_S = 1.0            # max PostToolUse/SubagentStop hold waiting for the native
-                                      # enqueue of a durable steer. Short on purpose: the delivery
-                                      # is already journaled, so a slow enqueue is reconciled off
-                                      # the hook path instead of blocking Claude's tool loop.
 STEER_EVIDENCE_GRACE_S = 300.0        # a delivery pasted with no native evidence at all for this long
                                       # becomes durable `unknown` (never a silent re-paste)
 STEER_OBSERVE_DEFAULT_S = 120.0       # caller-side observation window for stronger placement evidence

@@ -5,6 +5,9 @@ would, so host-loop tests exercise the real select loop, journals and PTY
 writes without a model. Behaviour knobs (``FAKE_MODE``, comma-separated):
 
 * ``nostop``      never send Stop after a submitted prompt;
+* ``steer_queue`` queue input during the fake "turn R"; optional per-steer
+  gates in FAKE_STEER_GATE_DIR control consumption and successor hooks.
+* ``steer_fallback_finish`` gate Stop for ordinary turns after a queued successor.
 * ``render_hold`` keep the initial idle PTY rendering until FAKE_RENDER_GATE;
 * ``ignore_term`` ignore SIGTERM/SIGHUP and outlive a closed PTY.
 * ``FAKE_HOOKS_VIA_SETTINGS=1`` execute original generated hook commands,
@@ -189,6 +192,18 @@ def linger():
         time.sleep(3600)
 
 
+def steer_gate(index, name, *, render=False):
+    path = Path(os.environ["FAKE_STEER_GATE_DIR"]) / f"{index}-{name}"
+    deadline = time.monotonic() + 60
+    while not path.exists():
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"fake steer gate {path.name} never released")
+        if render:
+            os.write(1, b"\r> rendering\r")
+        time.sleep(.02)
+    return path.read_text().strip()
+
+
 if "ignore_term" in MODES:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
@@ -209,6 +224,8 @@ if "render_hold" in MODES:
     if not gate.exists():
         raise RuntimeError("fake initial render gate never released")
 buf = b""
+steer_queue_active = False
+steer_index = 0
 while True:
     try:
         ready, _, _ = select.select([0], [], [], 0.5)
@@ -248,6 +265,40 @@ while True:
         text = raw.replace(b"\x1b[200~", b"").replace(b"\x1b[201~", b"")
         text = text.replace(b"\x03", b"").replace(b"\x15", b"").decode("utf-8", "replace")
         if not text.strip():
+            continue
+        if steer_queue_active:
+            steer_index += 1
+            native_row({"type": "queue-operation", "operation": "enqueue",
+                        "content": text, "uuid": f"enqueue-{steer_index}"})
+            if os.environ.get("FAKE_STEER_GATE_DIR"):
+                action = steer_gate(steer_index, "consume")
+                if action == "next_turn":
+                    hook("Stop", {"last_assistant_message": "Only turn R completed"})
+                    native_row({"type": "queue-operation", "operation": "dequeue",
+                                "content": text, "uuid": f"dequeue-{steer_index}"})
+                    native_row({"type": "user", "uuid": f"successor-{steer_index}",
+                                "message": {"content": text}})
+                    # Let transcript reconciliation beat the successor UPS.
+                    steer_gate(steer_index, "ups")
+                    hook("UserPromptSubmit", {"prompt": text})
+                    (Path(os.environ["FAKE_STEER_GATE_DIR"])
+                     / f"{steer_index}-ups-done").touch()
+                    finish = steer_gate(steer_index, "finish")
+                    if finish != "interrupt":
+                        hook("Stop", {"last_assistant_message": "Successor completed"})
+                        if finish == "render":
+                            steer_gate(steer_index, "idle-release", render=True)
+                    steer_queue_active = False
+                else:
+                    hook("PostToolUse", {"tool_name": "Read",
+                                         "tool_use_id": f"fake-steer-{steer_index}"})
+                    native_row({"type": "queue-operation", "operation": "remove",
+                                "content": text})
+                    native_row({"type": "attachment", "uuid": f"consumed-{steer_index}",
+                                "attachment": {"type": "queued_command", "prompt": text}})
+                    if action == "complete":
+                        hook("Stop", {"last_assistant_message": "Only turn R completed"})
+                        steer_queue_active = False
             continue
         if text.strip() == "/compact":
             if VIA_SETTINGS and "compact_hooks" in MODES:
@@ -445,6 +496,15 @@ while True:
                                          "properties": {"title": {"type": "string"}},
                                          "required": ["title"]},
                 })
+        if "steer_queue" in MODES and text.strip() == "turn R":
+            steer_queue_active = True
+        elif "steer_fallback_finish" in MODES and steer_index:
+            # Gate ordinary fallback turns to verify the held FIFO drains
+            # only after each preceding turn's own Stop.
+            steer_index += 1
+            steer_gate(steer_index, "finish")
+            hook("Stop", {"prompt_id": f"follower-{steer_index}",
+                          "last_assistant_message": "Follower completed"})
         if "nostop" not in MODES:
             # Emulate the native Stop hook's original provider session source
             # and final assistant message. No provider-owned transcript is

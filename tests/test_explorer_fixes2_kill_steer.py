@@ -172,3 +172,25 @@ def test_terminal_steer_public_consumers_never_expose_pending_or_retry(
     assert v1["pending"] is False
     assert v1["recommended_action"] == "none"
     assert len(observed) <= 2  # the hold loop does not poll terminal unknown
+
+
+def test_dead_child_rejects_unwritten_queued_steers_without_transcript(owners, tmp_path, monkeypatch):
+    store, handle, path, head = _fixture(owners, tmp_path, monkeypatch)
+    queued = ["queued-a", "queued-b"]
+    for token in queued:
+        claude_delivery.prepare(handle, token, token, mode="steer_only")
+        claude_delivery.mark_owned(handle, token, route="steer",
+                                   target_turn_ref="ccx-turn:claude:v1:old")
+        assert steer_ops.get_delivery(A, token) is None
+    # Even an unavailable transcript cannot make an unwritten steer ambiguous.
+    @contextmanager
+    def unavailable(*_args):
+        yield None
+    monkeypatch.setattr(transcript, "open_original_claude_source", unavailable)
+    assert set(steer_ops.finalize_dead_claude_steers(
+        store, handle, child_pid=12345, child_start="old-start")) == set(queued)
+    for token in queued:
+        receipt = claude_delivery.public_receipt(claude_delivery.read_receipt(handle, token))
+        assert receipt["status"] == "rejected" and receipt["rejection_code"] == "proven_undelivered"
+        assert receipt["recommended_action"] == "none"
+    assert claude_delivery.read_receipt(handle, head)["state"] == "owned"

@@ -412,6 +412,7 @@ def mark_owned(
     route: str,
     target_turn_ref: str | None = None,
     managed_turn_ordinal: int | None = None,
+    owned_after_ms: int | None = None,
     timeout: float | None = None,
 ) -> dict[str, Any]:
     if route not in ROUTES:
@@ -427,12 +428,17 @@ def mark_owned(
             return value
         if value["state"] != "prepared":
             return value
+        owned_at = now_ms()
+        if owned_after_ms is not None:
+            # The host serializes ownership. Preserve FIFO order on recovery
+            # even when two admissions share a millisecond or the clock steps.
+            owned_at = max(owned_at, owned_after_ms + 1)
         value.update(
             state="owned",
             route=route,
             targetTurnRef=target_turn_ref,
             managedTurnOrdinal=managed_turn_ordinal,
-            ownedAtMs=now_ms(),
+            ownedAtMs=owned_at,
             lastRefusalCode=None,
             lastRefusalMessage=None,
             lastRefusalState=None,

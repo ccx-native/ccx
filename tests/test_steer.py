@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import shlex
 import sys
 import time
 
@@ -44,7 +43,8 @@ def hosted(short_root, tmp_path, monkeypatch):
     launches = _deadline_fake_claude(short_root, tmp_path, monkeypatch)
     input_log = tmp_path / "native-steer-pty.log"
     monkeypatch.setenv("FAKE_LOG", str(input_log))
-    monkeypatch.setenv("FAKE_MODE", "nostop")
+    monkeypatch.setenv("FAKE_MODE", "nostop,steer_queue")
+    monkeypatch.setenv("FAKE_STEER_GATE_DIR", str(tmp_path))
     monkeypatch.setenv("FAKE_HOOKS_VIA_SETTINGS", "1")
     monkeypatch.setenv("FAKE_HOOK_RESULT_LOG", str(tmp_path / "native-hook-ack.jsonl"))
     store = require_ccx_active(short_root)
@@ -109,8 +109,10 @@ def test_busy_steer_is_owned_once_pending_and_cap_text_id_immutable(hosted, mode
     assert receipt["cap"] == cap
     assert submitted["delivery"]["status"] == "pending"
     assert reconcile_turn(handle, delivery_id="steer-one")["status"] == "pending"
-    # Fake has not reached a tool boundary: no second PTY prompt was written.
-    assert input_log.read_bytes() == first_native
+    # No tool boundary yet: the steer has already been pasted.
+    native = eventually(input_log.read_bytes,
+                        lambda data: data.count(b"queued for R\x1b[201~\r") == 1)
+    assert native.startswith(first_native)
     repeated = send_turn(handle, "queued for R", delivery_id="steer-one",
                          mode=mode, cap=cap)
     if mode == "auto":
@@ -121,15 +123,16 @@ def test_busy_steer_is_owned_once_pending_and_cap_text_id_immutable(hosted, mode
         )
         assert auto_python.worker_id == A
         assert auto_python.route == "steer" and auto_python.target_turn_ref == ref
-    assert repeated["delivery"] == submitted["delivery"]
-    assert input_log.read_bytes() == first_native
+    assert repeated["delivery"]["delivery_id"] == submitted["delivery"]["delivery_id"]
+    assert repeated["delivery"]["status"] == "pending"
+    assert input_log.read_bytes() == native
     for changed_text, changed_cap in (
         ("different", cap), ("queued for R", {"5h": 20}),
     ):
         with pytest.raises(cd.ClaudeDeliveryConflict):
             send_turn(handle, changed_text, delivery_id="steer-one",
                       mode=mode, cap=changed_cap)
-    assert input_log.read_bytes() == first_native
+    assert input_log.read_bytes() == native
     assert launches.read_text().splitlines() == ["provider-start"]
 
 
@@ -237,65 +240,17 @@ def test_no_cap_original_digest_is_byte_identical_to_existing_field_spec():
     assert cd.spec_digest({**original, "cap": {"5h": 30}}) != cd.spec_digest(original)
 
 
-# A test-local disposable provider extension: the real fake Claude still runs
-# through original generated settings/hook relays, and a held tool boundary is
-# released explicitly by the test. The generated queued_command event is
-# provider-owned, with the same native transcript path and byte fence.
-def _boundary_provider(tmp_path, monkeypatch):
-    repo = Path(__file__).resolve().parent
-    fake = (repo / "fake_claude.py").read_text(encoding="utf-8")
-    trigger = '        if "nostop" not in MODES:\n'
-    assert fake.count(trigger) == 1
-    extension = '''
-        if "steer_boundary" in MODES and text.strip() == "turn R":
-            from threading import Thread
-            boundary = Path(os.environ["FAKE_BOUNDARY_GATE"])
-            steering = os.environ["FAKE_BOUNDARY_TEXT"]
-            while not boundary.exists():
-                time.sleep(.015)
-            def native_queued():
-                until = time.monotonic() + 6
-                while time.monotonic() < until:
-                    if LOG and Path(LOG).exists() and steering.encode() in Path(LOG).read_bytes():
-                        native_row({"type": "queue-operation", "operation": "enqueue",
-                                    "content": steering, "uuid": "queued-steer"})
-                        time.sleep(.06)
-                        native_row({"type": "user", "uuid": "joined-steer",
-                                    "message": {"content": [
-                                        {"type": "queued_command", "text": steering}]}})
-                        return
-                    time.sleep(.01)
-            Thread(target=native_queued, daemon=True).start()
-            hook("PostToolUse", {"tool_name": "Read", "tool_use_id": "fake-boundary-R"})
-            if "complete_boundary" in MODES:
-                hook("Stop", {"session_id": SESSION_ID,
-                              "last_assistant_message": "Only turn R completed"})
-'''
-    provider = tmp_path / "boundary_fake_claude.py"
-    provider.write_text(fake.replace(trigger, extension + trigger), encoding="utf-8")
-    wrapper = tmp_path / "boundary_fake_wrapper"
-    wrapper.write_text(
-        "#!/bin/sh\nexec " + shlex.quote(sys.executable) + " "
-        + shlex.quote(str(provider)) + ' "$@"\n', encoding="utf-8",
-    )
-    wrapper.chmod(0o700)
-    monkeypatch.setattr(constants, "CLAUDE_BIN", str(wrapper))
-    monkeypatch.setenv("CCX_CLAUDE_BIN", str(wrapper))
-
-
 def test_native_busy_boundary_consumes_once_and_never_borrows_R_completion(
     short_root, tmp_path, monkeypatch,
 ):
     _deadline_fake_claude(short_root, tmp_path, monkeypatch)
-    _boundary_provider(tmp_path, monkeypatch)
     input_log = tmp_path / "boundary-pty.log"
-    trigger = tmp_path / "release-boundary"
+    trigger = tmp_path / "1-consume"
     steer_text = "joining R only"
     monkeypatch.setenv("FAKE_LOG", str(input_log))
-    monkeypatch.setenv("FAKE_MODE", "nostop,steer_boundary,complete_boundary")
+    monkeypatch.setenv("FAKE_MODE", "nostop,steer_queue")
     monkeypatch.setenv("FAKE_HOOKS_VIA_SETTINGS", "1")
-    monkeypatch.setenv("FAKE_BOUNDARY_GATE", str(trigger))
-    monkeypatch.setenv("FAKE_BOUNDARY_TEXT", steer_text)
+    monkeypatch.setenv("FAKE_STEER_GATE_DIR", str(tmp_path))
     handle = f"claude:{A}"
     try:
         _first_wait_original_claude_ready(tmp_path, A)
@@ -306,7 +261,8 @@ def test_native_busy_boundary_consumes_once_and_never_borrows_R_completion(
         assert steer.accepted and steer.status == "accepted-pending"
         assert steer.as_dict()["worker"] == handle
         assert cd.read_receipt(handle, "joins-R")["targetTurnRef"] == ref
-        trigger.touch()
+        eventually(input_log.read_bytes, lambda data: steer_text.encode() in data)
+        _release_gate(tmp_path, 1, "consume", "complete")
         joined = eventually(lambda: reconcile_turn(handle, delivery_id="joins-R"),
                             lambda v: v["delivery"].get("placement") == "current_turn")
         assert joined["turn_ref"] == ref and joined["status"] == "accepted"
@@ -361,7 +317,8 @@ def test_lost_native_ack_same_steer_id_returns_owned_receipt_without_redelivery(
                       mode="steer_only")
     assert again["delivery"]["owned"] is True
     assert again["delivery"]["target_turn_ref"] == ref
-    assert input_log.read_bytes() == before
+    native = eventually(input_log.read_bytes, lambda data: data.count(b"at most once steering") == 1)
+    assert native.startswith(before)
 
 
 def test_timed_out_host_reply_reports_the_owned_receipt(hosted, monkeypatch):
@@ -388,9 +345,8 @@ def test_native_current_turn_steer_merges_cap_and_trips_cached_usage(
 ):
     """Real PTY/native hook boundary; injected usage cache, no network."""
     _deadline_fake_claude(short_root, tmp_path, monkeypatch)
-    _boundary_provider(tmp_path, monkeypatch)
     input_log = tmp_path / "capped-steer-pty.log"
-    trigger = tmp_path / "release-capped-boundary"
+    trigger = tmp_path / "1-consume"
     steer_text = "merge this quota cap"
     cache = tmp_path / "usage.json"
     # Capped host now trusts only a fresh, source-qualified CCX cache.
@@ -410,10 +366,9 @@ def test_native_current_turn_steer_merges_cap_and_trips_cached_usage(
     })
     monkeypatch.setenv("CCX_USAGE_CACHE", str(cache))
     monkeypatch.setenv("FAKE_LOG", str(input_log))
-    monkeypatch.setenv("FAKE_MODE", "nostop,steer_boundary")
+    monkeypatch.setenv("FAKE_MODE", "nostop,steer_queue")
     monkeypatch.setenv("FAKE_HOOKS_VIA_SETTINGS", "1")
-    monkeypatch.setenv("FAKE_BOUNDARY_GATE", str(trigger))
-    monkeypatch.setenv("FAKE_BOUNDARY_TEXT", steer_text)
+    monkeypatch.setenv("FAKE_STEER_GATE_DIR", str(tmp_path))
     handle = f"claude:{A}"
     try:
         _first_wait_original_claude_ready(tmp_path, A)
@@ -484,7 +439,8 @@ def test_public_python_worker_steer_pending_timeout_replay_and_full_identity(hos
                           caps={"5h": 30}, wait=False)
     with pytest.raises(SessionNotFound):
         CcxClient().steer_status(handle, "unknown-steer")
-    assert native.read_bytes() == before
+    after = eventually(native.read_bytes, lambda data: data.count(b"public queued for R") == 1)
+    assert after.startswith(before)
 
 
 @pytest.mark.parametrize("source", ["stdin", "file"])
@@ -526,7 +482,8 @@ def test_public_cli_source_status_idempotent_no_repaste(hosted, tmp_path, source
     repeat = CcxClient().steer(handle, content, delivery_id="cli-steer-one",
                                caps={"5h": 40}, wait=False)
     assert repeat.delivery_id == "cli-steer-one"
-    assert native.read_bytes() == before
+    after = eventually(native.read_bytes, lambda data: data.count(content.encode()) == 1)
+    assert after.startswith(before)
 
 
 def test_public_cli_strict_cap_and_codex_absent_daemon_steer_refusal(hosted, tmp_path):
@@ -632,7 +589,8 @@ def test_interrupt_refusal_only_while_text_may_be_in_claude():
             "maybe_written": False}
     assert refusal(held) is None  # CCX still holds it: Escape cannot lose it
     assert refusal({**held, "route": "new_turn", "phase": "new_turn"}) is None
-    assert "retry in a few seconds" in refusal({**held, "maybe_written": True})
+    assert refusal({**held, "maybe_written": True}) == (
+        "a steer is waiting for Claude's running tool call to end; stop again once it has arrived")
     assert "retry in a few seconds" in refusal(
         {**held, "route": "new_turn", "maybe_written": True})
     assert "reconcile" in refusal({"delivery_id": None})
@@ -646,7 +604,8 @@ def interruptible(short_root, tmp_path, monkeypatch):
     launches = _deadline_fake_claude(short_root, tmp_path, monkeypatch)
     input_log = tmp_path / "native-steer-pty.log"
     monkeypatch.setenv("FAKE_LOG", str(input_log))
-    monkeypatch.setenv("FAKE_MODE", "nostop,manual_interrupt_marker")
+    monkeypatch.setenv("FAKE_MODE", "nostop,manual_interrupt_marker,steer_queue,steer_fallback_finish")
+    monkeypatch.setenv("FAKE_STEER_GATE_DIR", str(tmp_path))
     monkeypatch.setenv("FAKE_HOOKS_VIA_SETTINGS", "1")
     monkeypatch.setenv("FAKE_HOOK_RESULT_LOG", str(tmp_path / "native-hook-ack.jsonl"))
     store = require_ccx_active(short_root)
@@ -657,13 +616,118 @@ def interruptible(short_root, tmp_path, monkeypatch):
         _stop_disposable_original(short_root)
 
 
-def test_interrupt_with_held_steer_stops_turn_and_steer_runs_next(interruptible):
-    handle, store, input_log, launches = interruptible
+def _release_gate(path, index, name, value=""):
+    target = path / f"{index}-{name}"
+    staging = target.with_suffix(".tmp")
+    staging.write_text(value)
+    staging.replace(target)
+
+
+def _admit_steer(handle, token, text, mode="steer_only"):
+    result = send_turn(handle, text, delivery_id=token, mode=mode)
+    assert result["delivery"]["owned"] and result["delivery"]["status"] == "pending"
+    return result
+
+
+def _accepted_receipt(handle, token):
+    return eventually(lambda: cd.read_receipt(handle, token),
+                      lambda r: r["state"] in {"accepted", "delivered"})
+
+
+def test_fifo_steers_and_queue_limit(hosted, tmp_path):
+    from ccx.store.paths import events_ndjson_path
+    from ccx.ops.steer_ops import get_delivery
+
+    handle, store, native, _ = hosted
     ref = _original_busy(handle)
-    submitted = send_turn(handle, "steer held through stop", delivery_id="held-steer",
-                          mode="steer_only")
-    assert submitted["delivery"]["status"] == "pending"
+    texts = [f"queue message {i:02d}" for i in range(9)]
+    tokens = [f"fifo-{i}" for i in range(9)]
+    for i, (token, text) in enumerate(zip(tokens, texts)):
+        _admit_steer(handle, token, text, mode="auto" if i == 1 else "steer_only")
+        receipt = cd.read_receipt(handle, token)
+        assert receipt["targetTurnRef"] == ref
+        if i:
+            assert not receipt["maybeWritten"]
+            assert get_delivery(A, token) is None
+            status = _rpc(handle, {"op": "semantic-status", "delivery_id": token})
+            assert status["delivery"]["owned"] and status["delivery"]["status"] == "pending"
+    events = [json.loads(line) for line in events_ndjson_path(A).read_text().splitlines()]
+    assert [(e["delivery_id"], e.get("queued", 0)) for e in events
+            if e.get("type") == "semantic_owned" and e.get("delivery_id") in tokens] == list(zip(tokens, range(9)))
+    refused = send_turn(handle, "overflow", delivery_id="overflow", mode="steer_only")
+    assert refused["delivery"]["rejection_code"] == "input_surface_busy"
+    assert "full" in refused["delivery"]["rejection_message"]
+    assert not refused["delivery"]["owned"]
+    for i, (token, text) in enumerate(zip(tokens, texts)):
+        data = eventually(native.read_bytes, lambda data: text.encode() in data)
+        assert data.count(text.encode()) == 1
+        assert all(t.encode() not in data for t in texts[i+1:])
+        _release_gate(tmp_path, i+1, "consume", "consume")
+        receipt = _accepted_receipt(handle, token)
+        assert receipt["placement"] == "current_turn"
+        assert receipt["turnRef"] == ref and receipt["deliveryId"] == token
+    data = native.read_bytes()
+    assert all(data.count(t.encode()) == 1 for t in texts)
+    assert [data.index(t.encode()) for t in texts] == sorted(data.index(t.encode()) for t in texts)
+    assert b"overflow" not in data
+
+
+@pytest.mark.parametrize("same_text", [False, True])
+def test_transcript_before_successor_ups_preserves_queued_steer(hosted, tmp_path, same_text):
+    handle, store, native, _ = hosted
+    original = _original_busy(handle)
+    text_a = "successor A"
+    text_b = text_a if same_text else "successor B"
+    _admit_steer(handle, "steer-a", text_a)
+    _admit_steer(handle, "steer-b", text_b)
+    _release_gate(tmp_path, 1, "consume", "next_turn")
+    a = _accepted_receipt(handle, "steer-a")
+    assert a["placement"] == "new_turn" and a["turnRef"] != original
+    ref = a["turnRef"]
+    assert _rpc(handle, {"op": "status"})["activeTurnRef"] == ref
+    assert cd.read_receipt(handle, "steer-b")["maybeWritten"] is False
+    _release_gate(tmp_path, 1, "ups")
+    eventually(lambda: (tmp_path / "1-ups-done").exists(), bool)
+    status = _rpc(handle, {"op": "status"})
+    assert status["activeTurnRef"] == ref and status["state"] == "busy"
+    assert cd.read_receipt(handle, "steer-a")["turnRef"] == ref
+    b = cd.read_receipt(handle, "steer-b")
+    assert b["state"] == "owned" and not b["maybeWritten"]
+    assert native.read_bytes().count(text_a.encode()) == 1
+    _release_gate(tmp_path, 1, "finish", "render")
+    eventually(lambda: _rpc(handle, {"op": "status"}), lambda v: v["state"] == "idle")
+    assert cd.read_receipt(handle, "steer-b")["maybeWritten"] is False
+    with pytest.raises(DeliveryRejected) as refused:
+        send_turn(handle, "must not borrow idle", delivery_id="auto-idle-blocked",
+                  mode="auto")
+    assert refused.value.refusal == "input_surface_busy"
+    assert cd.read_receipt(handle, "auto-idle-blocked")["state"] == "prepared"
+    _release_gate(tmp_path, 1, "idle-release")
+    b = _accepted_receipt(handle, "steer-b")
+    assert b["placement"] == "new_turn" and b["turnRef"] not in {original, ref}
+    assert cd.read_receipt(handle, "steer-a")["turnRef"] == ref
+    data = native.read_bytes()
+    assert data.count(text_a.encode()) == (2 if same_text else 1)
+    if not same_text:
+        assert data.count(text_b.encode()) == 1
+    assert b"must not borrow idle" not in data
+
+
+def test_interrupt_with_held_steer_stops_turn_and_steer_runs_next(interruptible, tmp_path):
+    handle, store, input_log, launches = interruptible
+    original = _original_busy(handle)
+    _admit_steer(handle, "first-steer", "first successor")
+    _admit_steer(handle, "held-steer", "steer held through stop")
+    _admit_steer(handle, "also-held", "steer behind held")
+    _release_gate(tmp_path, 1, "consume", "next_turn")
+    first = _accepted_receipt(handle, "first-steer")
+    ref = first["turnRef"]
+    assert ref != original and first["placement"] == "new_turn"
+    _release_gate(tmp_path, 1, "ups")
+    eventually(lambda: (tmp_path / "1-ups-done").exists(), bool)
+    _release_gate(tmp_path, 1, "finish", "interrupt")
     assert cd.read_receipt(handle, "held-steer")["maybeWritten"] is False
+    assert cd.read_receipt(handle, "also-held")["maybeWritten"] is False
     assert b"steer held through stop" not in input_log.read_bytes()
 
     from ccx.ops.cancel import stop_worker
@@ -671,10 +735,75 @@ def test_interrupt_with_held_steer_stops_turn_and_steer_runs_next(interruptible)
     assert stopped["accepted"] is True and stopped["turn_ref"] == ref, stopped
     eventually(lambda: store.record(handle).get("lastSettledTurn") or {},
                lambda v: v.get("turnRef") == ref and v.get("outcome") == "interrupted")
-    # The held steer goes out once, as the next turn.
-    receipt = eventually(lambda: cd.read_receipt(handle, "held-steer"),
-                         lambda r: r["state"] in {"accepted", "delivered"})
-    assert receipt["placement"] == "new_turn"
+    receipt = _accepted_receipt(handle, "held-steer")
+    assert receipt["placement"] == "new_turn" and receipt["turnRef"] != ref
     assert reconcile_turn(handle, delivery_id="held-steer")["status"] in {"accepted", "settled"}
     assert input_log.read_bytes().count(b"steer held through stop") == 1
+    assert cd.read_receipt(handle, "also-held")["maybeWritten"] is False
+    assert b"steer behind held" not in input_log.read_bytes()
+    _release_gate(tmp_path, 2, "finish")
+    third = _accepted_receipt(handle, "also-held")
+    assert third["placement"] == "new_turn"
+    assert third["turnRef"] not in {original, ref, receipt["turnRef"]}
+    data = input_log.read_bytes()
+    assert data.count(b"steer behind held") == 1
+    assert data.index(b"steer held through stop") < data.index(b"steer behind held")
+    _release_gate(tmp_path, 3, "finish")
+    eventually(lambda: _rpc(handle, {"op": "status"}), lambda v: v["state"] == "idle")
     assert launches.read_text().splitlines() == ["provider-start"]
+
+
+def test_stop_refuses_pasted_unconsumed_steer(hosted, tmp_path):
+    from ccx.ops.cancel import stop_worker
+    from ccx.ops.steer_ops import get_delivery
+    from ccx.rpc.local_rpc import dispatch_full_uuid
+    from ccx.store.paths import events_ndjson_path
+
+    handle, store, native, _ = hosted
+    ref = _original_busy(handle)
+    _admit_steer(handle, "steer-a", "unconsumed steer")
+    _admit_steer(handle, "steer-b", "unwritten follower")
+    # A native enqueue proves the head was pasted, but not yet consumed.
+    eventually(lambda: get_delivery(A, "steer-a")["status"], lambda s: s == "enqueued")
+    before = native.read_bytes()
+    message = "a steer is waiting for Claude's running tool call to end; stop again once it has arrived"
+    with pytest.raises(DeliveryRejected) as exc:
+        stop_worker(handle, timeout=8)
+    assert message in str(exc.value)
+    wire = dispatch_full_uuid({
+        "protocol_version": 2, "request_id": "stop-enqueued", "op": "turn.cancel",
+        "params": {"target": handle, "cancellation_id": "stop-enqueued", "turn_ref": ref},
+        "timeout_ms": 8000,
+    }, store)
+    assert wire["ok"], wire
+    assert wire["result"]["cancellation"]["status"] == "rejected"
+    assert wire["result"]["cancellation"]["reason"] == message
+    assert native.read_bytes() == before
+    assert not cd.read_receipt(handle, "steer-b")["maybeWritten"]
+    events = [json.loads(line) for line in events_ndjson_path(A).read_text().splitlines()]
+    assert not any(e.get("type") == "interrupt_sent" for e in events)
+    _release_gate(tmp_path, 1, "consume", "consume")
+    assert _accepted_receipt(handle, "steer-a")["placement"] == "current_turn"
+    # The refused stop holds the follower for the next turn, so the stop can
+    # now succeed instead of waiting for every queued steer in turn.
+    time.sleep(.5)
+    assert b"unwritten follower" not in native.read_bytes()
+    assert not cd.read_receipt(handle, "steer-b")["maybeWritten"]
+    stop_worker(handle, timeout=8)
+    assert not cd.read_receipt(handle, "steer-b")["maybeWritten"]
+
+
+def test_recover_fifo_and_refuse_multiple_written():
+    from ccx.claude.host.session import _recover_semantic_slots
+    def receipt(token, when, written=False):
+        return {"deliveryId": token, "ownedAtMs": when, "route": "steer",
+                "requestedMode": "steer_only", "targetTurnRef": "old-turn",
+                "maybeWritten": written, "promptText": token}
+    a, b, c = receipt("a", 1), receipt("b", 2), receipt("c", 3)
+    slots = _recover_semantic_slots([c, b, a], {"a": {"status": "pasted"}})
+    assert [s["delivery_id"] for s in slots] == ["a", "b", "c"]
+    assert slots[0]["maybe_written"] and slots[0]["phase"] == "await_evidence"
+    assert all(s["phase"] == "new_turn_fallback" and s["target_settled"]
+               and not s["maybe_written"] for s in slots[1:])
+    with pytest.raises(cd.ClaudeDeliveryConflict, match="multiple potentially written"):
+        _recover_semantic_slots([c, receipt("b", 2, True), a], {"a": {"status": "pasted"}})

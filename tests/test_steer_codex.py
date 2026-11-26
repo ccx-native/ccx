@@ -392,7 +392,7 @@ def test_v1_auto_existing_op_and_codex_capabilities(original_codex):
     rejected = call("turn.send", mode="steer_only", delivery_id="v1-internal-refuse")
     assert rejected["ok"] is False
     assert rejected["error"]["code"] == "invalid_request"
-    assert "turn.steer" in rejected["error"]["message"]
+    assert "auto adds the message to the running turn" in rejected["error"]["message"]
     assert trace.read_text() == before
 
     delivered = call("turn.send", mode="auto", delivery_id="v1-native-auto")

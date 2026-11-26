@@ -81,7 +81,6 @@ from ccx.constants import (
     LATE_HOOK_PROMPT_ID_S,
     SEMANTIC_EVIDENCE_GRACE_S,
     PASSIVE_NATIVE_IDLE_GRACE_S,
-    BOUNDARY_SEND_POLL_S,
     CAP_POLL_INTERVAL_S,
     CCX_EVENTS_KEEP,
     CCX_EVENTS_MAX,
@@ -103,7 +102,6 @@ from ccx.constants import (
     S,
     SEND_FIRST_ACK_S,
     SEND_RETRY_ACK_S,
-    STEER_BOUNDARY_ACK_S,
     USAGE_STALE_LIMIT_S,
     WARMUP_S,
 )
@@ -129,7 +127,6 @@ from ccx.claude.transcript import (
     normalize_semantic_prompt_text,
     prompt_matches,
     prompt_mismatch_event,
-    queued_prompt_accepted,
     read_ai_title,
     refresh_context_observation,
 )
@@ -270,7 +267,7 @@ def _interrupt_refusal_for_delivery(slot: dict | None) -> str | None:
     if not slot.get("maybe_written"):
         return None
     if slot.get("route") == "steer":
-        return "a steer is being handed to Claude; retry in a few seconds"
+        return "a steer is waiting for Claude's running tool call to end; stop again once it has arrived"
     return "a message is being handed to Claude; retry in a few seconds"
 
 
@@ -308,8 +305,41 @@ def _semantic_slot_from_receipt(receipt: dict, hot: dict | None = None) -> dict:
         "target_turn_ref": receipt.get("targetTurnRef"),
         "cap": receipt.get("cap"),
         "phase": phase, "writes": [], "maybe_written": maybe_written,
+        "target_settled": phase == "new_turn_fallback",
         "attempts": attempts,
+        "owned_at_ms": receipt.get("ownedAtMs"),
     }
+
+
+SEMANTIC_QUEUE_LIMIT = 8
+
+
+def _recover_semantic_slots(receipts, hot_by_id: dict) -> list[dict]:
+    """Recover the single potentially written head and FIFO held steers."""
+    slots = []
+    heads = []
+    for receipt in sorted(receipts, key=lambda row: row["ownedAtMs"]):
+        hot = hot_by_id.get(receipt["deliveryId"])
+        slot = _semantic_slot_from_receipt(receipt, hot)
+        if slot["maybe_written"] or hot is not None or slot["route"] == "new_turn":
+            heads.append(slot)
+        else:
+            slots.append(slot)
+    if len(heads) > 1:
+        raise ClaudeDeliveryConflict("multiple potentially written owned semantic deliveries")
+    return heads + slots
+
+
+def _advance_semantic_delivery(state: dict, slot: dict) -> None:
+    """Clear a resolved head and immediately promote the oldest held steer."""
+    if state.get("semantic_delivery") is slot:
+        queue = state.get("semantic_queue") or []
+        promoted = queue.pop(0) if queue else None
+        if (promoted is not None and promoted.get("phase") == "steer_boundary"
+                and promoted.get("target_turn_ref") != state.get("active_turn_ref")):
+            promoted["phase"] = "new_turn_fallback"
+            promoted["target_settled"] = True
+        state["semantic_delivery"] = promoted
 
 
 REQUIRE_IDLE_BUSY = "busy"
@@ -683,6 +713,7 @@ def _run_host(args):
         "active_turn_ref": None,
         "active_turn_delivery_id": None,
         "semantic_delivery": None,
+        "semantic_queue": [],
         "subscribers": set(),
         "clients": {},
         "handshaken_clients": set(),
@@ -1195,35 +1226,38 @@ def _run_host(args):
         except Exception:
             return None
 
-    def semantic_pending_blocker() -> str | None:
-        slot = state.get("semantic_delivery")
-        if slot is not None:
+    def semantic_pending_blocker() -> tuple[str | None, bool]:
+        """Return refusal and whether it is solely a queueable owned head."""
+        while (slot := state.get("semantic_delivery")) is not None:
             delivery_id = slot.get("delivery_id")
             if not delivery_id:
                 # A failed recovery leaves a placeholder without a token; it
                 # still owns the input surface until the worker is reconciled.
                 return ("An earlier message is unresolved; inspect the worker "
-                        "and reconcile its delivery before sending again.")
+                        "and reconcile its delivery before sending again."), False
             prior = read_semantic_receipt(short, delivery_id)
             if prior is not None and prior.get("state") in ("accepted", "rejected", "delivered", "abandoned"):
-                state["semantic_delivery"] = None
+                _advance_semantic_delivery(state, slot)
             else:
-                return unresolved_delivery_refusal(delivery_id, prior)
+                break
         if state.get("compacting") is not None or state.get("compact_clear") is not None:
-            return "Compaction is in progress; try again after it finishes."
-        if state.get("pending_permission"):
-            return "worker is waiting on input"
+            return "Compaction is in progress; try again after it finishes.", False
+        if (state.get("pending_permission") or state.get("observed_input")
+                or state.get("permission_queue")):
+            return "worker is waiting on input", False
+        head_id = slot.get("delivery_id") if slot else None
         try:
-            if unproven_steer_deliveries(short):
-                return "a prior durable delivery may still surface"
-            if pending_steer_deliveries(short):
-                return "a prior durable steer is unresolved"
+            if any(d.get("delivery_id") != head_id for d in unproven_steer_deliveries(short)):
+                return "a prior durable delivery may still surface", False
+            if any(d.get("delivery_id") != head_id for d in pending_steer_deliveries(short)):
+                return "a prior durable steer is unresolved", False
         except Exception as exc:
-            return f"delivery journal unavailable: {exc}"
-        return None
-
-    def semantic_slot_from_receipt(receipt: dict) -> dict:
-        return _semantic_slot_from_receipt(receipt, semantic_hot(receipt["deliveryId"]))
+            return f"delivery journal unavailable: {exc}", False
+        if slot is not None:
+            return unresolved_delivery_refusal(head_id, prior), bool(
+                prior is not None and prior.get("state") == "owned"
+                and prior.get("evidenceStatus") != "foreign-start-after-possible-write")
+        return None, False
 
     permission_preview = _permission_preview
 
@@ -1349,22 +1383,19 @@ def _run_host(args):
             value for value in iter_semantic_receipts(short)
             if value.get("state") == "owned"
         ]
-        if len(owned_semantic) > 1:
-            state["semantic_delivery"] = {
-                "recovery_error": "multiple owned semantic deliveries",
-            }
-            broadcast({
-                "type": "semantic_recovery_error",
-                "reason": "multiple owned semantic deliveries",
-                "delivery_ids": [v.get("deliveryId") for v in owned_semantic],
-            })
-        elif owned_semantic:
-            state["semantic_delivery"] = semantic_slot_from_receipt(owned_semantic[0])
+        hot_by_id = {entry["delivery_id"]: entry
+                     for entry in read_steer_journal(short).get("deliveries") or []}
+        recovered = _recover_semantic_slots(owned_semantic, hot_by_id)
+        if recovered:
+            state["semantic_delivery"] = recovered[0]
+            state["semantic_queue"] = recovered[1:]
+        for position, slot in enumerate(recovered):
             broadcast({
                 "type": "semantic_recovered",
-                "delivery_id": owned_semantic[0].get("deliveryId"),
-                "route": owned_semantic[0].get("route"),
-                "maybe_written": bool(owned_semantic[0].get("maybeWritten")),
+                "delivery_id": slot["delivery_id"],
+                "route": slot["route"],
+                "maybe_written": slot["maybe_written"],
+                **({"queued": position} if position else {}),
             })
     except Exception as exc:
         state["semantic_delivery"] = {"recovery_error": str(exc)}
@@ -2386,8 +2417,7 @@ def _run_host(args):
                 delivery_host_epoch=(hot or {}).get("host_epoch"),
                 current_host_epoch=event_epoch,
             )
-        if state.get("semantic_delivery") is slot:
-            state["semantic_delivery"] = None
+        _advance_semantic_delivery(state, slot)
         broadcast({
             "type": "semantic_accepted",
             "delivery_id": delivery_id,
@@ -2434,8 +2464,7 @@ def _run_host(args):
                 "reason": str(exc),
             })
             return False
-        if state.get("semantic_delivery") is slot:
-            state["semantic_delivery"] = None
+        _advance_semantic_delivery(state, slot)
         broadcast({
             "type": "semantic_rejected",
             "delivery_id": delivery_id,
@@ -2516,8 +2545,7 @@ def _run_host(args):
         if receipt is None:
             return
         if receipt.get("state") in {"accepted", "rejected", "delivered", "abandoned"}:
-            if state.get("semantic_delivery") is slot:
-                state["semantic_delivery"] = None
+            _advance_semantic_delivery(state, slot)
             return
 
         hot = semantic_hot(delivery_id)
@@ -2527,6 +2555,14 @@ def _run_host(args):
                 code="proven_undelivered",
                 message=hot.get("reason") or "semantic delivery proven undelivered",
             )
+            return
+
+        # An unwritten held steer cannot have produced a matching transcript
+        # row. In particular, a foreign prompt with identical text is not
+        # evidence for this slot. A pasted hot entry still repairs the
+        # cross-store attempt gap as before.
+        if (slot.get("route") == "steer" and not slot.get("maybe_written")
+                and hot is not None and hot.get("status") == "accepted"):
             return
 
         if hot is not None:
@@ -2647,6 +2683,10 @@ def _run_host(args):
             except Exception:
                 pass
             return
+        if slot.get("route") == "steer":
+            slot["phase"] = "new_turn_fallback"
+            slot["target_settled"] = True
+            return
         semantic_reject_unwritten(
             slot,
             code="preempted",
@@ -2661,7 +2701,7 @@ def _run_host(args):
         expected = normalize_semantic_prompt_text(slot.get("text") or "").strip()
         matches = prompt_matches(expected, prompt)
         if matches and slot.get("maybe_written"):
-            # For a boundary steer, Claude can fire UserPromptSubmit when it
+            # For a steer, Claude can fire UserPromptSubmit when it
             # accepts/enqueues the queued input while the target turn is still
             # running. live evidence shows that this is not a new-turn boundary:
             # the actual placement is later proven by queued_command attachment
@@ -2723,22 +2763,21 @@ def _run_host(args):
         return False
 
     def semantic_target_completed(turn_ref: str | None) -> None:
-        slot = current_semantic_slot()
-        if slot is None or slot.get("route") != "steer":
-            return
-        if not turn_ref or slot.get("target_turn_ref") != turn_ref:
-            return
-        if slot.get("maybe_written"):
-            if slot.get("phase") != "paste_write_failed":
-                slot["phase"] = "await_evidence"
+        for slot in [current_semantic_slot(), *state.get("semantic_queue", [])]:
+            if (slot is None or slot.get("route") != "steer" or not turn_ref
+                    or slot.get("target_turn_ref") != turn_ref):
+                continue
             slot["target_settled"] = True
-            return
-        slot["phase"] = "new_turn_fallback"
-        broadcast({
-            "type": "semantic_boundary_fallback",
-            "delivery_id": slot["delivery_id"],
-            "target_turn_ref": turn_ref,
-        })
+            if slot.get("maybe_written"):
+                if slot.get("phase") != "paste_write_failed":
+                    slot["phase"] = "await_evidence"
+                continue
+            slot["phase"] = "new_turn_fallback"
+            broadcast({
+                "type": "semantic_boundary_fallback",
+                "delivery_id": slot["delivery_id"],
+                "target_turn_ref": turn_ref,
+            })
 
     def prepare_semantic_write(slot: dict) -> bool:
         """Durably mark possible PTY delivery before any prompt bytes are written."""
@@ -2807,77 +2846,48 @@ def _run_host(args):
         slot["paste_offset"] = offset
         return True
 
-    def boundary_deliver_semantic(data: dict) -> dict | None:
+    def semantic_steer_pump() -> None:
         slot = current_semantic_slot()
-        if slot is None or slot.get("phase") != "steer_boundary":
-            return None
+        if (slot is None or slot.get("phase") != "steer_boundary"
+                or slot.get("maybe_written")):
+            return
         if state["current"] != S.BUSY:
-            return None
+            return
         target = slot.get("target_turn_ref")
-        if target and target == state.get("settling_turn_ref"):
-            return {"ok": True, "delivered": False, "pending": True,
-                    "reason": "target turn is settling"}
+        if (not target or state.get("active_turn_ref") != target
+                or target == state.get("settling_turn_ref")
+                or target == state.get("stop_held_turn_ref")):
+            # A refused stop holds further steers for the next turn, so the
+            # stop succeeds once the steer already pasted has arrived.
+            return
         if input_surface_write_blocked(state):
-            return {"ok": True, "delivered": False, "pending": True,
-                    "reason": "local input residue clear pending"}
-        if not target or state.get("active_turn_ref") != target:
-            return None
-        if slot.get("maybe_written"):
-            return {"ok": True, "delivered": False, "pending": True}
+            return
+        if (state.get("pending_permission") or state.get("observed_input")
+                or state.get("permission_queue") or state.get("compacting") is not None):
+            return
         interrupting = state.get("interrupt_observation") or {}
         if (interrupting.get("turn_ref") == target and interrupting.get("passive") is False
                 and interrupting.get("interrupt_at") is not None):
-            # CCX sent Escape to this turn: keep the steer for the next turn
-            # rather than queueing it into a turn that is stopping.
-            return {"ok": True, "delivered": False, "pending": True,
-                    "reason": "target turn is being interrupted"}
-
-        transcript_path = data.get("transcript_path")
-        if not transcript_path:
-            return {"ok": True, "delivered": False, "reason": "hook has no transcript_path"}
+            # CCX sent Escape: keep the steer for the next turn.
+            return
 
         if not prepare_semantic_write(slot):
-            return {"ok": True, "delivered": False, "pending": True,
-                    "reason": "semantic write intent not yet durable"}
-
-        before_ms = int((time.time() - 0.1) * 1000)
+            return
         if not write_paste(slot["text"], literal=slot.get("literal_text", False)):
             semantic_paste_write_failed(slot, "pty-write-failed")
-            return {"ok": False, "delivered": False, "pending": True,
-                    "error": slot.get("write_failure_reason") or "PTY write failed"}
+            return
 
         now = time.time()
+        slot["phase"] = "await_evidence"
         slot["writes"].append(now)
         state["last_activity"] = now
         state["active_cap"] = _merge_caps([state.get("active_cap"), slot.get("cap")])
         state["last_cap_poll"] = 0.0
-        deadline = now + STEER_BOUNDARY_ACK_S
-        # Scan only what Claude wrote after the paste fence. The fence is a
-        # size of the worker's own transcript; any other file is scanned whole.
-        fence = slot.get("paste_offset")
-        try:
-            same_file = (transcript_path == rec["transcript"]
-                         or os.path.samefile(transcript_path, rec["transcript"]))
-        except OSError:
-            same_file = False
-        if not same_file or type(fence) is not int or fence < 0:
-            fence = 0
-        while time.time() < deadline:
-            if queued_prompt_accepted(transcript_path, slot["text"], after_ms=before_ms,
-                                      after_offset=fence):
-                reconcile_semantic_delivery()
-                return {"ok": True, "delivered": True,
-                        "delivery_id": slot["delivery_id"]}
-            time.sleep(BOUNDARY_SEND_POLL_S)
-
-        slot["phase"] = "await_evidence"
         broadcast({
-            "type": "semantic_awaiting_evidence",
+            "type": "semantic_paste_submitted",
             "delivery_id": slot["delivery_id"],
             "route": "steer",
         })
-        return {"ok": True, "delivered": False, "pending": True,
-                "reason": "awaiting native delivery evidence"}
 
     def semantic_paste_write_failed(slot: dict, code: str) -> None:
         # The worker can be healthy while its input/output PTY buffers are
@@ -2991,6 +3001,10 @@ def _run_host(args):
         reconcile_semantic_delivery()
         slot = current_semantic_slot()
         if slot is None or slot.get("phase") not in {"new_turn", "new_turn_fallback"}:
+            return
+        # Reconciliation may have discovered the preceding delivery's native
+        # new turn and promoted a fallback. It must wait for that turn to end.
+        if state["current"] != S.IDLE or state.get("active_turn_ref"):
             return
 
         now = time.time()
@@ -3432,14 +3446,24 @@ def _run_host(args):
                 client_sock.sendall((json.dumps(semantic_reply(delivery_id)) + "\n").encode())
                 return
 
-            blocker = semantic_pending_blocker()
+            blocker, queueable = semantic_pending_blocker()
             current_state = state["current"]
             route = None
             target_turn_ref = None
             refusal_code = None
             refusal_message = None
+            queued = 0
 
-            if blocker is not None:
+            if (queueable and mode in {"auto", "steer_only"} and current_state == S.BUSY
+                    and state.get("active_turn_ref")):
+                if len(state["semantic_queue"]) < SEMANTIC_QUEUE_LIMIT:
+                    route = "steer"
+                    target_turn_ref = state["active_turn_ref"]
+                    queued = len(state["semantic_queue"]) + 1
+                else:
+                    refusal_code = "input_surface_busy"
+                    refusal_message = "Steer queue is full (8 waiting steers); try again later."
+            elif blocker is not None:
                 if mode == "new_turn_only":
                     # A strict send cannot borrow another delivery's queued
                     # input surface, even while native state still reads IDLE.
@@ -3523,6 +3547,9 @@ def _run_host(args):
                     route=route,
                     target_turn_ref=target_turn_ref,
                     managed_turn_ordinal=state["turns"] + 1,
+                    owned_after_ms=max(s["owned_at_ms"] for s in
+                                       [state["semantic_delivery"], *state["semantic_queue"]])
+                    if queued else None,
                     timeout=SEMANTIC_LOCK_TIMEOUT_S,
                 )
             except Exception as exc:
@@ -3531,45 +3558,7 @@ def _run_host(args):
                 }) + "\n").encode())
                 return
 
-            try:
-                hot, _ = begin_steer_delivery(
-                    short,
-                    delivery_id=delivery_id,
-                    text=text,
-                    transcript=rec["transcript"],
-                    host_epoch=event_epoch,
-                    state=current_state,
-                    cap=cap,
-                    requested_mode=mode,
-                    route=route,
-                    target_turn_ref=target_turn_ref,
-                    timeout=STEER_LOCK_TIMEOUT_S,
-                )
-            except Exception as exc:
-                broadcast({
-                    "type": "semantic_hot_journal_deferred",
-                    "delivery_id": delivery_id,
-                    "reason": str(exc),
-                })
-                hot = None
-
-            if hot is not None and (
-                hot.get("text") != text
-                or hot.get("route") not in (None, route)
-                or hot.get("cap") != cap
-                or hot.get("requested_mode") != mode
-                or hot.get("target_turn_ref") != target_turn_ref
-            ):
-                mark_semantic_rejected(
-                    short, delivery_id,
-                    code="hot_journal_conflict",
-                    message="hot delivery journal conflicts with semantic receipt",
-                    timeout=SEMANTIC_LOCK_TIMEOUT_S,
-                )
-                client_sock.sendall((json.dumps(semantic_reply(delivery_id)) + "\n").encode())
-                return
-
-            state["semantic_delivery"] = {
+            slot = {
                 "delivery_id": delivery_id,
                 "text": text,
                 "literal_text": receipt.get("literalText", False),
@@ -3581,16 +3570,42 @@ def _run_host(args):
                 "writes": [],
                 "maybe_written": False,
                 "attempts": 0,
+                "owned_at_ms": receipt["ownedAtMs"],
                 "queued_at": time.time(),
             }
+            if queued:
+                # The durable semantic receipt owns this prompt. Do not create
+                # a native evidence fence until it becomes the head.
+                state["semantic_queue"].append(slot)
+            else:
+                hot = ensure_semantic_hot(slot)
+                if hot is not None and (
+                    hot.get("text") != text
+                    or hot.get("route") not in (None, route)
+                    or hot.get("cap") != cap
+                    or hot.get("requested_mode") != mode
+                    or hot.get("target_turn_ref") != target_turn_ref
+                ):
+                    mark_semantic_rejected(
+                        short, delivery_id,
+                        code="hot_journal_conflict",
+                        message="hot delivery journal conflicts with semantic receipt",
+                        timeout=SEMANTIC_LOCK_TIMEOUT_S,
+                    )
+                    client_sock.sendall((json.dumps(semantic_reply(delivery_id)) + "\n").encode())
+                    return
+                state["semantic_delivery"] = slot
             broadcast({
                 "type": "semantic_owned",
                 "delivery_id": delivery_id,
                 "mode": mode,
                 "route": route,
                 "target_turn_ref": target_turn_ref,
+                **({"queued": queued} if queued else {}),
             })
             client_sock.sendall((json.dumps(semantic_reply(delivery_id)) + "\n").encode())
+            if route == "steer":
+                semantic_steer_pump()
         elif op == "semantic-status":
             delivery_id = msg.get("delivery_id")
             reconcile_semantic_delivery()
@@ -3682,7 +3697,7 @@ def _run_host(args):
                     "state": state["current"],
                 }) + "\n").encode())
                 return
-            if state.get("semantic_delivery") is not None:
+            if state.get("semantic_delivery") is not None or state["semantic_queue"]:
                 client_sock.sendall((json.dumps({
                     "ok": False,
                     "error": "compact requires no semantic delivery in flight",
@@ -4058,6 +4073,17 @@ def _run_host(args):
             try:
                 pending_steers = [public_steer_delivery(d)
                                   for d in pending_steer_deliveries(short)]
+                # Held slots do not have hot journal entries until they are
+                # promoted and written. They are still pending input work.
+                pending_ids = {d["delivery_id"] for d in pending_steers}
+                for slot in [current_semantic_slot(), *state["semantic_queue"]]:
+                    if slot is not None and slot["delivery_id"] not in pending_ids:
+                        pending_steers.append(public_steer_delivery({
+                            "delivery_id": slot["delivery_id"],
+                            "status": "accepted",
+                            "attempts": slot.get("attempts", 0),
+                            "text_len": len(slot["text"]),
+                        }))
             except Exception as exc:
                 pending_steers = []
                 steer_journal_error = str(exc)
@@ -4128,6 +4154,7 @@ def _run_host(args):
                 return
             refusal = _interrupt_refusal_for_delivery(state.get("semantic_delivery"))
             if refusal is not None:
+                state["stop_held_turn_ref"] = current_ref
                 client_sock.sendall((json.dumps({
                     "ok": False,
                     "definitive": True,
@@ -4372,12 +4399,10 @@ def _run_host(args):
                     return
             on_hook_event(event, data)
             if event in ("PostToolUse", "PostToolUseFailure", "SubagentStop"):
-                # Existing boundary machinery is unchanged for success. Failed
-                # tools still require a same-stream hook acknowledgement.
+                # Parent boundaries acknowledge immediately. Steering is
+                # submitted by the pump, not while Claude waits for a hook.
                 reply = (subagent_boundary_reply(data)
                          if event != "PostToolUseFailure" else None)
-                if reply is None and event != "PostToolUseFailure":
-                    reply = boundary_deliver_semantic(data)
                 if reply is None:
                     reply = {"ok": True, "delivered": False}
                 client_sock.sendall((json.dumps(reply) + "\n").encode())
@@ -4965,15 +4990,17 @@ def _run_host(args):
             if pending_context is not None:
                 _broadcast_context(pending_context)
 
-            # Reconcile the one original semantic delivery; only native evidence
+            # Reconcile the head of the semantic queue; only native evidence
             # can advance placement, and reconciliation never re-pastes.
             reconcile_semantic_delivery()
+            semantic_steer_pump()
             semantic_idle_pump()
 
-            # A singleton semantic delivery is real work, not user idleness.
+            # Pending semantic deliveries are real work, not user idleness.
             # idle_timeout_s=0 disables the idle-killer entirely.
             if (idle_timeout_s > 0 and state["current"] == S.IDLE
-                    and state["semantic_delivery"] is None and not hub.attached):
+                    and state["semantic_delivery"] is None and not state["semantic_queue"]
+                    and not hub.attached):
                 idle_for = time.time() - state["last_activity"]
                 if idle_for > idle_timeout_s:
                     # A worker may sit IDLE while a `Bash(run_in_background)` process

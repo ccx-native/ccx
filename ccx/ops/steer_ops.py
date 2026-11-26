@@ -721,13 +721,15 @@ def finalize_dead_claude_steers(
 ) -> list[str]:
     """Once the previous child is positively dead, settle fenced native steers.
 
-    One owner-pinned fd and one bounded scan per unresolved delivery. An
+    Never-written owned receipts with no hot entry can be rejected directly.
+    Otherwise, one owner-pinned fd and one bounded scan per unresolved delivery. An
     unreadable/replaced source, unproved child death, absent fence or malformed
     JSONL leaves the receipt unresolved. Hot journal first, then semantic:
     a crash between writes is repaired from the hot terminal on next kill/revive.
     No text is ever sent or replayed.
     """
-    from ccx.claude.delivery import (read_receipt, finalize_dead_steer)
+    from ccx.claude.delivery import (read_receipt, iter_receipts, mark_rejected,
+                                     finalize_dead_steer)
     from ccx.store.liveness import owned_process
     from ccx.claude.transcript import (
         _block_text, _has_queued_command_marker, _iter_transcript,
@@ -741,17 +743,31 @@ def finalize_dead_claude_steers(
     if (not isinstance(child_pid, int) or child_pid <= 0
             or not child_start or owned_process(child_pid, child_start) != "dead"):
         return []
-    entries = [d for d in read_journal(owner.worker_id).get("deliveries", [])
+    journal_entries = read_journal(owner.worker_id).get("deliveries", [])
+    hot_ids = {d.get("delivery_id") for d in journal_entries}
+    resolved: list[str] = []
+    # Held semantic deliveries have no native write fence at all. With the
+    # original child positively dead, they are definitively undelivered,
+    # even if the native transcript is missing or unreadable.
+    for receipt in iter_receipts(owner.worker):
+        token = receipt["deliveryId"]
+        if (receipt.get("state") == "owned" and not receipt.get("maybeWritten")
+                and token not in hot_ids):
+            mark_rejected(
+                owner.worker, token, code="proven_undelivered",
+                message="previous native Claude child exited before delivery was written",
+            )
+            resolved.append(token)
+    entries = [d for d in journal_entries
                if d.get("status") in
                (RECONCILABLE_STATUSES | {"delivered", "abandoned", "consumed", "started"})]
     if not entries:
-        return []
-    resolved: list[str] = []
+        return resolved
     record = store.record(owner.worker)
     # The native owner/source is checked with descriptor-pinned origin binding.
     with open_original_claude_source(store, owner, record) as source:
         if source is None:
-            return []
+            return resolved
         pinned, stat, eof, path, _parent = source
         claimed: dict[tuple, str] = {}
         for row in read_journal(owner.worker_id).get("deliveries", []):

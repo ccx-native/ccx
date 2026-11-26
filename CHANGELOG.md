@@ -12,12 +12,23 @@ All notable changes to ccx are documented here. The format follows
 
 ### Changed
 
+- A steer sent during a Claude tool call now reaches Claude when that call
+  ends. Before, it arrived one tool call later.
+- You can steer a busy Claude worker several times in a row. Up to eight
+  steers can wait behind the one being delivered. They arrive in order, each
+  with its own delivery ID. Before, another steer was refused until the first
+  arrived. `ccx stop` is still refused while a steer is on its way to Claude.
+  After that refusal, the steers behind it wait for the next turn, so the
+  next stop goes through.
 - Claude workers send the next message about 0.5 s after startup or the
   previous turn ends, down from 4–5 s. Claude Code's hook helper starts
   about 100 ms faster before each turn and around each tool call.
 
 ### Fixed
 
+- An invalid `turn.send` mode now gets an error that names the valid modes,
+  `new_turn_only` and `auto`. Before, it pointed to `turn.steer`, which is not
+  an RPC operation.
 - When `CCX_ROOT` is too long for socket paths, ccx now always uses
   `/tmp/ccx-u<uid>`. This fixes unreachable workers when shells and services
   have different `XDG_RUNTIME_DIR` settings.

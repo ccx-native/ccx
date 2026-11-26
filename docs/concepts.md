@@ -144,7 +144,10 @@ lists what differs between the engines.
 
 ## Known limitations
 
-- **No queue behind a busy worker.** `send` refuses; use `steer`, or wait and send.
+- **No queue for `send` when a worker is busy.** Use `steer`, or wait and send.
+  You can steer several times in a row: Codex adds each steer to the running
+  turn, while Claude takes them in order, with up to eight waiting behind the
+  one being delivered.
 - **Import needs an idle session.** Claude Code background agents, Claude
   sessions with a question pending, and Codex threads with a turn running
   can't be imported.

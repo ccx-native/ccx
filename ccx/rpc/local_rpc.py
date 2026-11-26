@@ -806,7 +806,7 @@ def _op_turn_send(
         mode = _optional_text(params, "mode", allow_null=False)
         if mode not in {"new_turn_only", "auto"}:
             raise InvalidRequest(
-                "turn.send cannot steer a running turn; use turn.steer instead"
+                "turn.send mode must be new_turn_only or auto; auto adds the message to the running turn"
             )
         kwargs["mode"] = mode
     if "notify_parent" in params:
