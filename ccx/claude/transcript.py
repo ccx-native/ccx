@@ -361,6 +361,13 @@ _ESCAPED_PASTED_CONTENT_RE = re.compile(
 )
 
 
+# Claude may also wrap only part of a prompt; unwrap each complete envelope.
+_INNER_PASTED_CONTENT_RE = re.compile(
+    r"""\n*<pasted_content id="([^"]+)">\n(.*?)\n</pasted_content id="\1">\n?""",
+    re.DOTALL,
+)
+
+
 # Claude stores a typed `<pasted_content>` tag escaped as `<\\pasted_content>`.
 _ESCAPED_TAG_RE = re.compile(r"<\\(/?pasted_content)")
 _IMAGE_PLACEHOLDER_RE = re.compile(r"\[Image #\d+\]")
@@ -375,6 +382,8 @@ def normalize_semantic_prompt_text(value: str | None) -> str:
              or _ESCAPED_PASTED_CONTENT_RE.match(value))
     if match is not None:
         value = match.group(2)
+    else:
+        value = _INNER_PASTED_CONTENT_RE.sub(lambda m: "\n" + m.group(2) + "\n", value)
     return _ESCAPED_TAG_RE.sub(r"<\1", paste_normalized(value))
 
 

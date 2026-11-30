@@ -636,6 +636,30 @@ def mark_settled(
     return _mutate(short, delivery_id, timeout=timeout, mutate=mutate)
 
 
+def mark_released(
+    short: str,
+    delivery_id: str,
+    *,
+    reason: str,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """End a written delivery that native evidence can no longer place.
+
+    It may have reached Claude, so it is never resent: the receipt becomes
+    ``abandoned`` (public status unknown) and later sends go ahead.
+    """
+    def mutate(value: dict[str, Any]) -> dict[str, Any]:
+        if value["state"] in TERMINAL_STATES:
+            return value
+        if value["state"] != "owned":
+            raise ClaudeDeliveryError("only an owned Claude delivery can be released")
+        value.update(state="abandoned", evidenceStatus="released-unconfirmed",
+                     releaseReason=reason, promptText=None)
+        return value
+
+    return _mutate(short, delivery_id, timeout=timeout, mutate=mutate)
+
+
 def mark_rejected(
     short: str,
     delivery_id: str,

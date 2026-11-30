@@ -10,6 +10,8 @@ writes without a model. Behaviour knobs (``FAKE_MODE``, comma-separated):
 * ``steer_fallback_finish`` gate Stop for ordinary turns after a queued successor.
 * ``render_hold`` keep the initial idle PTY rendering until FAKE_RENDER_GATE;
 * ``ignore_term`` ignore SIGTERM/SIGHUP and outlive a closed PTY.
+* ``rewrite_prompt`` record ``[rewrite-me]`` in a prompt as ``[rewritten]``,
+  like a rewrite of Claude Code's that CCX can't match.
 * ``FAKE_HOOKS_VIA_SETTINGS=1`` execute original generated hook commands,
   instead of sending directly to the host socket (opt-in integration tests).
 * ``compact_hooks`` (generated settings only) emit real /compact UPS and Stop;
@@ -266,6 +268,8 @@ while True:
         text = text.replace(b"\x03", b"").replace(b"\x15", b"").decode("utf-8", "replace")
         if not text.strip():
             continue
+        if "rewrite_prompt" in MODES:
+            text = text.replace("[rewrite-me]", "[rewritten]")
         if steer_queue_active:
             steer_index += 1
             native_row({"type": "queue-operation", "operation": "enqueue",

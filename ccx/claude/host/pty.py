@@ -116,6 +116,21 @@ def paste_chunks(text: str, max_newlines: int,
     return chunks
 
 
+_BIDI_CONTROLS = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def claude_paste_text(text: str) -> str:
+    """``text`` as Claude Code would keep it, for pasting (2.1.332).
+
+    While Claude Code's editor holds a bidirectional control character
+    (U+200E, U+202A...), it ignores the first Enter, so the message was never
+    submitted; it drops them from the saved prompt anyway. It also turns
+    U+2028/U+2029 into line breaks, which must count toward the line limit
+    of each paste or Claude wraps the paste in a <pasted_content> tag.
+    """
+    return _BIDI_CONTROLS.sub("", text).replace("\u2028", "\n").replace("\u2029", "\n")
+
+
 def prompt_paste(text: str, rows: int) -> tuple[bytes, float, int]:
     """Frame a prompt for Claude's editor: ``(payload, submit_delay, pastes)``.
 

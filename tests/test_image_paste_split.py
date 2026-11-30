@@ -148,3 +148,25 @@ def test_a_send_after_a_mismatched_turn_says_why_it_is_refused():
     for receipt in (None, {"state": "owned"}):
         assert unresolved_delivery_refusal("d1", receipt).startswith(
             "An earlier message (delivery d1) is still unresolved")
+
+
+def test_claude_paste_text_keeps_what_claude_keeps_and_still_matches():
+    # Claude Code 2.1.332 ignores the first Enter while its editor holds a
+    # bidirectional control, and saves the prompt without them.
+    from ccx.claude.host.pty import claude_paste_text
+    sent = "rtl \u200f embed \u202aLTR\u202c isolate \u2066x\u2069 arabic \u061c end"
+    pasted = claude_paste_text(sent)
+    assert pasted == "rtl  embed LTR isolate x arabic  end"
+    assert transcript.prompt_matches(sent, pasted)
+    assert claude_paste_text("pediatr\u00eda \u2060 \u200b") == "pediatr\u00eda \u2060 \u200b"
+    # Claude turns these into line breaks; they must count as lines.
+    assert claude_paste_text("a\u2028b\u2029c") == "a\nb\nc"
+
+
+def test_an_envelope_around_part_of_a_prompt_still_matches():
+    sent = "intro\n" + "\n".join(f"line {i}" for i in range(6)) + "\nend"
+    saved = ("intro\n\n<pasted_content id=\"d8e0\">\n"
+             + "\n".join(f"line {i}" for i in range(6))
+             + "\n</pasted_content id=\"d8e0\">\nend")
+    assert transcript.prompt_matches(sent, saved)
+    assert not transcript.prompt_matches(sent, saved.replace("line 3", "line 9"))

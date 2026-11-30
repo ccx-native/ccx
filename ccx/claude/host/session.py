@@ -26,6 +26,7 @@ from ccx.claude.delivery import (
     mark_evidence as mark_semantic_evidence,
     mark_owned as mark_semantic_owned,
     mark_rejected as mark_semantic_rejected,
+    mark_released as mark_semantic_released,
     mark_settled as mark_semantic_settled,
     mark_retryable_refusal as mark_semantic_refusal,
     prepare as prepare_semantic_delivery,
@@ -101,6 +102,8 @@ from ccx.constants import (
     PTY_WRITE_TIMEOUT_S,
     S,
     SEND_FIRST_ACK_S,
+    UNCONFIRMED_RELEASE_IDLE_S,
+    UNCONFIRMED_RELEASE_PASTED_S,
     SEND_RETRY_ACK_S,
     USAGE_STALE_LIMIT_S,
     WARMUP_S,
@@ -134,7 +137,7 @@ from ccx.claude.usage import _merge_caps, cap_tripped, fetch_usage, read_usage_c
 from ccx.claude.host.events import _count_lines, _elicitation_request, _hook_tool_use_id, _oldest_native_gate, _open_event_journal, _permission_preview, _rotate_events_file, _stamp_event, _subagent_finished_event, _tool_finished_event, _tool_started_event
 from ccx.claude.host.hooks import _read_interrupt_marker, _read_new_api_error
 from ccx.prompt_images import split_prompt_images
-from ccx.claude.host.pty import first_paste_due, paste_image, clear_input_bytes, drain_bytes, get_winsize_rows, inline_paste_newline_cap, paste_bytes, paste_chunks, prompt_paste, pty_tail_reason, set_winsize, stalled_paste_clear_action, unstick_bytes, write_all
+from ccx.claude.host.pty import claude_paste_text, first_paste_due, paste_image, clear_input_bytes, drain_bytes, get_winsize_rows, inline_paste_newline_cap, paste_bytes, paste_chunks, prompt_paste, pty_tail_reason, set_winsize, stalled_paste_clear_action, unstick_bytes, write_all
 from ccx.claude.host.subagents import _hook_subagent_id, _native_hook_descendant, _subagent_tool_finished_event, _subagent_tool_started_event, clear_subagent_taint, hook_fired_ms, note_subagent_taint, notification_elicitation_dialog, notification_elicitation_settled, notification_sets_waiting, subagent_boundary_reply
 from ccx.claude.host.successor import bind_accepted_original_new_turn, compact_displaced_by_prompt, compact_settle_fence, guarded_hook_is_late_while_tainted, hook_prompt_id, input_ready_pty_read, input_surface_write_blocked, interrupt_native_idle_after_escape, post_compact_hold_may_release, queued_steer_needs_successor_hold, settling_grace_elapsed, successor_attribution, successor_hold_quiescence_is_fresh, successor_hold_should_release
 
@@ -271,13 +274,16 @@ def _interrupt_refusal_for_delivery(slot: dict | None) -> str | None:
     return "a message is being handed to Claude; retry in a few seconds"
 
 
+FOREIGN_START = "foreign-start-after-possible-write"
+
+
 def unresolved_delivery_refusal(delivery_id: str, receipt: dict | None) -> str:
     """Why a send is refused while an earlier delivery is unresolved."""
-    if (receipt or {}).get("evidenceStatus") == "foreign-start-after-possible-write":
+    if (receipt or {}).get("evidenceStatus") == FOREIGN_START:
         return (f"Claude started a turn whose text didn't match an earlier message "
                 f"(delivery {delivery_id}), so CCX can't tell whether that message "
-                "was delivered. `ccx kill` the worker to clear it (the conversation "
-                "is kept).")
+                "was delivered. CCX releases it a few seconds after the worker is "
+                "idle; send again then.")
     return (f"An earlier message (delivery {delivery_id}) is still unresolved; "
             "wait for it, or if it is stuck, `ccx kill` the worker to clear it "
             "(the conversation is kept).")
@@ -1254,9 +1260,10 @@ def _run_host(args):
         except Exception as exc:
             return f"delivery journal unavailable: {exc}", False
         if slot is not None:
+            # An unconfirmed head is released once the worker is idle, so a
+            # steer may wait behind it like behind any owned head.
             return unresolved_delivery_refusal(head_id, prior), bool(
-                prior is not None and prior.get("state") == "owned"
-                and prior.get("evidenceStatus") != "foreign-start-after-possible-write")
+                prior is not None and prior.get("state") == "owned")
         return None, False
 
     permission_preview = _permission_preview
@@ -2258,6 +2265,7 @@ def _run_host(args):
         """Stage images to completion, then write the remaining inline text."""
         state.pop("paste_failure_reason", None)
         images, text = ([], text) if literal else split_prompt_images(text)
+        text = claude_paste_text(text)
         for path in images:
             if not paste_image(master_fd, path, write=write_pty,
                                on_read=read_pty_output, output=lambda: state["pty_buf"]):
@@ -2640,19 +2648,22 @@ def _run_host(args):
             )
             return
         if status == "unknown":
-            try:
-                mark_semantic_evidence(
-                    short,
-                    delivery_id,
-                    evidence=hot.get("evidence") or "unknown",
-                    evidence_uuid=hot.get("evidence_uuid"),
-                    evidence_offset=hot.get("evidence_offset"),
-                    evidence_status="unknown",
-                    maybe_written=True,
-                    timeout=SEMANTIC_LOCK_TIMEOUT_S,
-                )
-            except Exception:
-                pass
+            # Keep the stronger finding that Claude started a turn with other
+            # text: it explains the refusal of a later send.
+            if receipt.get("evidenceStatus") != FOREIGN_START:
+                try:
+                    mark_semantic_evidence(
+                        short,
+                        delivery_id,
+                        evidence=hot.get("evidence") or "unknown",
+                        evidence_uuid=hot.get("evidence_uuid"),
+                        evidence_offset=hot.get("evidence_offset"),
+                        evidence_status="unknown",
+                        maybe_written=True,
+                        timeout=SEMANTIC_LOCK_TIMEOUT_S,
+                    )
+                except Exception:
+                    pass
             if slot.get("phase") != "paste_write_failed":
                 slot["phase"] = "await_evidence"
             slot["maybe_written"] = True
@@ -2676,7 +2687,7 @@ def _run_host(args):
                     short,
                     slot["delivery_id"],
                     evidence=source,
-                    evidence_status="foreign-start-after-possible-write",
+                    evidence_status=FOREIGN_START,
                     maybe_written=True,
                     timeout=SEMANTIC_LOCK_TIMEOUT_S,
                 )
@@ -2962,9 +2973,73 @@ def _run_host(args):
         # ordinary timeout rather than spinning.
         return due - now + .005 if due > now else None
 
+    def semantic_release_unconfirmed(slot: dict) -> None:
+        """Release a written delivery that native evidence can no longer place.
+
+        Claude Code can rewrite or drop a prompt in ways CCX can't match.
+        Holding that delivery forever made the worker refuse every later send
+        until `ccx kill`. Once the worker has been idle and quiet for a while,
+        only text left in the editor could still surface, so the editor is
+        cleared first. The delivery then ends as unknown and is never resent.
+        """
+        delivery_id = slot["delivery_id"]
+        now = time.time()
+        if (state["current"] != S.IDLE or state.get("active_turn_ref")
+                or state.get("compacting") is not None
+                or state.get("pending_permission") or state.get("observed_input")
+                or state.get("permission_queue") or input_surface_write_blocked(state)
+                or now - state["since"] < UNCONFIRMED_RELEASE_IDLE_S):
+            slot.pop("release_unstuck_at", None)
+            slot.pop("release_cleared_at", None)
+            return
+        if not slot.get("release_unstuck_at"):
+            hot = semantic_hot(delivery_id) or {}
+            receipt = read_semantic_receipt(short, delivery_id) or {}
+            pasted_at = (hot.get("pasted_at") or hot.get("accepted_at") or 0) / 1000.0
+            if not (receipt.get("evidenceStatus") == FOREIGN_START
+                    or hot.get("status") == "unknown"
+                    or (hot.get("status") == "pasted"
+                        and now - pasted_at >= UNCONFIRMED_RELEASE_PASTED_S)):
+                return
+            if now - state.get("last_pty_read", 0.0) < PTY_QUIESCENCE_S:
+                return
+            write_unstick()
+            slot["release_unstuck_at"] = now
+            state["last_activity"] = now
+            return
+        if not slot.get("release_cleared_at"):
+            if now - slot["release_unstuck_at"] < POST_CLEAR_SETTLE_S:
+                return
+            write_clear_input()
+            slot["release_cleared_at"] = now
+            state["last_activity"] = now
+            return
+        if now - slot["release_cleared_at"] < POST_CLEAR_SETTLE_S:
+            return
+        reconcile_semantic_delivery()
+        if current_semantic_slot() is not slot:
+            return
+        reason = "no native evidence placed this delivery; released as unknown"
+        try:
+            if semantic_hot(delivery_id) is not None:
+                transition_steer_delivery(short, delivery_id, "abandoned", reason=reason,
+                                          timeout=STEER_LOCK_TIMEOUT_S)
+            mark_semantic_released(short, delivery_id, reason=reason,
+                                   timeout=SEMANTIC_LOCK_TIMEOUT_S)
+        except Exception as exc:
+            broadcast({"type": "semantic_receipt_error", "delivery_id": delivery_id,
+                       "operation": "release", "reason": str(exc)})
+            return
+        _advance_semantic_delivery(state, slot)
+        broadcast({"type": "semantic_released", "delivery_id": delivery_id,
+                   "reason": reason})
+
     def semantic_idle_pump() -> None:
         slot = current_semantic_slot()
         if slot is None:
+            return
+        if slot.get("phase") == "await_evidence" and slot.get("maybe_written"):
+            semantic_release_unconfirmed(slot)
             return
         if slot.get("phase") == "paste_write_failed":
             # An Enter write can report a stall after its first byte reaches

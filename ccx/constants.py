@@ -135,6 +135,9 @@ HOOK_RELAY_RETRY_POLL_S = 0.05        # pause between those connect attempts
 # the PTY, so absence of quick evidence is never a reason to write it again.
 STEER_EVIDENCE_GRACE_S = 300.0        # a delivery pasted with no native evidence at all for this long
                                       # becomes durable `unknown` (never a silent re-paste)
+UNCONFIRMED_RELEASE_IDLE_S = 5.0     # idle this long before a written but unconfirmed delivery is
+                                      # released as unknown, so it never blocks later sends
+UNCONFIRMED_RELEASE_PASTED_S = 30.0   # a paste with no turn at all waits this long first
 STEER_OBSERVE_DEFAULT_S = 120.0       # caller-side observation window for stronger placement evidence
 STEER_OBSERVE_POLL_S = 0.5            # caller-side poll cadence while observing
 # Native status is a liveness fallback only; elapsed time never proves terminality.

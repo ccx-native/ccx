@@ -26,6 +26,18 @@ All notable changes to ccx are documented here. The format follows
 
 ### Fixed
 
+- When ccx can't confirm that Claude received a message, the worker no longer
+  refuses every later send until `ccx kill`. A few seconds after the worker is
+  idle, ccx clears its input box and ends that delivery with status `unknown`;
+  it is never sent again. Steers sent meanwhile wait and then arrive.
+- A message with a bidirectional text mark (such as U+200F, common in Arabic
+  or Hebrew text) now reaches Claude. Claude Code ignored the first Enter while
+  one was in its input box, so ccx gave up with `not_submitted`. ccx now
+  removes these marks before sending; Claude Code removed them anyway.
+- A message with U+2028 or U+2029 line separators is now confirmed delivered.
+- A send refused after Claude started a turn with different text now says so
+  for as long as the refusal lasts. Before, the reason changed to a generic
+  one after five minutes.
 - A message to a Claude worker that contains an invisible character, such as
   U+2060 copied in with other text, no longer leaves the worker refusing every
   later send until `ccx kill`. Claude Code removes these characters, so ccx
