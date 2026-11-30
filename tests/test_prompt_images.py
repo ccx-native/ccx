@@ -75,8 +75,10 @@ def test_syntax_only(line, expected):
     ('Inspect\n/fixture/a.png', '[Image #3]Inspect\nextra', False),
     ('Inspect\n/fixture/a.png', '[Image #3]Other', False),
     ('/fixture/a.png', '', False),
-    ('unchanged  text', 'unchanged text', False),
-    ('unchanged\ntext', 'unchanged text', False),
+    # Whitespace layout is ignored: Claude Code may rewrite it.
+    ('unchanged  text', 'unchanged text', True),
+    ('unchanged\ntext', 'unchanged text', True),
+    ('unchanged text', 'unchangedtext', False),
     ('look at /fixture/a.png', '[Image #3]', False),
     ('~/a.png', '[Image #3]', False),
     ('/fixture/missing.png', '/fixture/missing.png', True),

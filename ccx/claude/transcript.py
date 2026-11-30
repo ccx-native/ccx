@@ -11,6 +11,8 @@ import pathlib
 import re
 import stat
 import time
+import unicodedata
+from functools import lru_cache
 
 from ccx.prompt_images import looks_like_image_line
 from ccx.system import oslayer
@@ -376,16 +378,41 @@ def normalize_semantic_prompt_text(value: str | None) -> str:
     return _ESCAPED_TAG_RE.sub(r"<\1", paste_normalized(value))
 
 
+# Characters that print nothing besides format/control characters (Cf, Cc):
+# variation selectors, the combining grapheme joiner and blank fillers.
+_INVISIBLE_EXTRA = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f"
+    "\uffa0\U000e0100-\U000e01ef]")
+
+
+@lru_cache(maxsize=64)
+def prompt_match_key(text: str) -> str:
+    """The text with what Claude Code may silently rewrite in a prompt removed.
+
+    Claude Code strips invisible characters such as U+2060 from a prompt
+    (2.1.332), and its exact rules are internal and change between releases.
+    The key ignores every invisible character, compatibility forms (NFKC) and
+    how whitespace is laid out, on both sides, so such edits still match.
+    """
+    text = _INVISIBLE_EXTRA.sub("", unicodedata.normalize("NFKC", text))
+    text = "".join(ch for ch in text if ch.isspace()
+                   or unicodedata.category(ch) not in ("Cf", "Cc", "Cs", "Co"))
+    return " ".join(text.split())
+
+
 def prompt_matches(expected: str, actual: str | None) -> bool:
     """Match native text, allowing Claude's image placeholders at the front.
 
     Image recognition is syntax-only: callers may reconcile after files vanish.
-    Plain prompts retain their exact normalized comparison.
+    Plain prompts match when their ``prompt_match_key`` is equal.
     """
     actual = normalize_semantic_prompt_text(actual).strip()
     if not expected:
         return False
     if actual == expected:
+        return True
+    key = prompt_match_key(expected)
+    if key and prompt_match_key(actual) == key:
         return True
     if not any(looks_like_image_line(line) for line in expected.splitlines()):
         return False
@@ -397,18 +424,22 @@ def prompt_matches(expected: str, actual: str | None) -> bool:
         _IMAGE_PLACEHOLDER_RE.sub("", actual))
 
 
-def _without_image_lines(text: str) -> list[str]:
-    return " ".join(line for line in text.splitlines()
-                    if not looks_like_image_line(line)).split()
+def _without_image_lines(text: str) -> str:
+    return prompt_match_key(" ".join(line for line in text.splitlines()
+                                     if not looks_like_image_line(line)))
 
 
 def prompt_mismatch_event(delivery_id: str, expected: str, actual: str | None) -> dict:
     """A host event describing how native prompt text ``actual`` differs from
     the sent prompt ``expected`` (already normalized and stripped), without
-    any of the text: sizes, hash prefixes, how many spans differ, and whether
-    it is the same characters in another order (a reordered paste)."""
+    any of the text: sizes, hash prefixes, how many spans differ, whether
+    it is the same characters in another order (a reordered paste), and the
+    code points of non-printing characters that differ, which name a new
+    Claude Code rewrite without revealing what was written."""
     actual = normalize_semantic_prompt_text(actual).strip()
     spans = difflib.SequenceMatcher(None, expected, actual, autojunk=False).get_opcodes()
+    unprintable = sorted({f"U+{ord(ch):04X}" for op, a1, a2, b1, b2 in spans if op != "equal"
+                          for ch in expected[a1:a2] + actual[b1:b2] if ch != "\n" and not ch.isprintable()})
     return {
         "type": "semantic_prompt_mismatch",
         "delivery_id": delivery_id,
@@ -418,6 +449,7 @@ def prompt_mismatch_event(delivery_id: str, expected: str, actual: str | None) -
         "actual_sha256": hashlib.sha256(actual.encode()).hexdigest()[:16],
         "changed_spans": sum(op != "equal" for op, *_ in spans),
         "same_characters": sorted(expected) == sorted(actual),
+        "unprintable_differences": unprintable[:8],
     }
 
 

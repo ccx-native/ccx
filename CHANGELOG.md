@@ -26,6 +26,11 @@ All notable changes to ccx are documented here. The format follows
 
 ### Fixed
 
+- A message to a Claude worker that contains an invisible character, such as
+  U+2060 copied in with other text, no longer leaves the worker refusing every
+  later send until `ccx kill`. Claude Code removes these characters, so ccx
+  couldn't confirm the message arrived. ccx now also ignores whitespace layout
+  and compatibility forms when it checks.
 - An `auto` send now restarts an idle Claude worker whose host was killed
   without shutting down, for example by a container restart. Before, it failed
   with `unavailable` until a `new_turn_only` send restarted it.

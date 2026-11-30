@@ -133,6 +133,7 @@ def test_a_mismatch_event_carries_no_text():
         "expected_chars": len(sent), "actual_chars": len(reordered),
         "expected_sha256": event["expected_sha256"], "actual_sha256": event["actual_sha256"],
         "changed_spans": event["changed_spans"], "same_characters": True,
+        "unprintable_differences": [],
     }
     assert event["changed_spans"] >= 1
     assert "image" not in str(event) and "line" not in str(event)

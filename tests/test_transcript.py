@@ -2274,6 +2274,31 @@ def test_exact_user_prompt_event_matches_inline_paste_with_tabs_and_crlf(tmp_pat
     assert event["uuid"] == "u-inline"
 
 
+def test_exact_user_prompt_event_ignores_invisible_characters_claude_strips(tmp_path):
+    # Claude Code 2.1.332 removed a U+2060 WORD JOINER from a prompt, so the
+    # delivery never matched and the worker refused every later send.
+    sent = "- one rule\n- \u2060 another rule"
+    p = tmp_path / "session.jsonl"
+    p.write_text(json.dumps({
+        "type": "user", "uuid": "u-stripped",
+        "message": {"content": sent.replace("\u2060", "")},
+    }) + "\n")
+    assert T.exact_user_prompt_event(p, sent)["uuid"] == "u-stripped"
+
+
+def test_prompt_match_tolerates_hidden_rewrites_but_not_other_text():
+    sent = "caf\u00e9 \u200bplan\ufeff\n\n  step\u00a0two  \ufe0f"
+    for seen in ("café plan\nstep two", "cafe\u0301 plan step two", "café plan\n\n  step two"):
+        assert T.prompt_matches(sent, seen)
+    for seen in ("café plan step three", "café planstep two", ""):
+        assert not T.prompt_matches(sent, seen)
+
+
+def test_a_mismatch_event_names_unprintable_differences():
+    event = T.prompt_mismatch_event("d1", "a\u2061b", "a\u2062c")
+    assert event["unprintable_differences"] == ["U+2061", "U+2062"]
+
+
 def test_paste_normalized_is_idempotent():
     once = T.paste_normalized("a\tb\r\nc\rd")
     assert once == "a    b\nc\nd"
