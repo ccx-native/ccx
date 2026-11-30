@@ -3001,16 +3001,18 @@ def _run_host(args):
                     or (hot.get("status") == "pasted"
                         and now - pasted_at >= UNCONFIRMED_RELEASE_PASTED_S)):
                 return
-            if now - state.get("last_pty_read", 0.0) < PTY_QUIESCENCE_S:
+            # A failed write proves nothing about the editor: try again later.
+            if now - state.get("last_pty_read", 0.0) < PTY_QUIESCENCE_S or not write_unstick():
                 return
-            write_unstick()
             slot["release_unstuck_at"] = now
             state["last_activity"] = now
             return
         if not slot.get("release_cleared_at"):
             if now - slot["release_unstuck_at"] < POST_CLEAR_SETTLE_S:
                 return
-            write_clear_input()
+            if not write_clear_input():
+                slot.pop("release_unstuck_at", None)
+                return
             slot["release_cleared_at"] = now
             state["last_activity"] = now
             return

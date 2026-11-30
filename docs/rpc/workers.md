@@ -44,9 +44,10 @@ and `turn_ref` when available. Retain the turn reference for later reads.
   It refuses a worker waiting for input.
 - Acceptance and `placement: "current_turn"` do not mean completion.
   Pending work with `recommended_action: "wait"` needs observation, not another send.
-- `status: "unknown"` means CCX couldn't confirm whether the message reached
-  the worker. It won't be sent again; read the worker's latest turn before
-  sending it again yourself.
+- `status: "unknown"` with `recommended_action: "none"` is final, even when
+  `owned` is true: CCX couldn't confirm whether the message reached the
+  worker, and it won't send it again. The worker is free for the next message.
+  Read its latest turn before sending the same text again yourself.
 
 If the reply is lost or uncertain, read the saved delivery:
 

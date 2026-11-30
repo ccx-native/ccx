@@ -47,7 +47,9 @@ See [workers and turns](workers.md) for live versus recorded state.
 
 `literal_text: true` sends `text` exactly as written: a line that is only an
 image path stays text instead of becoming an image. A retry with the same
-`delivery_id` must use the same value.
+`delivery_id` must use the same value. Either way, Claude workers receive text
+without bidirectional marks (U+200E, U+202A...) and with U+2028/U+2029 as
+line breaks, as Claude Code itself would keep it.
 
 `mode` is `new_turn_only` (default) or `auto`. Claude reconciliation requires
 `delivery_id`; `turn_id` lookup is Codex-only. Use the saved delivery id for
