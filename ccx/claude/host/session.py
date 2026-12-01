@@ -3070,18 +3070,18 @@ def _run_host(args):
             return
         if slot.get("phase") not in {"new_turn", "new_turn_fallback"}:
             return
-        if state["current"] != S.IDLE or state.get("active_turn_ref"):
-            return
-        if input_surface_write_blocked(state):
-            return
-
         reconcile_semantic_delivery()
         slot = current_semantic_slot()
         if slot is None or slot.get("phase") not in {"new_turn", "new_turn_fallback"}:
             return
-        # Reconciliation may have discovered the preceding delivery's native
-        # new turn and promoted a fallback. It must wait for that turn to end.
-        if state["current"] != S.IDLE or state.get("active_turn_ref"):
+        # Reconciliation can promote a fallback while another turn is active.
+        # An intervening input owner invalidates a previous quiet clear.
+        if (state["current"] != S.IDLE or state.get("active_turn_ref")
+                or state.get("compacting") is not None
+                or state.get("pending_permission") or state.get("observed_input")
+                or state.get("permission_queue") or input_surface_write_blocked(state)):
+            for key in ("unstuck_at", "cleared_at", "final_unstuck_at", "final_cleared_at"):
+                slot.pop(key, None)
             return
 
         now = time.time()
@@ -3141,14 +3141,17 @@ def _run_host(args):
             if not slot.get("unstuck_at"):
                 if not pty_quiet:
                     return
-                write_unstick()
+                if not write_unstick():
+                    return
                 slot["unstuck_at"] = now
                 state["last_activity"] = now
                 return
             if not slot.get("cleared_at"):
                 if now - slot["unstuck_at"] < POST_CLEAR_SETTLE_S:
                     return
-                write_clear_input()
+                if not write_clear_input():
+                    slot.pop("unstuck_at", None)
+                    return
                 slot["cleared_at"] = now
                 state["last_activity"] = now
                 return
@@ -3190,14 +3193,17 @@ def _run_host(args):
             if not slot.get("final_unstuck_at"):
                 if not pty_quiet:
                     return
-                write_unstick()
+                if not write_unstick():
+                    return
                 slot["final_unstuck_at"] = now
                 state["last_activity"] = now
                 return
             if not slot.get("final_cleared_at"):
                 if now - slot["final_unstuck_at"] < POST_CLEAR_SETTLE_S:
                     return
-                write_clear_input()
+                if not write_clear_input():
+                    slot.pop("final_unstuck_at", None)
+                    return
                 slot["final_cleared_at"] = now
                 state["last_activity"] = now
                 return

@@ -339,3 +339,86 @@ def test_post_tool_use_ack_does_not_write_or_wait(monkeypatch):
     assert replies == [{"ok": True, "delivered": False}]
     assert not fake.writes and not events and fake.now == 100
     assert slot["phase"] == "steer_boundary"
+
+
+@pytest.mark.parametrize("attempts", [1, 2])
+@pytest.mark.parametrize("failed_step", ["unstick", "clear"])
+def test_idle_retry_and_final_cleanup_require_both_writes(monkeypatch, attempts, failed_step):
+    # Exercise the actual host pump, not just the PTY helper. Failed writes
+    # can be partial; neither repaste nor rejection may follow them.
+    fake = FakePTY(monkeypatch)
+    env, slot, _, rejected, accepted = host_env(fake)
+    env.update(semantic_exact_event=lambda _: None,
+               reset_semantic_hot_for_retry=lambda *a, **k: None)
+    retries = []
+    env["stage_semantic_idle_paste"] = lambda slot, retry: retries.append(retry)
+    slot.update(writes=[1.0] * attempts, paste_staged=False)
+    fake.state["last_pty_read"] = 1.0
+    prefix = "final_" if attempts == 2 else ""
+    if failed_step == "clear":
+        env["semantic_idle_pump"]()
+        assert slot[prefix + "unstuck_at"] == fake.now
+        fake.advance(2)
+    original = env["write_" + ("clear_input" if failed_step == "clear" else "unstick")]
+    name = "write_" + ("clear_input" if failed_step == "clear" else "unstick")
+    env[name] = lambda: False
+    for _ in range(3):
+        env["semantic_idle_pump"]()
+        fake.advance(2)
+    assert prefix + "cleared_at" not in slot
+    assert prefix + "unstuck_at" not in slot
+    assert not retries and not rejected and not accepted
+
+    # A later clean, settled sequence permits exactly the intended next step.
+    env[name] = original
+    env["semantic_idle_pump"]()
+    assert prefix + "unstuck_at" in slot
+    fake.advance(2)
+    env["semantic_idle_pump"]()
+    assert prefix + "cleared_at" in slot
+    fake.advance(2)
+    env["semantic_idle_pump"]()
+    assert retries == ([True] if attempts == 1 else [])
+    assert [r["code"] for r in rejected] == (["not_submitted"] if attempts == 2 else [])
+
+
+@pytest.mark.parametrize("attempts", [1, 2])
+@pytest.mark.parametrize("gate", ["pending_permission", "observed_input", "permission_queue",
+                                  "compacting", "active_turn_ref", "compact_clear", "cancel_clear"])
+def test_idle_cleanup_rechecks_input_owner_after_reconcile(monkeypatch, attempts, gate):
+    fake = FakePTY(monkeypatch)
+    env, slot, _, rejected, accepted = host_env(fake)
+    env.update(semantic_exact_event=lambda _: None,
+               input_surface_write_blocked=H.input_surface_write_blocked)
+    slot.update(writes=[1.0] * attempts, paste_staged=False)
+    fake.state["last_pty_read"] = 1.0
+    prefix = "final_" if attempts == 2 else ""
+    env["semantic_idle_pump"]()
+    assert slot[prefix + "unstuck_at"] == fake.now
+    fake.advance(2)
+    env["reconcile_semantic_delivery"] = lambda: fake.state.update({gate: True})
+    env["semantic_idle_pump"]()
+    assert prefix + "unstuck_at" not in slot
+    assert prefix + "cleared_at" not in slot
+    assert [data for _, data in fake.writes] == [P.unstick_bytes()]
+    assert not rejected and not accepted
+
+
+@pytest.mark.parametrize("attempts", [1, 2])
+def test_idle_cleanup_native_evidence_wins_before_retry_or_rejection(monkeypatch, attempts):
+    fake = FakePTY(monkeypatch)
+    env, slot, _, rejected, accepted = host_env(fake)
+    env.update(semantic_exact_event=lambda _: None,
+               semantic_new_turn_ref=lambda *a, **k: "placed-turn",
+               reset_semantic_hot_for_retry=lambda *a, **k: pytest.fail("late evidence was ignored"))
+    slot.update(writes=[1.0] * attempts, paste_staged=False)
+    fake.state["last_pty_read"] = 1.0
+    env["semantic_idle_pump"]()
+    fake.advance(2)
+    env["semantic_idle_pump"]()
+    fake.advance(2)
+    env["semantic_exact_event"] = lambda _: {"uuid": "placed", "offset": 42}
+    env["semantic_idle_pump"]()
+    assert len(accepted) == 1 and accepted[0]["turn_ref"] == "placed-turn"
+    assert not rejected
+    assert [data for _, data in fake.writes] == [P.unstick_bytes(), P.clear_input_bytes()]
