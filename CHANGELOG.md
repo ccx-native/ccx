@@ -23,9 +23,10 @@ All notable changes to ccx are documented here. The format follows
 - You can steer a busy Claude worker several times in a row. Up to eight
   steers can wait behind the one being delivered. They arrive in order, each
   with its own delivery ID. Before, another steer was refused until the first
-  arrived. `ccx stop` now goes through while steers wait, and cancels them.
-  A steer ccx already pasted ends as `delivery-failed`, because it may have
-  run.
+  arrived. `ccx stop` now goes through while steers wait. It cancels the
+  steers ccx hasn't pasted yet. A steer ccx already pasted may still run, as a
+  new turn after the stop, so it ends as `delivery-failed` with
+  `may_have_run: true`.
 - Every Claude send and steer now ends within 20 minutes. ccx pastes a
   message at most twice. If it doesn't show up after 30 s of idle time
   (before, 5 s), ccx pastes it once more. A steer that the running turn didn't
@@ -49,9 +50,10 @@ All notable changes to ccx are documented here. The format follows
 - After upgrading, run `ccx shutdown --engine codex` before sending to Codex
   workers. It stops them and keeps their history. Until then ccx refuses
   those sends.
-- After upgrading, restart running Claude workers (`ccx kill`; the next send
-  revives them) to get the new delivery behavior. `turn.deliver` refuses a
-  worker that hasn't been restarted.
+- After upgrading, restart running Claude workers: `ccx kill <id>`, and the
+  next send revives the worker with its history. Until then ccx refuses sends
+  and steers to them (exit 3, "restart it: ccx kill <id>"), and nothing is
+  sent.
 - Claude workers send the next message about 0.5 s after startup or the
   previous turn ends, down from 4–5 s. Claude Code's hook helper starts
   about 100 ms faster before each turn and around each tool call.
