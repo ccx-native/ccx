@@ -1010,7 +1010,14 @@ def test_n1c_busy_fresh_send_is_pre_effect_refusal(
     assert refused.value.code==5
     capsys.readouterr()
     assert trace.read_text().count('RPC turn/start')==busy_count
-    assert codex_delivery.read_receipt('codex:'+B,'n1c-new-busy') is None
+    # The bounded operation now durably records a definitive preflight
+    # refusal. It still cannot dispatch input or arm a parent notification.
+    receipt = codex_delivery.read_receipt('codex:'+B, 'n1c-new-busy')
+    assert receipt['state'] == 'rejected'
+    assert receipt['rejectionCode'] == 'worker-state'
+    assert receipt['mayHaveRun'] is False
+    assert receipt.get('ownedAtMs') is None
+    assert store.read_receipt('codex:'+B, 'codex-send', 'n1c-new-busy') is None
     assert ParentNotificationClient().list()['count']==0
 
 
