@@ -209,7 +209,9 @@ def test_normal_cli_new_uses_one_real_detached_host_and_fake_claude_turn(
             observed = call("report", A, "--json")
             if observed.returncode == 0:
                 report = json.loads(observed.stdout)
-                break
+                # Reads never block: wait for this delivery's own reply.
+                if report.get("delivery_id") == delivery_id:
+                    break
             time.sleep(.10)
         assert report is not None, (
             "actual CLI report never observed native Stop settlement",
