@@ -308,6 +308,49 @@ def test_fork_historical_prepared_does_not_hide_concurrent_new_send(sources, mon
             forking.plan(A)
 
 
+def test_fork_ignores_a_codex_send_overtaken_by_a_later_accepted_one(
+    sources, monkeypatch,
+):
+    from ccx.codex import delivery as codex_delivery
+    store, _original, _observed = sources
+    clock = iter(range(1_700_000_000_000, 1_700_000_001_000))
+    monkeypatch.setattr(codex_delivery, "now_ms", lambda: next(clock))
+    lost = str(uuid4())
+    codex_delivery.prepare(B, lost, "reply never came back")
+    codex_delivery.mark_submitted(B, lost)
+    # Nothing has overtaken it yet: it may still be in flight.
+    with pytest.raises(OperationConflict, match="pending original send"):
+        forking.plan(B)
+
+    later = str(uuid4())
+    codex_delivery.prepare(B, later, "a later message")
+    codex_delivery.mark_submitted(B, later)
+    with pytest.raises(OperationConflict, match="pending original send"):
+        forking.plan(B)  # submitted after it, but not accepted
+    codex_delivery.mark_accepted(B, later, turn_id="native-turn-9")
+    planned = forking.plan(B)
+    assert planned["fork_anchor"]["lastTurnId"] == "native-turn-9"
+    assert codex_delivery.read_receipt(B, lost)["state"] == "submitted"
+
+    # A stopped worker's unloaded thread is as settled as an idle one.
+    original_read = codex_runtime.read_thread
+    monkeypatch.setattr(codex_runtime, "read_thread", lambda *a, **kw: {
+        **original_read(*a, **kw), "status": {"type": "notLoaded"}})
+    store.mutate_record(B, patches={"lifecycle.state": "idle-killed"})
+    assert forking.plan(B)["fork_anchor"]["lastTurnId"] == "native-turn-9"
+    monkeypatch.setattr(codex_runtime, "read_thread", lambda *a, **kw: {
+        **original_read(*a, **kw), "status": {"type": "active"}})
+    with pytest.raises(OperationConflict, match="not idle"):
+        forking.plan(B)
+
+    # A send submitted after the accepted one is still in flight.
+    newest = str(uuid4())
+    codex_delivery.prepare(B, newest, "in flight now")
+    codex_delivery.mark_submitted(B, newest)
+    with pytest.raises(OperationConflict, match="pending original send"):
+        forking.plan(B)
+
+
 def _publish_frozen_child(store, selected, child_id=C, native_sid=None):
     anchor = selected["fork_anchor"]
     engine = anchor["engine"]

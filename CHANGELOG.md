@@ -56,6 +56,11 @@ All notable changes to ccx are documented here. The format follows
   refusal, and you can send it again with the same delivery ID once the
   worker is free. Before, ccx asked you to reconcile and refused every later
   send with that ID.
+- `ccx fork` of a Codex worker no longer refuses with "source has a pending
+  original send" forever after a send whose reply was lost. Once a later send
+  to that worker is accepted, the lost one no longer blocks.
+- `ccx fork` of a stopped Codex worker no longer refuses with "native thread
+  is not idle" once Codex has unloaded its conversation.
 - A Claude send refused during compaction now gives `compaction-busy` instead
   of `busy`.
 - A report for a Codex compaction turn now says there is no reply

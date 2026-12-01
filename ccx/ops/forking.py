@@ -377,13 +377,34 @@ def _no_pending_effects(store, owner, record: dict) -> None:
     # An accepted receipt's settlement is optional observation metadata (steer
     # and unobserved async sends never get one); the native settled point
     # below is the authority for accepted work, so only admission refuses.
-    for row in iter_receipts(owner.worker):
+    rows = list(iter_receipts(owner.worker))
+    for row in rows:
         if row["state"] not in {"prepared", "owned", "submitted"}:
             continue
         if (owner.engine == "claude"
                 and _superseded_claude_preparation(store, owner, record, row)):
             continue
+        if owner.engine == "codex" and _superseded_codex_submission(row, rows):
+            continue
         raise _conflict(record, "source_busy", "source has a pending original send")
+
+
+def _superseded_codex_submission(row: dict, rows: list[dict]) -> bool:
+    """A submitted send whose reply was lost, overtaken by a later accepted one.
+
+    Its outcome stays unknown, but Codex accepted a send submitted after it,
+    so it is no longer in flight. The idle native thread read for the fork
+    point is the authority for what the source holds.
+    """
+    submitted_at = row.get("submittedAtMs")
+    if row.get("state") != "submitted" or type(submitted_at) is not int:
+        return False
+    return any(
+        other.get("state") == "accepted" and other.get("turnId")
+        and type(other.get("submittedAtMs")) is int
+        and other["submittedAtMs"] > submitted_at
+        for other in rows
+    )
 
 
 def _claude_point(store, owner, record: dict, deadline: float | None) -> dict:
@@ -469,7 +490,8 @@ def _codex_point(store, owner, record: dict, deadline: float | None) -> dict:
     native_state = thread.get("status")
     if isinstance(native_state, dict):
         native_state = native_state.get("type")
-    if native_state not in (None, "idle"):
+    # A stopped worker's thread is unloaded: nothing can be running in it.
+    if native_state not in (None, "idle", "notLoaded"):
         raise _conflict(record, "source_busy", "Codex original native thread is not idle")
     if not isinstance(turns, list) or not turns:
         raise InvalidRequest("Source Codex worker has no turn to fork")
