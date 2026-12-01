@@ -533,7 +533,8 @@ def reconcile_turn(
         raise InvalidRequest("Claude reconcile requires one valid delivery_id")
     store = require_ccx_active(constants.CCX_ROOT,
                                expected_generation=expected_generation)
-    value = claude_delivery.read_receipt(handle, delivery_id)
+    from ccx.claude.delivery_recovery import recover_stopped
+    value = recover_stopped(store, handle, delivery_id)
     recorded = {"worker": handle, "worker_id": worker_id, "engine": "claude"}
     if value is None:
         return {

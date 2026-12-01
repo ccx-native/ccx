@@ -247,17 +247,9 @@ def confirmed_kill_uuid(
             terminal=commit,host_alive=host_alive,child_alive=child_alive,
         )
         result["interrupted"] = interrupted
-        # Dead-child proof is independent of the kill's existing CLI result.
-        # An unreadable/source-swapped transcript fails closed, never masking
-        # the confirmed native death or changing kill's exit status.
-        try:
-            from ccx.rpc.rpc import _finalize_killed_steers
-            _finalize_killed_steers(
-                store, handle, child_pid=child_pid, child_start=child_start,
-                lock_held=_respawn_lock_held,
-            )
-        except Exception:
-            pass  # uncertain journal/death/lock: keep pending for revive repair
+        if not _respawn_lock_held:
+            from ccx.claude.delivery_recovery import recover_stopped
+            recover_stopped(store, handle, killed=True)
     else:
         # A creation refused locally never reached Codex, so there is no
         # provider thread to unload. (A prepared one may still be dispatched.)

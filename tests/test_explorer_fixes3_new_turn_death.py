@@ -308,3 +308,31 @@ def test_simple_receipt_scans_original_boundary_before_remaining_attempt(owners,
     replacement.write_bytes(path.read_bytes())
     os.replace(replacement, path)
     assert delivery.scan_placement(receipt, str(path), "session", set()) == (None, False)
+
+
+def test_retry_row_binds_to_latest_eligible_attempt_but_first_row_wins(owners, tmp_path):
+    from ccx.claude import delivery as delivery
+    path = tmp_path / "simple.jsonl"
+    path.write_text("")
+    token, prompt = "retry-epoch", "same original message"
+    delivery.prepare(A, token, prompt, mode="auto")
+    delivery.mark_owned(A, token, route="new_turn")
+    st = path.stat()
+    boundary = {"sessionId": "session", "transcript": str(path),
+                "device": st.st_dev, "inode": st.st_ino, "offset": 0,
+                "hostEpoch": "before-crash", "matchText": prompt, "imageCount": 0}
+    delivery.mark_attempt(A, token, boundary=boundary, expected_attempts=0)
+    with path.open("a") as out:
+        out.write(json.dumps({"type": "user", "uuid": "earlier",
+                              "message": {"content": prompt}}) + "\n")
+    second = {**boundary, "hostEpoch": "replacement", "offset": path.stat().st_size}
+    delivery.mark_attempt(A, token, boundary=second, expected_attempts=1)
+    with path.open("a") as out:
+        out.write(json.dumps({"type": "user", "uuid": "later",
+                              "message": {"content": prompt}}) + "\n")
+    receipt = delivery.read_receipt(A, token)
+    event, _ = delivery.scan_placement(receipt, str(path), "session", set())
+    assert event["uuid"] == "earlier" and event["boundary"]["hostEpoch"] == "before-crash"
+    claimed = delivery.evidence_keys(event["boundary"], event)
+    event, _ = delivery.scan_placement(receipt, str(path), "session", claimed)
+    assert event["uuid"] == "later" and event["boundary"]["hostEpoch"] == "replacement"

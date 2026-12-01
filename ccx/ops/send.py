@@ -167,10 +167,15 @@ def send_turn(
             and prior.get("callerMetadata") != metadata):
         raise OperationConflict("Delivery details changed; retry with the same message and delivery ID",
                                 short=worker_id[:8], worker_id=worker_id)
+    from ccx.claude.delivery_recovery import host_gone, recover_stopped
+    if real_native_transport and prior is not None:
+        prior = recover_stopped(store, handle, delivery_id) or prior
+    reattach_admission = False
     if prior is None or prior.get("state") == "prepared":
         store.authorize_native_action(handle, "send")
-        # A prepared semantic receipt can coexist with an already submitted
-        # original native effect. Never revive or dispatch this old ID again.
+        # A lost host IPC can leave the semantic receipt prepared after the
+        # global dispatch fence advanced. The new host operation is idempotent
+        # admission of this exact token, not another native submission.
         effect = store.read_receipt(handle, "claude-delivery", delivery_id)
         if (effect is not None and effect.get("state") == "submitted-unknown"
                 and prior is not None and prior.get("lastRefusalAtMs")):
@@ -178,10 +183,18 @@ def send_turn(
             store.reopen_refused_native_intent(handle, "claude-delivery", delivery_id)
             effect = store.read_receipt(handle, "claude-delivery", delivery_id)
         if effect is not None and effect.get("state") != "prepared":
-            raise NativeEffectIndeterminate(
-                "original Claude delivery already submitted; reconcile exact id, never revive/replay"
+            reattach_admission = bool(
+                real_native_transport and prior is not None
+                and prior.get("schemaVersion") == claude_delivery.SCHEMA_VERSION
+                and effect.get("state") == "submitted-unknown"
+                and effect.get("action") == "send"
+                and effect.get("intentSha256") == claude_delivery.spec_digest(prior)
             )
-        if cap:
+            if not reattach_admission:
+                raise NativeEffectIndeterminate(
+                    "original Claude delivery already submitted; reconcile exact id, never replay native input"
+                )
+        if cap and not reattach_admission:
             from ccx.claude.usage import fetch_usage, cap_tripped
             from ccx.constants import USAGE_STALE_LIMIT_S
             from ccx.errors import BudgetStopped
@@ -217,13 +230,9 @@ def send_turn(
             # Same-token native effects were fenced before this branch.
             from ccx.store.liveness import owned_process
             lifecycle = rec.get("lifecycle") or {}
-            if (mode == "new_turn_only"
-                    or (mode == "auto" and (
-                        lifecycle.get("state")
-                        in ("dead", "crashed", "idle-killed", "budget-stopped")
-                        or owned_process(lifecycle.get("hostPid"),
-                                         lifecycle.get("hostStart")) == "dead"))):
-                ensure_ready(handle, expected_generation=store.generation)
+            if ((mode == "new_turn_only" and not reattach_admission)
+                    or (mode in ("new_turn_only", "auto") and host_gone(lifecycle))):
+                ensure_ready(handle, expected_generation=store.generation, timeout=timeout)
             rec = store.record(handle)
             # No real host -> no first semantic/native receipt creation.
             # Same-connection SO_PEERCRED server PID/start/root/owner proof
@@ -252,13 +261,17 @@ def send_turn(
                     "Claude worker connection could not be verified for this session; "
                     "check its status; no delivery receipt written"
                 )
+            if reattach_admission and "simple_delivery" not in (response.get("features") or []):
+                raise NativeEffectIndeterminate(
+                    "original Claude host must support simple delivery before same-ID admission reattachment"
+                )
             if literal_text and "literal_text" not in (response.get("features") or []):
                 raise SessionUnavailable(
                     "Claude host does not support literal_text; restart the worker "
                     "before retrying; no delivery receipt written",
                     short=worker_id[:8],
                 )
-            if mode == "steer_only":
+            if mode == "steer_only" and not reattach_admission:
                 # A revived worker can have an owned new-turn receipt before
                 # Claude reports the native BUSY state. Wait only for a recent
                 # turn on a previously used owner, never for an idle worker.
@@ -382,31 +395,48 @@ def send_turn(
                 and durable_effect.get("state") == "submitted-unknown"):
             # A retry may report the original HOST-OWNED pending receipt.
             # It MUST NOT dispatch again or infer a completed native turn.
+            if real_native_transport and existing.get("schemaVersion") == claude_delivery.SCHEMA_VERSION:
+                from ccx.rpc.rpc import _respawn
+                lifecycle = store.record(handle).get("lifecycle") or {}
+                if host_gone(lifecycle):
+                    # Resume the same owned operation, never a new dispatch.
+                    remaining = (existing["deadlineAtMs"] / 1000) - time.time()
+                    if timeout is not None:
+                        remaining = min(remaining, timeout)
+                    if remaining > 0:
+                        _respawn(handle, deadline=time.time() + min(remaining, 30))
+                    existing = recover_stopped(store, handle, delivery_id) or existing
             return public(existing)
         raise NativeEffectIndeterminate(
             "owned semantic token lacks original full-UUID native effect proof"
         )
     store.authorize_native_action(handle, "send")
-    attempt = store.begin_native_intent(
-        handle, action="send", family="claude-delivery",
-        operation_id=delivery_id, intent_sha256=identity,
-    )
-    if attempt.replayed:
-        raise NativeEffectIndeterminate(
-            "native fence terminal but original placement receipt absent; "
-            "reconcile original provider turn, never replay"
-        )
-    # The native-effect claim is the only pre-IPC submitted-unknown fence.
-    # Leave the semantic receipt PREPARED until the host takes ownership.
-    # If we pre-mark it owned, the real host correctly interprets deliver as
-    # a replay and returns without ever sending bytes to the PTY.
     dispatched_ms = int(time.time() * 1000)
-    response = store.dispatch_native_intent_once(
-        attempt,
-        bounded_submit=lambda budget: _native_submit(
-            handle, native["sessionId"], text, delivery_id, budget,
-        ),
-    )
+    dispatch_budget = min(1.0, timeout) if timeout is not None else 1.0
+    if reattach_admission:
+        from ccx.store.store import OperationIntent
+        # The host authenticates the global original spec and serializes
+        # receipt ownership before any PTY write. Resending admission IPC is
+        # safe even if the first caller is still alive; its token is unchanged.
+        attempt = OperationIntent(worker_id, "claude", "claude-delivery", delivery_id,
+                                  identity, "submitted-unknown", store.generation)
+        store.revalidate()
+        response = _native_submit(handle, native["sessionId"], text, delivery_id, dispatch_budget)
+    else:
+        attempt = store.begin_native_intent(
+            handle, action="send", family="claude-delivery",
+            operation_id=delivery_id, intent_sha256=identity,
+        )
+        if attempt.replayed:
+            raise NativeEffectIndeterminate(
+                "native fence terminal but original placement receipt absent; reconcile original delivery"
+            )
+        response = store.dispatch_native_intent_once(
+            attempt, dispatch_budget_s=dispatch_budget,
+            bounded_submit=lambda budget: _native_submit(
+                handle, native["sessionId"], text, delivery_id, budget,
+            ),
+        )
     # The real host ACKs *durable ownership*, not native UserPromptSubmit/Stop.
     # Its reply can be lost (timeout) or carry a stale view, so the host's
     # durable receipt decides: if it owns or accepted the message, report
@@ -415,7 +445,8 @@ def send_turn(
         observed = claude_delivery.read_receipt(handle, delivery_id)
         # A busy host (e.g. just restarted) can take the message after our
         # short reply wait. Keep reading its receipt for a while; never resend.
-        deadline = time.monotonic() + _OWNERSHIP_GRACE_S
+        deadline = time.monotonic() + min(_OWNERSHIP_GRACE_S,
+                                           timeout if timeout is not None else _OWNERSHIP_GRACE_S)
         while (response.get("error") == "timeout"
                and (observed is None or observed.get("state") == "prepared")
                and time.monotonic() < deadline):
@@ -493,6 +524,8 @@ def send_turn(
             message=str(response.get("rejectionMessage") or code),
             timeout=timeout,
         )
+        if rejected["state"] != "rejected":
+            return public(rejected)
         store.settle_native_intent(
             attempt, state="rejected",
             native_evidence_sha256=response["nativeEvidenceSha256"],

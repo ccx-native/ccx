@@ -438,7 +438,24 @@ while True:
             hook("Stop", {"prompt_id": "prompt-B", "last_assistant_message": "actual B reply"})
             continue
         hook("UserPromptSubmit", {"prompt": text})
+        gate_dir = os.environ.get("FAKE_DELIVERY_CRASH_GATE")
+        gated = gate_dir and text == os.environ.get("FAKE_DELIVERY_CRASH_TEXT")
+        if gated:
+            gate = Path(gate_dir)
+            (gate / "enter-seen").touch()
+            until = time.monotonic() + 15
+            while not (gate / "allow-row").exists() and time.monotonic() < until:
+                time.sleep(.02)
+            if not (gate / "allow-row").exists():
+                raise RuntimeError("fake delivery row gate never released")
         native_row({"type": "user", "message": {"content": text}})
+        if gated:
+            (gate / "row-seen").touch()
+            until = time.monotonic() + 15
+            while not (gate / "allow-stop").exists() and time.monotonic() < until:
+                time.sleep(.02)
+            if not (gate / "allow-stop").exists():
+                raise RuntimeError("fake delivery Stop gate never released")
         if VIA_SETTINGS:
             if "late_stop_gate" in MODES:
                 import threading

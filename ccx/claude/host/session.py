@@ -2290,29 +2290,10 @@ def _run_host(args):
                                            report_start_offset=event["start_offset"])
                 set_state(S.BUSY)
                 return ref
-        # Recover an already observed original turn from the previous host's
-        # sidecar, rather than inventing a second turn for the same input.
-        try:
-            best = None
-            with events_ndjson_path(short).open("rb") as stream:
-                for line in stream:
-                    try:
-                        row = json.loads(line)
-                    except ValueError:
-                        continue
-                    offset = row.get("report_start_offset")
-                    if (row.get("type") == "turn_start"
-                            and row.get("epoch") == boundary.get("hostEpoch")
-                            and row.get("delivery_id") in (None, slot["delivery_id"])
-                            and isinstance(row.get("turn_ref"), str)
-                            and type(offset) is int
-                            and boundary["offset"] <= offset <= event["offset"]
-                            and (best is None or offset >= best[0])):
-                        best = (offset, row["turn_ref"])
-            if best:
-                return best[1]
-        except (OSError, ValueError):
-            pass
+        from ccx.claude.delivery_recovery import recorded_turn_ref
+        old_ref = recorded_turn_ref(short, slot["delivery_id"], event)
+        if old_ref:
+            return old_ref
         ref = new_turn_ref()
         broadcast({"type": "turn_identity_recovered", "turn_ref": ref,
                    "delivery_id": slot["delivery_id"], "turn": state["turns"],
@@ -2335,7 +2316,7 @@ def _run_host(args):
             if not receipt.get("attempts"):
                 return
             event, queued = scan_semantic_placement(
-                receipt, rec["transcript"], session_id, semantic_claimed)
+                receipt, rec["transcript"], session_id, semantic_claimed, host_epoch=event_epoch)
             slot["native_queued"] = queued
             if event is None:
                 return
@@ -3009,6 +2990,9 @@ def _run_host(args):
                 }) + "\n").encode())
                 return
 
+            if receipt["state"] != "owned":
+                client_sock.sendall((json.dumps(semantic_reply(delivery_id)) + "\n").encode())
+                return
             slot = _semantic_slot_from_receipt(receipt)
             if queued:
                 state["semantic_queue"].append(slot)
@@ -3446,7 +3430,7 @@ def _run_host(args):
             current = read_record(short)
             result = {
                 "ok": True,
-                "features": ["literal_text"],
+                "features": ["literal_text", "simple_delivery"],
                 "workerId": short,
                 "engine": "claude",
                 "generation": store.generation,

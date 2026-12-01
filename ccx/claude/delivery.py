@@ -1,11 +1,8 @@
-"""Durable semantic-delivery receipts for managed Claude workers.
+"""One durable delivery receipt per managed Claude operation.
 
-The bounded per-session deliveries sidecar remains the hot PTY-placement
-journal. This module owns long-lived caller identity and reconciliation facts so
-hot-journal eviction can never make a semantic delivery id reusable. Terminal
-receipts are retained for ``RECEIPT_RETENTION_S`` after their last update (far
-beyond any retry of a lost reply) and then pruned at host startup, unless the
-hot journal still references them.
+Version 3 owns the attempt boundaries, placement claim and terminal outcome.
+Older receipts remain readable; their unresolved operations are closed rather
+than replayed with an unknown attempt budget.
 """
 
 from __future__ import annotations
@@ -513,6 +510,7 @@ def mark_failed(
     reason: str,
     code: str = "delivery-failed",
     may_have_run: bool | None = None,
+    prepared_only: bool = False,
     timeout: float | None = None,
 ) -> dict[str, Any]:
     """Stop trying; never assert native rejection from missing placement.
@@ -522,7 +520,7 @@ def mark_failed(
     projection, not a native negative-evidence claim.
     """
     def mutate(value: dict[str, Any]) -> dict[str, Any]:
-        if value["state"] in TERMINAL_STATES:
+        if value["state"] in TERMINAL_STATES or (prepared_only and value["state"] != "prepared"):
             return value
         possible = (bool(value.get("attempts") or value.get("maybeWritten"))
                     or (may_have_run is True))
@@ -568,7 +566,7 @@ def receipt_claims(receipt: dict) -> set[tuple]:
 
 
 def scan_placement(receipt: dict, transcript: str, session_id: str,
-                   claimed: set[tuple]) -> tuple[dict | None, bool]:
+                   claimed: set[tuple], *, host_epoch: str | None = None) -> tuple[dict | None, bool]:
     """Scan all charged attempts on their original source, never replay here.
 
     Return the first unclaimed placement plus the current queue hint. File
@@ -577,6 +575,7 @@ def scan_placement(receipt: dict, transcript: str, session_id: str,
     """
     from ccx.claude.transcript import PinnedNativeSource, native_delivery_events
     queued = False
+    placement = None
     try:
         with open(transcript, "rb") as stream:
             st = os.fstat(stream.fileno())
@@ -597,14 +596,24 @@ def scan_placement(receipt: dict, transcript: str, session_id: str,
                         continue
                     kind = event["kind"]
                     if kind == "enqueued":
-                        queued = True
+                        # Only a live native lifetime's queue can reserve its
+                        # editor. A replacement host still scans old placement
+                        # before spending the remaining attempt.
+                        queued = host_epoch is None or fence.get("hostEpoch") == host_epoch
                     elif kind in {"removed", "dequeued"}:
                         queued = False
                     elif kind == "started" or (kind == "consumed" and fence.get("targetTurnRef")):
-                        return {**event, "boundary": boundary}, False
+                        # Keep the earliest unclaimed native row. When both
+                        # attempts match that same row, its most recent
+                        # eligible boundary owns the current lifetime/turn.
+                        # Otherwise a successful retry inherits the dead
+                        # first host's turn reference and cannot settle.
+                        if placement is None or event["offset"] <= placement["offset"]:
+                            placement = {**event, "boundary": boundary}
+                        break
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    return None, queued
+    return placement, queued if placement is None else False
 
 
 def mark_evidence(

@@ -402,18 +402,9 @@ def _respawn_locked(short: str, caps: dict | None = None,
     ):
         return 1
 
-    # Reconcile the same old child's steers only if its PID/start is positively
-    # dead. Never infer death from a stale socket or a recorded DEAD string.
-    proof = (rec.get("lifecycle") or {}).get("nativeStartProof") or {}
-    child_pid, child_start = proof.get("workerPid"), proof.get("workerStart")
-    if (isinstance(child_pid, int) and child_start
-            and owned_process(child_pid, child_start) == "dead"):
-        try:
-            from ccx.ops.steer_ops import finalize_dead_claude_steers
-            finalize_dead_claude_steers(
-                store, handle, child_pid=child_pid, child_start=child_start)
-        except Exception:
-            pass  # keep unresolved receipt; later proven kill/revive can repair
+    # The replacement host scans v3 receipt boundaries before any retry.
+    # Older in-flight receipts close during its startup, without replaying
+    # their obsolete hot-journal transitions.
 
     # A revived host without a runnable claude could only crash; refuse before
     # trusting folders or rewriting settings for it.
