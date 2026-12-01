@@ -417,6 +417,40 @@ def test_c3_claude_proven_busy_host_refusal_exits_five_before_any_effect(
     assert store.read_receipt(f"claude:{A}", "claude-delivery", token) is None
 
 
+@pytest.mark.parametrize("verb", ["send", "steer"])
+def test_new_cli_refuses_a_pre_0_4_claude_host_at_once(owners, monkeypatch, capsys, verb):
+    """A host started by ccx 0.3 can't read new receipts: refuse, don't wait 20 minutes."""
+    from ccx.claude import delivery as claude_delivery
+    from ccx.rpc import rpc
+    from test_worker_permissions import _warm_original
+
+    _root, store = owners
+    status, proof, _seen = _warm_original(store, monkeypatch)
+    ops = []
+
+    def old_host(target, msg, timeout):  # 0.3 startup-status, verbatim shape
+        ops.append(msg["op"])
+        if msg["op"] == "startup-status":
+            return {"ok": True, "features": ["literal_text"], "workerId": A,
+                    "engine": "claude", "generation": store.generation,
+                    "nativeStartProof": proof}
+        if msg["op"] == "status":
+            return dict(status)
+        pytest.fail(f"old host reached op {msg['op']!r}")
+
+    monkeypatch.setattr(rpc, "_rpc", old_host)
+    token = f"old-host-{verb}"
+    with pytest.raises(SystemExit) as stopped:
+        getattr(commands_turns, f"cmd_{verb}")(build_parser().parse_args(
+            [verb, f"claude:{A}", "hello", "--delivery-id", token]))
+    assert stopped.value.code == 3
+    err = capsys.readouterr().err
+    assert f"ccx kill {A[:8]}" in err and "nothing was sent" in err
+    assert set(ops) <= {"status", "startup-status"}  # no delivery op
+    assert claude_delivery.read_receipt(f"claude:{A}", token) is None
+    assert store.read_receipt(f"claude:{A}", "claude-delivery", token) is None
+
+
 def test_c3_claude_indeterminate_send_exits_six_without_resend(
     short_root, monkeypatch, capsys,
 ):

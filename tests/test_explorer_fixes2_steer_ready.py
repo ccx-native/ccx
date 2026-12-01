@@ -46,7 +46,8 @@ def test_recent_revive_steer_waits_four_fake_seconds_then_old_rc5(owners, monkey
         opcodes.append(request["op"])
         if request["op"] == "startup-status":
             return {"ok": True, "workerId": A, "engine": "claude",
-                    "generation": store.generation, "nativeStartProof": proof}
+                    "generation": store.generation, "nativeStartProof": proof,
+                    "features": ["literal_text", "simple_delivery"]}
         assert request["op"] == "status"
         return {"ok": True, "state": "idle"}
     monkeypatch.setattr(rpc, "_rpc", answered)
@@ -64,7 +65,8 @@ def test_steer_status_transport_exceptions_are_typed(owners, monkeypatch, raised
     def answered(_worker, request, timeout=.5):
         if request["op"] == "startup-status":
             return {"ok": True, "workerId": A, "engine": "claude",
-                    "generation": store.generation, "nativeStartProof": proof}
+                    "generation": store.generation, "nativeStartProof": proof,
+                    "features": ["literal_text", "simple_delivery"]}
         raise raised
     monkeypatch.setattr(rpc, "_rpc", answered)
     with pytest.raises(SessionUnavailable, match="status unavailable"):
@@ -80,7 +82,8 @@ def test_steer_journal_busy_is_typed_before_native_delivery(owners, monkeypatch)
         opcodes.append(request["op"])
         if request["op"] == "startup-status":
             return {"ok": True, "workerId": A, "engine": "claude",
-                    "generation": store.generation, "nativeStartProof": proof}
+                    "generation": store.generation, "nativeStartProof": proof,
+                    "features": ["literal_text", "simple_delivery"]}
         return {"ok": True, "state": "busy"}
     monkeypatch.setattr(rpc, "_rpc", answered)
     def locked(*_args, **_kw):

@@ -28,7 +28,6 @@ def send_turn(
     expected_generation: str | None = None,
     _native_submit: Callable | None = None,
     _observe_settlement: Callable | None = None,
-    _require_simple_delivery: bool = False,
 ) -> dict[str, Any]:
     """Actual Claude semantic send with full-ID native fence.
 
@@ -262,10 +261,11 @@ def send_turn(
                     "Claude worker connection could not be verified for this session; "
                     "check its status; no delivery receipt written"
                 )
-            if (reattach_admission or _require_simple_delivery) and "simple_delivery" not in (response.get("features") or []):
+            if "simple_delivery" not in (response.get("features") or []):
+                # A host started before ccx 0.4 refuses every new receipt.
                 raise SessionUnavailable(
-                    "Claude host lacks bounded delivery support; restart the worker "
-                    "before sending; no new native input sent", short=worker_id[:8],
+                    f"this worker runs an older ccx; restart it: ccx kill {worker_id[:8]}, "
+                    "then send again; nothing was sent", short=worker_id[:8],
                 )
             if literal_text and "literal_text" not in (response.get("features") or []):
                 raise SessionUnavailable(

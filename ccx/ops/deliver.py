@@ -78,7 +78,6 @@ def deliver_turn(
             literal_text=literal_text, notify_parent=notify_parent,
             caller_metadata=caller_metadata, expected_generation=store.generation,
             timeout=max(.001, deadline - time.monotonic()),
-            _require_simple_delivery=True,
         )
         notification = result.get("notification") or notification
 

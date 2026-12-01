@@ -108,7 +108,7 @@ def test_old_runtime_refuses_before_receipt(short_root, monkeypatch, engine, wid
 
     monkeypatch.setattr(rpc, '_rpc', probe)
     monkeypatch.setattr(runtime, 'daemon_rpc', probe)
-    restart = 'restart the worker' if engine == 'claude' else 'ccx shutdown --engine codex'
+    restart = f'ccx kill {wid[:8]}' if engine == 'claude' else 'ccx shutdown --engine codex'
     with pytest.raises(SessionUnavailable, match=restart):
         send_ops.send_turn(f'{engine}:{wid}', '/fixture/image.png',
                            delivery_id='fixture-old-runtime', mode=mode, literal_text=True)
@@ -121,7 +121,7 @@ def test_old_runtime_refuses_before_receipt(short_root, monkeypatch, engine, wid
 @pytest.mark.parametrize('literal', [False, True])
 @pytest.mark.parametrize('mode', ['new_turn_only', 'auto'])
 def test_claude_feature_and_deliver_flag(short_root, monkeypatch, literal, mode):
-    """The old host still serves defaults; the new host receives the literal flag."""
+    """A host without literal_text gets the default; with it, the literal flag."""
     from ccx.rpc import rpc
     monkeypatch.setattr(constants, 'CCX_ROOT', short_root)
     store = add_worker(short_root, A, 'claude', confirmed=True)
@@ -137,7 +137,7 @@ def test_claude_feature_and_deliver_flag(short_root, monkeypatch, literal, mode)
         if msg['op'] == 'startup-status':
             return {'ok': True, 'workerId': A, 'engine': 'claude',
                     'generation': store.generation, 'nativeStartProof': proof,
-                    **({'features': ['literal_text']} if literal else {})}
+                    'features': ['simple_delivery'] + (['literal_text'] if literal else [])}
         assert msg['op'] == 'deliver'
         assert msg.get('literal_text', False) is literal
         assert claude_delivery.read_receipt(A, msg['delivery_id']).get('literalText', False) is literal
