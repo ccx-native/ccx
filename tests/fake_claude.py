@@ -109,10 +109,13 @@ if os.environ.get("FAKE_NATIVE_SESSION_METADATA") == "1":
 if VIA_SETTINGS:
     idx = sys.argv.index("--settings")
     SETTINGS = json.loads(Path(sys.argv[idx + 1]).read_text(encoding="utf-8"))
-if VIA_SETTINGS or os.environ.get("FAKE_NATIVE_SESSION_METADATA") == "1":
+# Both generated and direct hooks are lifecycle signals. Every managed
+# fake also writes provider-shaped transcript rows; otherwise the real
+# delivery pump correctly cannot establish placement from its hooks alone.
+if WORKER_ID or VIA_SETTINGS or os.environ.get("FAKE_NATIVE_SESSION_METADATA") == "1":
     explicit_home = os.environ.get("CLAUDE_CONFIG_DIR")
-    if not explicit_home:
-        raise RuntimeError("fake generated hooks require a disposable CLAUDE_CONFIG_DIR")
+    if not explicit_home or not SESSION_ID:
+        raise RuntimeError("managed fake requires a disposable CLAUDE_CONFIG_DIR and session ID")
     home = Path(explicit_home)
     slug = re.sub(r"[^a-zA-Z0-9]", "-", os.getcwd())
     parent = home / "projects" / slug

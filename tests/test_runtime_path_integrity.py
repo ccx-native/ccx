@@ -383,9 +383,9 @@ def test_existing_host_loop_with_real_fake_claude_on_full_UUID(
                 )[-40:])
                 + " log=" + logfile.read_text(errors="replace")[-1200:]
             )
-            # Real fake-provider hook/PTY evidence, not a synthetic callback:
-            # original semantic delivery is accepted only if UserPromptSubmit
-            # proves the exact original text and a Stop ends that same turn.
+            # Real fake-provider transcript/PTY evidence, not a synthetic
+            # callback. Placement is proved by the native user row and
+            # completion by a Stop belonging to that same turn.
             accepted_deadline = time.monotonic() + 5
             final_semantic = None
             complete_event = None
@@ -404,7 +404,7 @@ def test_existing_host_loop_with_real_fake_claude_on_full_UUID(
                     break
                 time.sleep(.05)
             assert final_semantic["state"] == "accepted", (
-                "fake real-host UserPromptSubmit did not authenticate original semantic turn: "
+                "fake real-host native user row did not establish placement: "
                 + repr(final_semantic)
                 + " events=" + repr([ev.get("type") for ev in published[-20:]])
             )
@@ -415,7 +415,7 @@ def test_existing_host_loop_with_real_fake_claude_on_full_UUID(
 
             assert complete_event["turn"] == 1
             assert complete_event["turn_ref"] == final_semantic["turnRef"]
-            assert final_semantic["evidence"] == "user-prompt-submit"
+            assert final_semantic["evidence"] == "user-event"
             from ccx.ops.wait import reconcile_turn
             present = reconcile_turn(A, delivery_id="actual-pty-turn")
             assert present["delivery"]["turn_ref"] == final_semantic["turnRef"]
@@ -441,7 +441,12 @@ def test_existing_host_loop_with_real_fake_claude_on_full_UUID(
                 )["state"] == "submitted-unknown"
                 from ccx.errors import SessionUnavailable
                 with pytest.raises(SessionUnavailable):
-                    report_worker(A)
+                    report_worker(A, turn_ref=final_semantic["turnRef"])
+                # Default latest-history reporting can display native text,
+                # but must not claim an exact original receipt settlement.
+                latest = report_worker(A)
+                assert latest["delivery_id"] is None
+                assert latest["source"] == "native-transcript-latest"
             else:
                 assert result is not None, (
                     "positive native Stop source not reconciled into original full-UUID "

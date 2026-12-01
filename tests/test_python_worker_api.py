@@ -380,6 +380,7 @@ def test_direct_local_rpc_initializes_empty_but_refuses_unsafe(tmp_path, monkeyp
 def test_direct_rpc_serve_initializes_empty_but_refuses_unsafe_without_fork(
     tmp_path, monkeypatch,
 ):
+    import signal
     from ccx.rpc import serve as rpc_serve
     called = []
     monkeypatch.setattr(os, "fork", lambda: called.append("fork"))
@@ -396,7 +397,11 @@ def test_direct_rpc_serve_initializes_empty_but_refuses_unsafe_without_fork(
     empty = tmp_path / "empty"
     empty.mkdir(mode=0o700)
     monkeypatch.setattr(constants, "CCX_ROOT", empty)
-    assert rpc_serve.serve(in_fd=0, out_fd=1) == 0
+    previous_sigpipe = signal.getsignal(signal.SIGPIPE)
+    try:
+        assert rpc_serve.serve(in_fd=0, out_fd=1) == 0
+    finally:
+        signal.signal(signal.SIGPIPE, previous_sigpipe)
     assert called == ["server"]
     assert not (empty / "run").exists()
 

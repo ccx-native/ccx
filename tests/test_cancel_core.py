@@ -361,6 +361,11 @@ def test_cancel_claude_real_prior_escape_already_observing_is_accepted(
     provider_home = tmp_path / 'provider-home'
     provider_home.mkdir(mode=0o700)
     monkeypatch.setenv('CLAUDE_CONFIG_DIR', str(provider_home))
+    # Keep the in-process source planner aligned with the detached fake's
+    # explicitly configured disposable provider home.
+    from ccx.store import paths
+    monkeypatch.setattr(constants, "CLAUDE_HOME", provider_home)
+    monkeypatch.setattr(paths, "CLAUDE_HOME", provider_home)
     _deadline_fake_claude(short_root, tmp_path, monkeypatch)
     pty = tmp_path / 'already-observing-escape.log'
     monkeypatch.setenv('FAKE_LOG', str(pty))
