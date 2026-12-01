@@ -142,3 +142,18 @@ def test_native_images_without_text_placeholders_are_still_structured(tmp_path):
     write(p, row([img, img, {"type": "text", "text": "Inspect"}], uuid="native"),
           row("Inspect", uuid="text-only"))
     assert [r["uuid"] for r in evidence(p, "Inspect", image_count=2)] == ["native"]
+
+
+def test_compact_summary_cannot_supply_long_containment_or_short_equality(tmp_path):
+    p = tmp_path / "session.jsonl"
+    long = "x" * 250
+    short = "short exact message"
+    write(p, {"type": "system", "subtype": "compact_boundary"},
+          row("summary prefix " + long + " summary suffix", isCompactSummary=True),
+          row(short, isCompactSummary=True),
+          row(short + "another short message", origin={"kind": "human"},
+              promptSource="typed"),
+          row(long, uuid="real-long"),
+          row(short, uuid="real-short"))
+    assert [e["uuid"] for e in evidence(p, long)] == ["real-long"]
+    assert [e["uuid"] for e in evidence(p, short)] == ["real-short"]

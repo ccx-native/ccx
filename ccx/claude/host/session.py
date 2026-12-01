@@ -2273,27 +2273,35 @@ def _run_host(args):
         # A matching hook can establish a lifecycle turn but cannot place a
         # delivery. Reuse that ref when its matching native row arrives.
         boundary = event["boundary"]
-        if slot.get("turn_ref") and boundary.get("hostEpoch") == event_epoch:
-            return slot["turn_ref"]
-        if boundary.get("hostEpoch") == event_epoch:
-            active = state.get("active_turn_ref")
+        same_lifetime = boundary.get("hostEpoch") == event_epoch
+        active = state.get("active_turn_ref")
+        if same_lifetime:
+            if slot.get("turn_ref"):
+                return slot["turn_ref"]
             start = state.get("context_turn_start")
             if (active and active != slot.get("target_turn_ref")
                     and state.get("active_turn_delivery_id") in (None, slot["delivery_id"])
                     and (not start or start[1] <= event["offset"])):
                 return active
-            if (not active and state["current"] in (S.IDLE, S.BUSY)
-                    and (state.get("successor_pending") or
-                         state.get("since", 0) * 1000 <= boundary["atMs"])):
-                ref = ensure_turn_instance("semantic-transcript-user",
-                                           delivery_id=slot["delivery_id"],
-                                           report_start_offset=event["start_offset"])
-                set_state(S.BUSY)
-                return ref
         from ccx.claude.delivery_recovery import recorded_turn_ref
         old_ref = recorded_turn_ref(short, slot["delivery_id"], event)
         if old_ref:
             return old_ref
+        # A steer may acquire a successor user row *after* its target Stop
+        # has already released the BUSY/no-ref hold. The target's newer IDLE
+        # timestamp is not evidence that the successor itself completed.
+        # Establish its live lifecycle before promoting another held steer.
+        # A known historical start above (or a previous host epoch) must
+        # never be reopened.
+        successor = boundary.get("targetTurnRef") and slot.get("target_settled")
+        if (same_lifetime and not active and state["current"] in (S.IDLE, S.BUSY)
+                and (successor or state.get("successor_pending")
+                     or state.get("since", 0) * 1000 <= boundary["atMs"])):
+            ref = ensure_turn_instance("semantic-transcript-user",
+                                       delivery_id=slot["delivery_id"],
+                                       report_start_offset=event["start_offset"])
+            set_state(S.BUSY)
+            return ref
         ref = new_turn_ref()
         broadcast({"type": "turn_identity_recovered", "turn_ref": ref,
                    "delivery_id": slot["delivery_id"], "turn": state["turns"],

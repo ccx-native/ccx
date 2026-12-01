@@ -74,7 +74,7 @@ def host_env(fake, *, native_reconcile=False):
              "semantic_foreign_turn_start", "semantic_cancel_pending", "reclaim_missed_turn",
              "handle_client_msg", "current_semantic_slot"}
     if native_reconcile:
-        names.add("reconcile_semantic_delivery")
+        names.update({"reconcile_semantic_delivery", "semantic_new_turn_ref"})
     bodies = [n for n in runner.body if isinstance(n, ast.FunctionDef) and n.name in names]
     assert len(bodies) == len(names)
     events, failures, charges = [], [], []
@@ -492,4 +492,124 @@ def test_bare_dequeue_allows_retry_only_after_target_stop_and_safe_idle(
         assert fake.writes[-1][1] == b"\r"
         assert not accepted
     assert not failures
+    assert not [event for event in events if event["type"] == "semantic_receipt_error"]
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_successor_row_after_target_idle_does_not_release_held_steer_early(
+        monkeypatch, tmp_path, historical):
+    """Stop released its no-ref hold before the queued successor's user row.
+
+    The first steer was pasted while its target was BUSY. A new exact native
+    successor row, with no UPS yet, must own the live turn even though IDLE's
+    timestamp is newer than that paste. A historical completed turn, by
+    contrast, must not be reopened merely to acknowledge its placement.
+    """
+    from ccx.claude import delivery_recovery
+
+    fake = FakePTY(monkeypatch)
+    env, first, events, failures, charges = host_env(fake, native_reconcile=True)
+    first.update(make_slot("first queued steer", route="steer", attempts=1))
+    first["delivery_id"] = "first"
+    held = make_slot("second held steer", route="steer")
+    held["delivery_id"] = "held"
+    fake.state.update(current=H.S.BUSY, active_turn_ref="target", turns=1,
+                      semantic_queue=[held])
+    transcript = tmp_path / "session.jsonl"
+    transcript.touch()
+    st = transcript.stat()
+    boundary = {"sessionId": "native-session", "transcript": str(transcript),
+                "device": st.st_dev, "inode": st.st_ino, "offset": 0,
+                "hostEpoch": "host-epoch", "atMs": int(fake.now * 1000),
+                "targetTurnRef": "target", "matchText": first["text"],
+                "imageCount": 0}
+    receipts = {
+        "first": {"state": "owned", "route": "steer", "attempts": 1,
+                  "attemptFences": [boundary]},
+        "held": {"state": "owned", "route": "steer", "attempts": 0},
+    }
+
+    def append(row):
+        with transcript.open("a") as out:
+            out.write(json.dumps(row) + "\n")
+
+    starts = []
+    def ensure_start(source, *, delivery_id, report_start_offset):
+        starts.append((source, delivery_id, report_start_offset))
+        fake.state.update(active_turn_ref="successor",
+                          active_turn_delivery_id=delivery_id,
+                          context_turn_start=("successor", report_start_offset),
+                          successor_pending=None)
+        return "successor"
+
+    accepted = []
+    def accept(_worker, token, **kwargs):
+        accepted.append((token, kwargs))
+        receipts[token].update(state="accepted", evidence=kwargs["evidence"])
+        return receipts[token]
+
+    # The real recorded-turn lookup uses the original sidecar's source
+    # boundary. The original target is not a valid new-turn attribution,
+    # even when its recorded offset coincides with the steer fence.
+    sidecar = tmp_path / "events.ndjson"
+    sidecar.write_text(json.dumps({"type": "turn_start", "epoch": "host-epoch",
+                                  "turn_ref": "target", "report_start_offset": 0}) + "\n")
+    monkeypatch.setattr(delivery_recovery, "events_ndjson_path", lambda _: sidecar)
+    env.update(rec={"transcript": str(transcript)}, semantic_claimed=set(),
+               read_semantic_receipt=lambda _, token: receipts[token],
+               mark_semantic_accepted=accept,
+               ensure_turn_instance=ensure_start)
+
+    append({"type": "queue-operation", "operation": "enqueue", "content": first["text"]})
+    tick(env, fake)
+    assert first["native_queued"] and not fake.writes
+    append({"type": "queue-operation", "operation": "dequeue"})
+    env["semantic_target_completed"]("target")
+    # Match the observed race: native inactivity released successor_pending
+    # and published IDLE just before the transcript scan saw its user row.
+    fake.advance(8)
+    fake.state.update(current=H.S.IDLE, active_turn_ref=None, successor_pending=None,
+                      since=fake.now, context_turn_start=None)
+    row_offset = transcript.stat().st_size
+    if historical:
+        with sidecar.open("a") as out:
+            out.write(json.dumps({"type": "turn_start", "epoch": "host-epoch",
+                                  "turn_ref": "completed-successor", "delivery_id": "first",
+                                  "report_start_offset": row_offset}) + "\n")
+            out.write(json.dumps({"type": "turn_complete", "epoch": "host-epoch",
+                                  "turn_ref": "completed-successor"}) + "\n")
+    append({"type": "user", "uuid": "successor-row", "promptSource": "queued",
+            "message": {"content": first["text"]}})
+    tick(env, fake)
+    assert len(accepted) == 1 and accepted[0][0] == "first"
+    assert accepted[0][1]["placement"] == "new_turn"
+    assert fake.state["semantic_delivery"] is held
+    assert held["attempts"] == 0
+    assert not failures
+    if historical:
+        assert accepted[0][1]["turn_ref"] == "completed-successor"
+        assert not starts and fake.state["active_turn_ref"] is None
+        return
+
+    assert accepted[0][1]["turn_ref"] == "successor"
+    assert starts == [("semantic-transcript-user", "first", row_offset)]
+    assert fake.state["active_turn_ref"] == "successor"
+    assert fake.state["current"] == H.S.BUSY
+    # Automatic compaction is part of the successor, not permission to clear
+    # or paste another prompt. Its summary is not a genuine user row.
+    append({"type": "system", "subtype": "compact_boundary"})
+    append({"type": "user", "isCompactSummary": True,
+            "message": {"content": first["text"] + held["text"]}})
+    tick(env, fake, seconds=5, count=3)
+    assert not fake.writes and not charges and held["attempts"] == 0
+
+    # Once the successor actually settles, the usual checked clear and
+    # staged Enter can safely proceed. Do not spend a duplicate attempt.
+    env["semantic_target_completed"]("successor")
+    fake.state.update(current=H.S.IDLE, active_turn_ref=None, since=fake.now)
+    until(env, fake, lambda: held["phase"] == "staged")
+    tick(env, fake)
+    assert len(charges) == 1 and held["attempts"] == 1
+    assert [data for _, data in fake.writes][:2] == [P.unstick_bytes(), P.clear_input_bytes()]
+    assert fake.writes[-1][1] == b"\r"
     assert not [event for event in events if event["type"] == "semantic_receipt_error"]

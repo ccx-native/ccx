@@ -37,6 +37,7 @@ def recorded_turn_ref(handle: str, delivery_id: str, event: dict) -> str | None:
                         and row.get("epoch") == boundary.get("hostEpoch")
                         and row.get("delivery_id") in (None, delivery_id)
                         and isinstance(row.get("turn_ref"), str)
+                        and row["turn_ref"] != boundary.get("targetTurnRef")
                         and type(offset) is int
                         and boundary["offset"] <= offset <= event["start_offset"]
                         and (best is None or offset >= best[0])):
