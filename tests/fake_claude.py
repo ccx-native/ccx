@@ -109,6 +109,7 @@ if os.environ.get("FAKE_NATIVE_SESSION_METADATA") == "1":
 if VIA_SETTINGS:
     idx = sys.argv.index("--settings")
     SETTINGS = json.loads(Path(sys.argv[idx + 1]).read_text(encoding="utf-8"))
+if VIA_SETTINGS or os.environ.get("FAKE_NATIVE_SESSION_METADATA") == "1":
     explicit_home = os.environ.get("CLAUDE_CONFIG_DIR")
     if not explicit_home:
         raise RuntimeError("fake generated hooks require a disposable CLAUDE_CONFIG_DIR")
@@ -121,7 +122,7 @@ if VIA_SETTINGS:
 
 
 def native_row(event):
-    if not VIA_SETTINGS:
+    if NATIVE_JSONL is None:
         return
     # Fake native source is owner-private from CREATE, even under umask 0002.
     fd = os.open(NATIVE_JSONL, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -147,6 +148,12 @@ def hook(event, data=None):
         if event == "UserPromptSubmit" and "ups_blocked" in MODES:
             time.sleep(12)  # original UPS acknowledged but provider makes no user/Stop row
         return result
+    if NATIVE_JSONL is not None:
+        payload.setdefault("session_id", SESSION_ID)
+        payload.setdefault("transcript_path", str(NATIVE_JSONL))
+        if event == "UserPromptSubmit":
+            payload.setdefault("_ccx_report_start_offset",
+                               NATIVE_JSONL.stat().st_size if NATIVE_JSONL.exists() else 0)
     msg = {"op": "hook-event", "event": event, "data": payload}
     reply_log = os.environ.get("FAKE_HOOK_RESULT_LOG")
     last_error = None
@@ -226,6 +233,9 @@ if "render_hold" in MODES:
     if not gate.exists():
         raise RuntimeError("fake initial render gate never released")
 buf = b""
+missed_enters = {}
+if "prefilled_editor" in MODES:
+    buf = b"old editor text "
 steer_queue_active = False
 steer_index = 0
 while True:
@@ -261,6 +271,11 @@ while True:
             time.sleep(2.3)  # wait for the passive transcript polling tick
             hook("Stop", {"prompt_id": "fake-active-prompt",
                           "last_assistant_message": "stale Stop"})
+    # Ctrl-C on the idle editor removes residue, not merely the control byte.
+    # Keep a staged draft when Enter is intentionally ignored.
+    if b"\x03" in data:
+        buf = b""
+        data = data.rsplit(b"\x03", 1)[1]
     buf += data
     while b"\r" in buf:
         raw, buf = buf.split(b"\r", 1)
@@ -268,6 +283,13 @@ while True:
         text = text.replace(b"\x03", b"").replace(b"\x15", b"").decode("utf-8", "replace")
         if not text.strip():
             continue
+        if text.startswith("[ignore-enter-once]") or text.startswith("[ignore-enter-twice]"):
+            count = missed_enters.get(text, 0)
+            limit = 2 if text.startswith("[ignore-enter-twice]") else 1
+            if count < limit:
+                missed_enters[text] = count + 1
+                buf = raw + buf
+                continue
         if "rewrite_prompt" in MODES:
             text = text.replace("[rewrite-me]", "[rewritten]")
         if steer_queue_active:

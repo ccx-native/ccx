@@ -16,14 +16,14 @@ from ccx.store import liveness
 from ccx.claude.host.session import _semantic_slot_from_receipt
 from test_generation_store import A, short_root  # noqa: F401
 from test_notify_claude import owners  # noqa: F401
-from test_explorer_fixes2_kill_steer import _fixture
+from test_explorer_fixes2_kill_steer import _fixture, _prepare_v2
 
 
 def _old_new_turn(owners, tmp_path, monkeypatch, *, marker=None):
     store, handle, path, _steer_token = _fixture(owners, tmp_path, monkeypatch)
     token = "old-pace-new-turn"
     prompt = "large inline paste before Enter " * 25
-    cd.prepare(handle, token, prompt, mode="new_turn_only")
+    _prepare_v2(handle, token, prompt, mode="new_turn_only")
     cd.mark_owned(handle, token, route="new_turn")
     hot, created = steer_ops.begin_delivery(
         A, delivery_id=token, text=prompt, transcript=str(path),
@@ -39,7 +39,7 @@ def _old_new_turn(owners, tmp_path, monkeypatch, *, marker=None):
         cd.mark_evidence(handle, token, evidence_status=marker, maybe_written=True)
     receipt = cd.read_receipt(handle, token)
     assert receipt["state"] == "owned" and receipt["maybeWritten"] is True
-    assert _semantic_slot_from_receipt(receipt, steer_ops.get_delivery(A, token))[
+    assert _semantic_slot_from_receipt(receipt, recovering=True)[
         "phase"] == "await_evidence"
     return store, handle, path, token, prompt
 
@@ -206,7 +206,7 @@ def test_queued_command_generic_hot_consumed_then_kill_releases_input(
     assert hot["status"] == "consumed" and hot["evidence"] == "consumed"
     assert cd.read_receipt(handle, token)["state"] == "owned"
     old_slot = host_module._semantic_slot_from_receipt(
-        cd.read_receipt(handle, token), hot)
+        cd.read_receipt(handle, token), recovering=True)
     assert token in steer_ops.finalize_dead_claude_steers(
         store, handle, child_pid=12345, child_start="old-start")
     semantic = cd.read_receipt(handle, token)
@@ -231,7 +231,7 @@ def test_hook_hot_started_before_semantic_accept_without_offset_is_delivered(
     assert hot["status"] == "started" and hot["evidence_offset"] is None
     assert cd.read_receipt(handle, token)["state"] == "owned"
     old_slot = host_module._semantic_slot_from_receipt(
-        cd.read_receipt(handle, token), hot)
+        cd.read_receipt(handle, token), recovering=True)
     assert token in steer_ops.finalize_dead_claude_steers(
         store, handle, child_pid=12345, child_start="old-start")
     semantic = cd.read_receipt(handle, token)
@@ -278,68 +278,33 @@ def test_proven_dead_new_turn_never_remains_owned_for_any_hot_phase(
                    for row in cd.iter_receipts(handle))
 
 
-def test_hot_started_exact_evidence_survives_transient_ordinary_user_scan(
-    owners, tmp_path, monkeypatch,
-):
-    import ast
-    from pathlib import Path
-    from ccx.claude.host import session as H
-
-    _store, _handle, path, token, prompt = _old_new_turn(owners, tmp_path, monkeypatch)
-    with path.open('a') as stream:
-        stream.write(json.dumps({
-            'type': 'user', 'uuid': 'exact-native-start',
-            'message': {'content': prompt},
-        }) + '\n')
-    end = path.stat().st_size
-    assert H.exact_user_prompt_event(path, prompt)['uuid'] == 'exact-native-start'
-    slot = H._semantic_slot_from_receipt(
-        cd.read_receipt(A, token), steer_ops.get_delivery(A, token))
-    state = {'semantic_delivery': slot, 'current': H.S.BUSY}
-    scans, starts, accepted = [], [], []
-
-    def transient_scan(*args, **kwargs):
-        scans.append((args, kwargs))
-        raise OSError('temporary transcript read failure')
-
-    def ensure_turn(source, **kwargs):
-        starts.append((source, kwargs))
-        return 'ccx-turn:claude:v1:exact-native-start'
-
-    # Exercise the actual host closures without launching a PTY or provider.
-    tree = ast.parse(Path(H.__file__).read_text())
-    runner = next(n for n in tree.body
-                  if isinstance(n, ast.FunctionDef) and n.name == '_run_host')
-    names = {'semantic_exact_event', 'semantic_new_turn_ref', 'reconcile_semantic_delivery'}
-    bodies = [n for n in runner.body if isinstance(n, ast.FunctionDef) and n.name in names]
-    assert len(bodies) == len(names)
-    env = dict(vars(H))
-    env.update({
-        'state': state, 'short': A, 'event_epoch': 'old-child-epoch',
-        'rec': {'transcript': str(path)},
-        'current_semantic_slot': lambda: state['semantic_delivery'],
-        'semantic_hot': lambda delivery_id: steer_ops.get_delivery(A, delivery_id),
-        'exact_user_prompt_event': transient_scan,
-        'ensure_turn_instance': ensure_turn,
-        'semantic_accept': lambda slot, **evidence: accepted.append((slot, evidence)),
-        'broadcast': lambda event: pytest.fail(f'unexpected host error: {event}'),
-    })
-    exec(compile(ast.Module(body=bodies, type_ignores=[]),
-                 '<real host hot-started reconciler>', 'exec'), env)
-    env['reconcile_semantic_delivery']()
-
-    hot = steer_ops.get_delivery(A, token)
-    assert hot['status'] == hot['evidence'] == 'started'
-    assert len(scans) == 1
-    assert starts == [('semantic-hot-started', {
-        'delivery_id': token, 'report_start_offset': None,
-    })]
-    assert accepted == [(slot, {
-        'placement': 'new_turn',
-        'turn_ref': 'ccx-turn:claude:v1:exact-native-start',
-        'evidence': 'started', 'evidence_uuid': 'exact-native-start',
-        'evidence_offset': end,
-        'native_user_event': {
-            'uuid': 'exact-native-start', 'offset': end, 'kind': 'native-started-user',
-        },
-    })]
+def test_simple_receipt_scans_original_boundary_before_remaining_attempt(owners, tmp_path):
+    import os
+    from ccx.claude import delivery as delivery
+    path = tmp_path / "simple.jsonl"
+    path.write_text(json.dumps({"type": "user", "message": {"content": "old"}}) + "\n")
+    token = "simple-restart"
+    prompt = "original message"
+    delivery.prepare(A, token, prompt, mode="auto")
+    delivery.mark_owned(A, token, route="new_turn")
+    st = path.stat()
+    boundary = {"sessionId": "session", "transcript": str(path),
+                "device": st.st_dev, "inode": st.st_ino, "offset": st.st_size,
+                "hostEpoch": "before-crash", "matchText": prompt, "imageCount": 0}
+    delivery.mark_attempt(A, token, boundary=boundary, expected_attempts=0)
+    # Restart after charging but before physical placement: no false proof.
+    receipt = delivery.read_receipt(A, token)
+    assert delivery.scan_placement(receipt, str(path), "session", set()) == (None, False)
+    with path.open("a") as out:
+        out.write(json.dumps({"type": "user", "uuid": "placed",
+                              "message": {"content": prompt}}) + "\n")
+    event, queued = delivery.scan_placement(receipt, str(path), "session", set())
+    assert event["uuid"] == "placed" and not queued
+    assert receipt["attempts"] == 1  # scan never consumes the retry budget
+    claim = delivery.evidence_keys(event["boundary"], event)
+    assert delivery.scan_placement(receipt, str(path), "session", claim) == (None, False)
+    assert delivery.scan_placement(receipt, str(path), "another-session", set()) == (None, False)
+    replacement = tmp_path / "different.jsonl"
+    replacement.write_bytes(path.read_bytes())
+    os.replace(replacement, path)
+    assert delivery.scan_placement(receipt, str(path), "session", set()) == (None, False)

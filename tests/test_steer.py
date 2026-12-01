@@ -200,18 +200,17 @@ def test_native_admission_can_refuse_steer_after_a_stale_busy_probe(
     assert launches.read_text().splitlines() == ["provider-start"]
 
 
-def test_receipt_cap_recovery_survives_evicted_hot_journal():
+def test_receipt_cap_and_attempt_recovery_need_no_hot_journal():
     receipt = {
         "deliveryId": "recover-steer", "requestedMode": "steer_only",
         "route": "steer", "targetTurnRef": "ccx-turn:claude:v1:R",
         "cap": {"5h": 20, "opus": 40}, "promptText": "recover me",
         "attempts": 1, "maybeWritten": True,
     }
-    slot = _semantic_slot_from_receipt(receipt, {})
+    slot = _semantic_slot_from_receipt(receipt, recovering=True)
     assert slot["cap"] == receipt["cap"]
+    assert slot["attempts"] == 1
     assert slot["maybe_written"] and slot["phase"] == "await_evidence"
-    with pytest.raises(cd.ClaudeDeliveryConflict):
-        _semantic_slot_from_receipt(receipt, {"cap": {"5h": 99}})
 
 
 @pytest.mark.parametrize("cap", [
@@ -582,20 +581,6 @@ def test_public_capped_worker_and_python_strict_send_same_original_receipt(hoste
     assert native.read_bytes().count(b"worker strict quota") == 1
 
 
-def test_interrupt_refusal_only_while_text_may_be_in_claude():
-    from ccx.claude.host.session import _interrupt_refusal_for_delivery as refusal
-    assert refusal(None) is None
-    held = {"delivery_id": "d", "route": "steer", "phase": "steer_boundary",
-            "maybe_written": False}
-    assert refusal(held) is None  # CCX still holds it: Escape cannot lose it
-    assert refusal({**held, "route": "new_turn", "phase": "new_turn"}) is None
-    assert refusal({**held, "maybe_written": True}) == (
-        "a steer is waiting for Claude's running tool call to end; stop again once it has arrived")
-    assert "retry in a few seconds" in refusal(
-        {**held, "route": "new_turn", "maybe_written": True})
-    assert "reconcile" in refusal({"delivery_id": None})
-
-
 @pytest.fixture
 def interruptible(short_root, tmp_path, monkeypatch):
     """Like `hosted`, but the fake writes Claude's interrupt marker on Escape."""
@@ -713,7 +698,7 @@ def test_transcript_before_successor_ups_preserves_queued_steer(hosted, tmp_path
     assert b"must not borrow idle" not in data
 
 
-def test_interrupt_with_held_steer_stops_turn_and_steer_runs_next(interruptible, tmp_path):
+def test_interrupt_with_held_steers_cancels_their_intent(interruptible, tmp_path):
     handle, store, input_log, launches = interruptible
     original = _original_busy(handle)
     _admit_steer(handle, "first-steer", "first successor")
@@ -726,71 +711,46 @@ def test_interrupt_with_held_steer_stops_turn_and_steer_runs_next(interruptible,
     _release_gate(tmp_path, 1, "ups")
     eventually(lambda: (tmp_path / "1-ups-done").exists(), bool)
     _release_gate(tmp_path, 1, "finish", "interrupt")
-    assert cd.read_receipt(handle, "held-steer")["maybeWritten"] is False
-    assert cd.read_receipt(handle, "also-held")["maybeWritten"] is False
-    assert b"steer held through stop" not in input_log.read_bytes()
-
     from ccx.ops.cancel import stop_worker
     stopped = stop_worker(handle, timeout=8)
     assert stopped["accepted"] is True and stopped["turn_ref"] == ref, stopped
     eventually(lambda: store.record(handle).get("lastSettledTurn") or {},
                lambda v: v.get("turnRef") == ref and v.get("outcome") == "interrupted")
-    receipt = _accepted_receipt(handle, "held-steer")
-    assert receipt["placement"] == "new_turn" and receipt["turnRef"] != ref
-    assert reconcile_turn(handle, delivery_id="held-steer")["status"] in {"accepted", "settled"}
-    assert input_log.read_bytes().count(b"steer held through stop") == 1
-    assert cd.read_receipt(handle, "also-held")["maybeWritten"] is False
+    for token in ("held-steer", "also-held"):
+        receipt = cd.read_receipt(handle, token)
+        assert receipt["state"] == "failed" and receipt["attempts"] == 0
+        assert not receipt["maybeWritten"]
+        assert reconcile_turn(handle, delivery_id=token)["status"] == "rejected"
+    assert b"steer held through stop" not in input_log.read_bytes()
     assert b"steer behind held" not in input_log.read_bytes()
-    _release_gate(tmp_path, 2, "finish")
-    third = _accepted_receipt(handle, "also-held")
-    assert third["placement"] == "new_turn"
-    assert third["turnRef"] not in {original, ref, receipt["turnRef"]}
-    data = input_log.read_bytes()
-    assert data.count(b"steer behind held") == 1
-    assert data.index(b"steer held through stop") < data.index(b"steer behind held")
-    _release_gate(tmp_path, 3, "finish")
-    eventually(lambda: _rpc(handle, {"op": "status"}), lambda v: v["state"] == "idle")
     assert launches.read_text().splitlines() == ["provider-start"]
 
 
-def test_stop_refuses_pasted_unconsumed_steer(hosted, tmp_path):
-    from ccx.ops.cancel import stop_worker
-    from ccx.ops.steer_ops import get_delivery
-    from ccx.rpc.local_rpc import dispatch_full_uuid
-    from ccx.store.paths import events_ndjson_path
-
+def test_stop_terminalizes_unconsumed_steer_without_replaying_it(hosted, tmp_path):
+    from ccx.rpc.rpc import _rpc
     handle, store, native, _ = hosted
     ref = _original_busy(handle)
     _admit_steer(handle, "steer-a", "unconsumed steer")
     _admit_steer(handle, "steer-b", "unwritten follower")
-    # A native enqueue proves the head was pasted, but not yet consumed.
-    eventually(lambda: get_delivery(A, "steer-a")["status"], lambda s: s == "enqueued")
-    before = native.read_bytes()
-    message = "a steer is waiting for Claude's running tool call to end; stop again once it has arrived"
-    with pytest.raises(DeliveryRejected) as exc:
-        stop_worker(handle, timeout=8)
-    assert message in str(exc.value)
-    wire = dispatch_full_uuid({
-        "protocol_version": 2, "request_id": "stop-enqueued", "op": "turn.cancel",
-        "params": {"target": handle, "cancellation_id": "stop-enqueued", "turn_ref": ref},
-        "timeout_ms": 8000,
-    }, store)
-    assert wire["ok"], wire
-    assert wire["result"]["cancellation"]["status"] == "rejected"
-    assert wire["result"]["cancellation"]["reason"] == message
-    assert native.read_bytes() == before
-    assert not cd.read_receipt(handle, "steer-b")["maybeWritten"]
-    events = [json.loads(line) for line in events_ndjson_path(A).read_text().splitlines()]
-    assert not any(e.get("type") == "interrupt_sent" for e in events)
+    transcript = Path(store.record(handle)["transcript"])
+    eventually(lambda: transcript.read_text(), lambda text: '"operation": "enqueue"' in text)
+    # The fake is gated inside its native queue. Observe the actual host's
+    # write and terminal receipts without asking the fake to settle Escape yet.
+    reply = _rpc(handle, {"op": "interrupt", "expected_turn_ref": ref}, timeout=3)
+    assert reply["ok"], reply
+    head = cd.read_receipt(handle, "steer-a")
+    follower = cd.read_receipt(handle, "steer-b")
+    assert head["state"] == follower["state"] == "failed"
+    assert head["maybeWritten"] and head["attempts"] == 1
+    assert not follower["maybeWritten"] and follower["attempts"] == 0
+    assert head["rejectionCode"] == "delivery-failed"
+    assert "may have run" in head["rejectionMessage"]
+    # A late native consumption of the old head must not change its result.
     _release_gate(tmp_path, 1, "consume", "consume")
-    assert _accepted_receipt(handle, "steer-a")["placement"] == "current_turn"
-    # The refused stop holds the follower for the next turn, so the stop can
-    # now succeed instead of waiting for every queued steer in turn.
     time.sleep(.5)
+    assert cd.read_receipt(handle, "steer-a") == head
+    assert native.read_bytes().count(b"unconsumed steer") == 1
     assert b"unwritten follower" not in native.read_bytes()
-    assert not cd.read_receipt(handle, "steer-b")["maybeWritten"]
-    stop_worker(handle, timeout=8)
-    assert not cd.read_receipt(handle, "steer-b")["maybeWritten"]
 
 
 def test_recover_fifo_and_refuse_multiple_written():
@@ -798,12 +758,12 @@ def test_recover_fifo_and_refuse_multiple_written():
     def receipt(token, when, written=False):
         return {"deliveryId": token, "ownedAtMs": when, "route": "steer",
                 "requestedMode": "steer_only", "targetTurnRef": "old-turn",
-                "maybeWritten": written, "promptText": token}
-    a, b, c = receipt("a", 1), receipt("b", 2), receipt("c", 3)
-    slots = _recover_semantic_slots([c, b, a], {"a": {"status": "pasted"}})
+                "attempts": int(written), "maybeWritten": written, "promptText": token}
+    a, b, c = receipt("a", 1, True), receipt("b", 2), receipt("c", 3)
+    slots = _recover_semantic_slots([c, b, a])
     assert [s["delivery_id"] for s in slots] == ["a", "b", "c"]
     assert slots[0]["maybe_written"] and slots[0]["phase"] == "await_evidence"
     assert all(s["phase"] == "new_turn_fallback" and s["target_settled"]
                and not s["maybe_written"] for s in slots[1:])
-    with pytest.raises(cd.ClaudeDeliveryConflict, match="multiple potentially written"):
-        _recover_semantic_slots([c, receipt("b", 2, True), a], {"a": {"status": "pasted"}})
+    with pytest.raises(cd.ClaudeDeliveryConflict, match="multiple attempted"):
+        _recover_semantic_slots([c, receipt("b", 2, True), a])

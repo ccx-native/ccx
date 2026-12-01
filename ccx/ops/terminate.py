@@ -241,7 +241,9 @@ def confirmed_kill_uuid(
                 "child_pid": child_pid, "live": live, "resumable": True}
         result = _claude_confirmed_kill(
             worker_id, deadline, view=view,
-            rpc_call=lambda budget: _rpc(handle,{"op":"kill"},timeout=budget),
+            rpc_call=lambda budget: _rpc(handle, {"op": "kill",
+                                                   "recover_pending": _respawn_lock_held},
+                                             timeout=budget),
             terminal=commit,host_alive=host_alive,child_alive=child_alive,
         )
         result["interrupted"] = interrupted

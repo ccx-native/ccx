@@ -16,6 +16,14 @@ from test_generation_store import A, short_root  # noqa: F401
 from test_notify_claude import owners  # noqa: F401
 
 
+def _prepare_v2(handle, token, text, **kw):
+    row, _ = claude_delivery.prepare(handle, token, text, **kw)
+    row["schemaVersion"] = 2
+    row.pop("attemptFences", None)
+    row.pop("deadlineAtMs", None)
+    claude_delivery._write(handle, token, row)
+
+
 def _fixture(owners, tmp_path, monkeypatch, *, append_evidence=False):
     _, store = owners
     path = tmp_path / "original-claude-native.jsonl"
@@ -35,7 +43,7 @@ def _fixture(owners, tmp_path, monkeypatch, *, append_evidence=False):
         requested_mode="steer_only",
         target_turn_ref="ccx-turn:claude:v1:old",
     )
-    claude_delivery.prepare(handle, token, "PLEASE STEER ONCE", mode="steer_only")
+    _prepare_v2(handle, token, "PLEASE STEER ONCE", mode="steer_only")
     claude_delivery.mark_owned(handle, token, route="steer",
                                target_turn_ref="ccx-turn:claude:v1:old")
     if append_evidence:
@@ -178,10 +186,10 @@ def test_dead_child_rejects_unwritten_queued_steers_without_transcript(owners, t
     store, handle, path, head = _fixture(owners, tmp_path, monkeypatch)
     queued = ["queued-a", "queued-b"]
     # An owned, never-written new turn stays for the next host to deliver.
-    claude_delivery.prepare(handle, "new-turn", "new-turn", mode="new_turn_only")
+    _prepare_v2(handle, "new-turn", "new-turn", mode="new_turn_only")
     claude_delivery.mark_owned(handle, "new-turn", route="new_turn")
     for token in queued:
-        claude_delivery.prepare(handle, token, token, mode="steer_only")
+        _prepare_v2(handle, token, token, mode="steer_only")
         claude_delivery.mark_owned(handle, token, route="steer",
                                    target_turn_ref="ccx-turn:claude:v1:old")
         assert steer_ops.get_delivery(A, token) is None

@@ -750,6 +750,8 @@ def finalize_dead_claude_steers(
     # original child positively dead, they are definitively undelivered,
     # even if the native transcript is missing or unreadable.
     for receipt in iter_receipts(owner.worker):
+        if receipt.get("schemaVersion") == 3:
+            continue  # the simple operation owns recovery across host lifetimes
         token = receipt["deliveryId"]
         # A new turn the host owned but never wrote is left for the next
         # host, which delivers it, as before the steer queue.
@@ -781,6 +783,8 @@ def finalize_dead_claude_steers(
             if not isinstance(token, str) or not token:
                 continue
             receipt = read_receipt(owner.worker, token)
+            if (receipt or {}).get("schemaVersion") == 3:
+                continue
             route = (receipt or {}).get("route")
             if (route not in {"steer", "new_turn"}
                     or item.get("route") != route):

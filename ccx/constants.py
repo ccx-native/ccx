@@ -104,7 +104,7 @@ PASTE_STAGED_MAX_DELAY_S = 30.0
 PASTE_INLINE_MAX_UNITS = 640
 PASTE_INLINE_ROWS_RESERVED = 10
 PASTE_INLINE_MAX_NEWLINES = 2
-SEND_FIRST_ACK_S = 5.0                # if no UserPromptSubmit within this of first paste, retry once
+SEND_FIRST_ACK_S = 30.0               # eligible idle seconds without placement before retry/failure
 SEND_RETRY_ACK_S = 30.0               # if no UPS within this of retry paste, CRASHED
 CLEAR_INPUT_MIN_GAP_S = 1.5           # min gap between input-clearing Ctrl-C presses: Claude
                                       # exits on a second Ctrl-C within 800ms of one that
@@ -135,9 +135,6 @@ HOOK_RELAY_RETRY_POLL_S = 0.05        # pause between those connect attempts
 # the PTY, so absence of quick evidence is never a reason to write it again.
 STEER_EVIDENCE_GRACE_S = 300.0        # a delivery pasted with no native evidence at all for this long
                                       # becomes durable `unknown` (never a silent re-paste)
-UNCONFIRMED_RELEASE_IDLE_S = 5.0     # idle this long before a written but unconfirmed delivery is
-                                      # released as unknown, so it never blocks later sends
-UNCONFIRMED_RELEASE_PASTED_S = 30.0   # a paste with no turn at all waits this long first
 STEER_OBSERVE_DEFAULT_S = 120.0       # caller-side observation window for stronger placement evidence
 STEER_OBSERVE_POLL_S = 0.5            # caller-side poll cadence while observing
 # Native status is a liveness fallback only; elapsed time never proves terminality.

@@ -545,6 +545,68 @@ def mark_failed(
     return _mutate(short, delivery_id, timeout=timeout, mutate=mutate)
 
 
+def evidence_keys(boundary: dict, event: dict) -> set[tuple]:
+    """Claims are session-bound, using both the row identity and byte offset."""
+    sid = boundary.get("sessionId")
+    keys = {(sid, "offset", boundary.get("device"), boundary.get("inode"), event.get("offset"))}
+    if event.get("uuid"):
+        keys.add((sid, "uuid", event["uuid"]))
+    if event.get("kind") == "started" and event.get("prompt_id"):
+        keys.add((sid, "prompt", event["prompt_id"]))
+    return keys
+
+
+def receipt_claims(receipt: dict) -> set[tuple]:
+    boundary = receipt.get("evidenceBoundary")
+    if receipt.get("state") != "accepted" or not isinstance(boundary, dict):
+        return set()
+    return evidence_keys(boundary, {
+        "offset": receipt.get("evidenceOffset"), "uuid": receipt.get("evidenceUuid"),
+        "kind": "started" if receipt.get("placement") == "new_turn" else "consumed",
+        "prompt_id": boundary.get("promptId"),
+    })
+
+
+def scan_placement(receipt: dict, transcript: str, session_id: str,
+                   claimed: set[tuple]) -> tuple[dict | None, bool]:
+    """Scan all charged attempts on their original source, never replay here.
+
+    Return the first unclaimed placement plus the current queue hint. File
+    order is authoritative, including a late row from the first attempt.
+    A transcript not yet created at the first paste has a zero-byte fence.
+    """
+    from ccx.claude.transcript import PinnedNativeSource, native_delivery_events
+    queued = False
+    try:
+        with open(transcript, "rb") as stream:
+            st = os.fstat(stream.fileno())
+            source = PinnedNativeSource(stream.fileno())
+            for fence in receipt.get("attemptFences") or []:
+                if (fence.get("sessionId") != session_id
+                        or fence.get("transcript") != transcript
+                        or (fence.get("inode") is not None
+                            and (fence.get("device"), fence.get("inode")) != (st.st_dev, st.st_ino))
+                        or fence["offset"] > st.st_size):
+                    continue
+                boundary = {**fence, "device": st.st_dev, "inode": st.st_ino}
+                for event in native_delivery_events(
+                    source, fence["matchText"], after_offset=fence["offset"],
+                    before_offset=st.st_size, image_count=fence["imageCount"],
+                ):
+                    if evidence_keys(boundary, event) & claimed:
+                        continue
+                    kind = event["kind"]
+                    if kind == "enqueued":
+                        queued = True
+                    elif kind in {"removed", "dequeued"}:
+                        queued = False
+                    elif kind == "started" or (kind == "consumed" and fence.get("targetTurnRef")):
+                        return {**event, "boundary": boundary}, False
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None, queued
+
+
 def mark_evidence(
     short: str,
     delivery_id: str,

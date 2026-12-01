@@ -140,14 +140,12 @@ def test_a_mismatch_event_carries_no_text():
     assert transcript.prompt_mismatch_event("d1", sent, "something else")["same_characters"] is False
 
 
-def test_a_send_after_a_mismatched_turn_says_why_it_is_refused():
+def test_a_send_behind_an_unconfirmed_delivery_explains_the_bound():
     from ccx.claude.host.session import unresolved_delivery_refusal
-    stuck = {"state": "owned", "evidenceStatus": "foreign-start-after-possible-write"}
-    assert unresolved_delivery_refusal("d1", stuck).startswith(
-        "Claude started a turn whose text didn't match an earlier message (delivery d1)")
-    for receipt in (None, {"state": "owned"}):
-        assert unresolved_delivery_refusal("d1", receipt).startswith(
-            "An earlier message (delivery d1) is still unresolved")
+    message = unresolved_delivery_refusal("d1")
+    assert "delivery d1" in message
+    assert "confirmation deadline" in message
+    assert "kill" not in message
 
 
 def test_claude_paste_text_keeps_what_claude_keeps_and_still_matches():
