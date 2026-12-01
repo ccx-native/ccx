@@ -147,3 +147,27 @@ def test_codex_terminal_failure_closes_legacy_and_late_evidence(bound, monkeypat
     assert old["status"] == "rejected" and old["pending"] is False
     assert old["owned_at_ms"] is not None and old["may_have_run"]
     assert not calls
+
+
+def test_codex_pre_admission_deadline_legacy_projection(bound, monkeypatch):
+    from ccx.store.store import _digest
+    from ccx.store.root import NativeEffectIndeterminate
+    import pytest
+    store, _, calls = bound
+    token = "legacy-pre-admission-deadline"
+    row, _ = xd.prepare(B, token, "original prompt", mode="auto")
+    intent = store.begin_native_intent(
+        B, family="codex-send", action="send", operation_id=token,
+        intent_sha256=_digest(xd.intent_spec(row)),
+    )
+    def lost_reply(_budget):
+        raise TimeoutError("original IPC reply lost")
+    with pytest.raises(NativeEffectIndeterminate):
+        store.dispatch_native_intent_once(intent, bounded_submit=lost_reply)
+    force_deadline(monkeypatch, row)
+    legacy = result(store, "turn.reconcile", target=f"codex:{B}", delivery_id=token)
+    assert legacy["status"] == "rejected" and not legacy["pending"]
+    assert legacy["may_have_run"] and legacy["rejection_code"] == "delivery-failed"
+    assert result(store, "turn.deliver", target=f"codex:{B}", delivery_id=token,
+                  text="original prompt", mode="auto")["status"] == "failed"
+    assert not calls

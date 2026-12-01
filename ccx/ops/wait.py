@@ -379,14 +379,11 @@ def reconcile_turn(
     include_worker: bool = True,
     expected_generation: str | None = None,
 ) -> dict[str, Any]:
-    """Original full-ID delivery receipt reconciliation.
+    """Observe the original durable delivery without dispatching input.
 
-    Never infer acceptance from a native transcript prefix or retry unknown
-    effects; the existing semantic receipt and pinned generation are the
-    only authority until a real host receipt adapter is connected. Its one
-    write: a Codex receipt left submitted by a lost acknowledgment is accepted
-    from the exact journaled native user message carrying its own client id
-    (``codex_delivery_recovery``); anything less leaves it unchanged.
+    Recovery may prove native placement or close an expired receipt. Model
+    completion is a separate legacy observation; no reconciliation path
+    spends an additional native delivery attempt.
     """
     from ccx.claude import delivery as claude_delivery
     from ccx import constants
@@ -404,9 +401,10 @@ def reconcile_turn(
         recovery_store = require_ccx_active(constants.CCX_ROOT)
         if delivery_id is not None:
             value = codex_delivery.read_receipt(handle, delivery_id)
-            if isinstance(value, dict) and value.get("state") in ("submitted", "accepted"):
-                # A lost acknowledgment is recovered only from the exact
-                # journaled native user message; otherwise unchanged.
+            if isinstance(value, dict):
+                # Prepared/owned crash windows have a deadline too. The
+                # engine resolver preserves exact positive placement and
+                # terminal failures; this is only a compatibility read.
                 try:
                     value = recover(recovery_store, handle, delivery_id) or value
                 except GenerationBusy:
