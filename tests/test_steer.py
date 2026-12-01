@@ -767,3 +767,91 @@ def test_recover_fifo_and_refuse_multiple_written():
                and not s["maybe_written"] for s in slots[1:])
     with pytest.raises(cd.ClaudeDeliveryConflict, match="multiple attempted"):
         _recover_semantic_slots([c, receipt("b", 2, True), a])
+
+
+@pytest.mark.parametrize("order", ["successor-running", "successor-stop-before-row"])
+def test_released_successor_hold_preserves_original_report_and_held_input(
+    short_root, tmp_path, monkeypatch, order,
+):
+    """Real disposable host: an exact successor with no second UPS.
+
+    Force the native idle hold release before exposing the successor row.
+    The live successor owns BUSY until its own Stop. If its Stop precedes
+    the delayed native row, the prompt ID binds that same historical ref
+    and report without reopening the turn.
+    """
+    from ccx.claude.managed_turns import report_window_for_turn_ref
+    from ccx.ops.report import report_worker
+    from ccx.store import paths
+    from ccx.claude import usage as account_usage
+    monkeypatch.setattr(account_usage, "fetch_usage", lambda **kw: None)
+    launches = _deadline_fake_claude(short_root, tmp_path, monkeypatch)
+    native = tmp_path / "successor-pty.log"
+    monkeypatch.setenv("FAKE_LOG", str(native))
+    monkeypatch.setenv("FAKE_MODE", "nostop,steer_queue")
+    monkeypatch.setenv("FAKE_NATIVE_SESSION_METADATA", "1")
+    monkeypatch.setenv("FAKE_HOOKS_VIA_SETTINGS", "1")
+    monkeypatch.setenv("FAKE_STEER_GATE_DIR", str(tmp_path))
+    store = require_ccx_active(short_root)
+    handle = f"claude:{A}"
+    def events():
+        path = paths.events_ndjson_path(A)
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    try:
+        _first_wait_original_claude_ready(tmp_path, A)
+        target = _original_busy(handle)
+        _admit_steer(handle, "first-successor", "first queued successor")
+        _admit_steer(handle, "held-successor", "second held successor")
+        _release_gate(tmp_path, 1, "consume", order)
+        eventually(events, lambda rows: any(
+            row.get("type") == "successor_hold_released" for row in rows))
+        assert _rpc(handle, {"op": "status"})["state"] == "idle"
+        assert cd.read_receipt(A, "first-successor")["state"] == "owned"
+        _release_gate(tmp_path, 1, "successor-release")
+        if order == "successor-stop-before-row":
+            eventually(lambda: (tmp_path / "1-stop-done").exists(), bool)
+            old = store.record(A)["lastSettledTurn"]
+            ref = old["turnRef"]
+            assert ref != target
+            assert cd.read_receipt(A, "first-successor")["state"] == "owned"
+            assert cd.read_receipt(A, "held-successor")["attempts"] == 0
+            _release_gate(tmp_path, 1, "late-row")
+            first = _accepted_receipt(handle, "first-successor")
+            assert first["turnRef"] == ref
+        else:
+            first = _accepted_receipt(handle, "first-successor")
+            ref = first["turnRef"]
+            assert ref != target
+            state = _rpc(handle, {"op": "status"})
+            assert state["state"] == "busy" and state["activeTurnRef"] == ref
+            # Longer than the ordinary idle-clear and paste settle interval.
+            time.sleep(1.0)
+            assert cd.read_receipt(A, "held-successor")["attempts"] == 0
+            assert b"second held successor" not in native.read_bytes()
+            assert first.get("settlement") is None
+            from ccx.errors import SessionUnavailable
+            with pytest.raises(SessionUnavailable):
+                report_worker(handle, turn_ref=ref)
+            _release_gate(tmp_path, 1, "finish")
+        done = eventually(lambda: cd.read_receipt(A, "first-successor"),
+                          lambda row: isinstance(row.get("settlement"), dict))
+        assert done["turnRef"] == ref and done["attempts"] == 1
+        report = report_worker(handle, turn_ref=ref)
+        assert report["status"] == "completed" and report["delivery_id"] == "first-successor"
+        assert report["text"] == "Exact successor reply"
+        window, available = report_window_for_turn_ref(A, ref)
+        assert available and window["settled"] and type(window["startOffset"]) is int
+        rows = events()
+        starts = [row for row in rows if row.get("type") == "turn_start" and row.get("turn_ref") == ref]
+        terminals = [row for row in rows if row.get("type") == "turn_complete" and row.get("turn_ref") == ref]
+        assert len(starts) == len(terminals) == 1
+        assert starts[0]["source"] == ("stop-fallback" if order == "successor-stop-before-row"
+                                        else "semantic-transcript-user")
+        held = _accepted_receipt(handle, "held-successor")
+        assert held["attempts"] == 1 and held["turnRef"] not in (target, ref)
+        data = native.read_bytes()
+        assert data.count(b"first queued successor") == 1
+        assert data.count(b"second held successor") == 1
+        assert launches.read_text().splitlines() == ["provider-start"]
+    finally:
+        _stop_disposable_original(short_root)

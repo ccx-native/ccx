@@ -214,7 +214,11 @@ def report_window_for_turn_ref(
     if not seen_ref:
         return None, True
 
-    start = next((value for value in starts if value["turnRef"] == turn_ref), None)
+    # A Stop fallback can precede the complete native user row. An exact
+    # later identity-recovery event for that SAME ref supplies its missing
+    # start offset without changing the terminal or inventing a second turn.
+    start = next((value for value in starts if value["turnRef"] == turn_ref
+                  and value["startOffset"] is not None), None)
     start_offset = start.get("startOffset") if start is not None else None
     terminal_index = (
         terminal.get("_ccx_line_index") if isinstance(terminal, dict) else None

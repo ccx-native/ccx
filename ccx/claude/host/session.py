@@ -1460,6 +1460,8 @@ def _run_host(args):
         successor_running: bool = False,
         successor_native_token: int | None = None,
         inactive_native_token: int | None = None,
+        native_stop: dict | None = None,
+        stop_fallback: bool = False,
     ) -> dict | None:
         """One bookkeeping tail for Stop, marker and liveness settlement."""
         if not turn_ref:
@@ -1499,7 +1501,16 @@ def _run_host(args):
         state["active_cap"] = None
         if title is not None:
             state["ai_titled"] = True  # also if explicit user name won CAS
-        reconcile_semantic_delivery()
+        if not stop_fallback:
+            reconcile_semantic_delivery()
+        # A placement row may become visible during the settlement itself.
+        # Capture its exact delivery binding after the final scan, not before.
+        # For an unattributed Stop, wait for the exact promptId comparison
+        # below: a row arriving now must not borrow the generic fallback ref.
+        slot = current_semantic_slot()
+        original_delivery_id = state.get("active_turn_delivery_id")
+        if native_stop is not None and slot and original_delivery_id == slot["delivery_id"]:
+            slot["turn_ref"] = turn_ref
         semantic_target_completed(turn_ref)
         clear_matching_interrupt(turn_ref)
         if (state.get("passive_interrupt") or {}).get("turn_ref") == turn_ref:
@@ -1571,6 +1582,26 @@ def _run_host(args):
             if outcome == "interrupted" or interrupted:
                 event["interrupted"] = True
         stamped = broadcast(event)
+        if native_stop is not None:
+            if slot and current_semantic_slot() is slot:
+                if slot.get("turn_ref") == turn_ref:
+                    slot["stop_proof"] = (stamped, native_stop)
+                elif (stop_fallback and not original_delivery_id
+                      and hook_prompt_id(native_stop)
+                      and slot.get("attempts")
+                      and (slot.get("route") != "steer" or slot.get("target_settled"))
+                      and native_stop.get("session_id") == session_id):
+                    # An unattributed Stop can precede its user row on disk.
+                    # Retain this existing proof for exact promptId matching;
+                    # neither Stop nor its reply establishes placement.
+                    slot["stop_proof"] = (stamped, native_stop)
+            try:
+                settle_original_semantic_stop(
+                    original_delivery_id, turn_ref, stamped, native_stop)
+            except Exception as exc:
+                broadcast({"type": "semantic_settlement_error",
+                           "delivery_id": original_delivery_id,
+                           "turn_ref": turn_ref, "reason": str(exc)})
         from ccx.claude.context import public_context
         publish_context(public_context(context, engine="claude"), force=True)
         changes = bg["settle_changes"]
@@ -1951,8 +1982,25 @@ def _run_host(args):
             # already saw the old target inactive, this upgrades the candidate
             # to semantic completion before the grace expires.
             turn_ref = state.get("active_turn_ref") or state.get("settling_turn_ref")
+            stop_fallback = False
             if not turn_ref:
-                turn_ref = ensure_turn_instance("stop-fallback")
+                # The successor's user row can arrive before its UPS, or
+                # before this Stop. Claim it before minting a fallback ref.
+                reconcile_semantic_delivery()
+                turn_ref = state.get("active_turn_ref") or state.get("settling_turn_ref")
+                if turn_ref and pid:
+                    token = state.get("active_turn_delivery_id")
+                    row = read_semantic_receipt(short, token) if token else None
+                    prompt_id = ((row or {}).get("evidenceBoundary") or {}).get("promptId")
+                    if prompt_id and prompt_id != pid:
+                        # An explicitly different old Stop is not completion
+                        # of the newly attributed native successor.
+                        if pid in state["turn_prompt_ids"]:
+                            state["turn_prompt_ids"].remove(pid)
+                        return
+                if not turn_ref:
+                    stop_fallback = True
+                    turn_ref = ensure_turn_instance("stop-fallback")
             # A fresh native busy token after the old target's inactive edge
             # means queued successor work already started. Complete the old
             # target but do not project a false IDLE over that successor.
@@ -1966,39 +2014,13 @@ def _run_host(args):
             if queued_steer_needs_successor_hold(slot, turn_ref):
                 # A queued steer can start its next turn without another hook.
                 successor = True
-            reconcile_semantic_delivery()
-            slot = current_semantic_slot()
-            if slot and state.get("active_turn_delivery_id") == slot["delivery_id"]:
-                slot["turn_ref"] = turn_ref
-            # Capture the original delivery before finalization clears
-            # active_turn_delivery_id. The Stop hook must positively bind
-            # its native session to this same completed turn.
-            original_delivery_id = state.get("active_turn_delivery_id")
-            # An Escape request is not native cancellation evidence. A
-            # genuine parent Stop wins as completed even if ccx stop wrote
-            # Escape while the reply was already finishing. Preserve the
-            # source-proven semantic send completion and notification.
-            completed_event = finalize_managed_turn(
+            # Finalization reconciles the native row before clearing the
+            # active ref and captures any actual original Stop on that ref.
+            finalize_managed_turn(
                 turn_ref, outcome="completed", successor_running=successor,
                 successor_native_token=successor_token,
+                native_stop=data, stop_fallback=stop_fallback,
             )
-            if (slot and slot.get("turn_ref") == turn_ref
-                    and current_semantic_slot() is slot):
-                slot["stop_proof"] = (completed_event, data)
-            try:
-                settle_original_semantic_stop(
-                    original_delivery_id, turn_ref, completed_event, data,
-                )
-            except Exception as exc:
-                # Never invent a success on incomplete source proof. Keep
-                # the original accepted semantic receipt awaiting positive
-                # reconciliation; do not replay the native prompt.
-                broadcast({
-                    "type": "semantic_settlement_error",
-                    "delivery_id": original_delivery_id,
-                    "turn_ref": turn_ref,
-                    "reason": str(exc),
-                })
         elif event_name == "Notification":
             # Real schema: payload.notification_type is the discriminator.
             # Values observed from Claude:
@@ -2278,6 +2300,25 @@ def _run_host(args):
         if same_lifetime:
             if slot.get("turn_ref"):
                 return slot["turn_ref"]
+            stopped = slot.get("stop_proof")
+            if stopped:
+                stamped, hook = stopped
+                # A fallback Stop was not attributed to this delivery yet.
+                # Only exact native prompt identity and session can bind it.
+                if (event.get("prompt_id") and hook_prompt_id(hook) == event["prompt_id"]
+                        and hook.get("session_id") == session_id
+                        and isinstance(stamped, dict)
+                        and stamped.get("type") == "turn_complete"
+                        and isinstance(stamped.get("turn_ref"), str)
+                        and stamped["turn_ref"] != slot.get("target_turn_ref")):
+                    ref = stamped["turn_ref"]
+                    slot["turn_ref"] = ref
+                    broadcast({"type": "turn_identity_recovered", "turn_ref": ref,
+                               "delivery_id": slot["delivery_id"], "turn": stamped["turn"],
+                               "source": "semantic-transcript-user",
+                               "report_start_offset": event["start_offset"]})
+                    return ref
+                slot.pop("stop_proof", None)
             start = state.get("context_turn_start")
             if (active and active != slot.get("target_turn_ref")
                     and state.get("active_turn_delivery_id") in (None, slot["delivery_id"])
@@ -2341,9 +2382,12 @@ def _run_host(args):
                 turn_ref = semantic_new_turn_ref(slot, event)
             claim = {k: boundary[k] for k in ("sessionId", "device", "inode", "hostEpoch")}
             claim["promptId"] = event.get("prompt_id")
+            stopped, _ = slot.get("stop_proof") or (None, None)
+            ordinal = (stopped.get("turn") if isinstance(stopped, dict)
+                       and stopped.get("turn_ref") == turn_ref else state["turns"] + 1)
             result = mark_semantic_accepted(
                 short, token, placement=placement, turn_ref=turn_ref,
-                managed_turn_ordinal=state["turns"] + 1,
+                managed_turn_ordinal=ordinal,
                 evidence="queued-command" if placement == "current_turn" else "user-event",
                 evidence_uuid=event["uuid"], evidence_offset=event["offset"],
                 evidence_boundary=claim, timeout=SEMANTIC_LOCK_TIMEOUT_S,
@@ -2356,6 +2400,9 @@ def _run_host(args):
                     and boundary.get("hostEpoch") == event_epoch
                     and state.get("active_turn_delivery_id") in (None, token)):
                 state["active_turn_delivery_id"] = token
+                pid = event.get("prompt_id")
+                if pid and pid not in state["turn_prompt_ids"]:
+                    state["turn_prompt_ids"].append(pid)
             _advance_semantic_delivery(state, slot)
             if event["match"] == "mixed":
                 broadcast({"type": "semantic_mixed_input", "delivery_id": token,
@@ -2364,9 +2411,10 @@ def _run_host(args):
                        "route": result["route"], "placement": placement,
                        "turn_ref": turn_ref, "evidence_uuid": event["uuid"],
                        "evidence": result["evidence"]})
-            if slot.get("stop_proof"):
+            if slot.get("stop_proof") and placement == "new_turn":
                 stamped, hook = slot["stop_proof"]
-                settle_original_semantic_stop(token, turn_ref, stamped, hook)
+                if isinstance(stamped, dict) and stamped.get("turn_ref") == turn_ref:
+                    settle_original_semantic_stop(token, turn_ref, stamped, hook)
         except Exception as exc:
             broadcast({"type": "semantic_receipt_error", "delivery_id": token,
                        "operation": "reconcile", "reason": str(exc)})

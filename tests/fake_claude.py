@@ -318,6 +318,33 @@ while True:
                         if finish == "render":
                             steer_gate(steer_index, "idle-release", render=True)
                     steer_queue_active = False
+                elif action in {"successor-running", "successor-stop-before-row"}:
+                    # No successor UPS: the original hold may be released
+                    # from the native idle sample before the user row lands.
+                    hook("Stop", {"last_assistant_message": "Only turn R completed"})
+                    native_row({"type": "queue-operation", "operation": "dequeue"})
+                    steer_gate(steer_index, "successor-release")
+                    prompt_id = f"successor-prompt-{steer_index}"
+                    stop = {"prompt_id": prompt_id,
+                            "last_assistant_message": "Exact successor reply"}
+                    if action == "successor-stop-before-row":
+                        hook("Stop", stop)
+                        (Path(os.environ["FAKE_STEER_GATE_DIR"])
+                         / f"{steer_index}-stop-done").touch()
+                        steer_gate(steer_index, "late-row")
+                    native_row({"type": "user", "uuid": f"successor-{steer_index}",
+                                "promptId": prompt_id, "promptSource": "queued",
+                                "message": {"content": text}})
+                    if action == "successor-running":
+                        native_row({"type": "system", "subtype": "compact_boundary"})
+                        native_row({"type": "user", "isCompactSummary": True,
+                                    "message": {"content": "Summary of " + text}})
+                        steer_gate(steer_index, "finish")
+                    native_row({"type": "assistant", "message": {
+                        "content": [{"type": "text", "text": "Exact successor reply"}]}})
+                    if action == "successor-running":
+                        hook("Stop", stop)
+                    steer_queue_active = False
                 else:
                     hook("PostToolUse", {"tool_name": "Read",
                                          "tool_use_id": f"fake-steer-{steer_index}"})

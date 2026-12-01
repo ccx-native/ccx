@@ -79,7 +79,7 @@ def host_env(fake, *, native_reconcile=False):
     assert len(bodies) == len(names)
     events, failures, charges = [], [], []
     slot = make_slot()
-    fake.state.update(semantic_delivery=slot, semantic_queue=[])
+    fake.state.update(semantic_delivery=slot, semantic_queue=[], turn_prompt_ids=[])
     def charge(_worker, _token, *, expected_attempts, boundary, **_kw):
         charges.append(boundary)
         return {"state": "owned", "attempts": expected_attempts + 1}
@@ -495,9 +495,10 @@ def test_bare_dequeue_allows_retry_only_after_target_stop_and_safe_idle(
     assert not [event for event in events if event["type"] == "semantic_receipt_error"]
 
 
-@pytest.mark.parametrize("historical", [False, True])
+@pytest.mark.parametrize("historical, wrong_stop", [(False, False), (True, False),
+                                                    (False, True)])
 def test_successor_row_after_target_idle_does_not_release_held_steer_early(
-        monkeypatch, tmp_path, historical):
+        monkeypatch, tmp_path, historical, wrong_stop):
     """Stop released its no-ref hold before the queued successor's user row.
 
     The first steer was pasted while its target was BUSY. A new exact native
@@ -578,9 +579,17 @@ def test_successor_row_after_target_idle_does_not_release_held_steer_early(
                                   "report_start_offset": row_offset}) + "\n")
             out.write(json.dumps({"type": "turn_complete", "epoch": "host-epoch",
                                   "turn_ref": "completed-successor"}) + "\n")
+    if wrong_stop:
+        first["stop_proof"] = (
+            {"type": "turn_complete", "turn_ref": "unrelated-stop", "turn": 2},
+            {"session_id": "native-session", "prompt_id": "other-prompt",
+             "last_assistant_message": "Do not borrow this reply"},
+        )
     append({"type": "user", "uuid": "successor-row", "promptSource": "queued",
-            "message": {"content": first["text"]}})
+            "promptId": "successor-prompt", "message": {"content": first["text"]}})
     tick(env, fake)
+    if wrong_stop:
+        assert "stop_proof" not in first
     assert len(accepted) == 1 and accepted[0][0] == "first"
     assert accepted[0][1]["placement"] == "new_turn"
     assert fake.state["semantic_delivery"] is held
