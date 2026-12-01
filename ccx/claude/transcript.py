@@ -109,6 +109,7 @@ def _iter_transcript(
     after_offset: int = 0,
     before_offset: int | None = None,
     include_sidechain: bool = False,
+    require_complete_lines: bool = False,
 ):
     """Yield parsed JSON events from a transcript JSONL, skipping malformed lines.
 
@@ -136,10 +137,16 @@ def _iter_transcript(
             if offset > size:
                 return
             f.seek(offset)
+            if require_complete_lines and offset:
+                # The fence can land during a native append. Never credit a
+                # row which started before it, even if its suffix is valid JSON.
+                f.seek(offset - 1)
+                if f.read(1) != b"\n":
+                    f.readline()
             while True:
                 start_offset = f.tell()
                 line = f.readline()
-                if not line:
+                if not line or (require_complete_lines and not line.endswith(b"\n")):
                     break
                 end_offset = f.tell()
                 if before_offset is not None and end_offset > before_offset:
@@ -400,10 +407,11 @@ def prompt_match_key(text: str) -> str:
 
     Claude Code strips invisible characters such as U+2060 from a prompt
     (2.1.332), and its exact rules are internal and change between releases.
-    The key ignores every invisible character, compatibility forms (NFKC) and
-    how whitespace is laid out, on both sides, so such edits still match.
+    The key ignores invisible characters and whitespace layout, and composes
+    canonically equivalent Unicode (NFC). Distinct numbers and punctuation
+    must remain distinct, including compatibility characters.
     """
-    text = _INVISIBLE_EXTRA.sub("", unicodedata.normalize("NFKC", text))
+    text = _INVISIBLE_EXTRA.sub("", unicodedata.normalize("NFC", text))
     text = "".join(ch for ch in text if ch.isspace()
                    or unicodedata.category(ch) not in ("Cf", "Cc", "Cs", "Co"))
     return " ".join(text.split())
@@ -462,33 +470,174 @@ def prompt_mismatch_event(delivery_id: str, expected: str, actual: str | None) -
     }
 
 
+_DELIVERY_COMMAND_RE = re.compile(
+    r"\s*<command-name>(/[^<>\s]+)</command-name>\s*"
+    r"(?:<command-message>[^<>]*</command-message>\s*)?"
+    r"(?:<command-args>(.*?)</command-args>\s*)?",
+    re.DOTALL,
+)
+
+
+def _delivery_body(content) -> tuple[str, int] | None:
+    """Only native input blocks, never flattened tool or assistant output."""
+    if isinstance(content, str):
+        return content, 0
+    if not isinstance(content, list):
+        return None
+    parts, images = [], 0
+    for block in content:
+        if not isinstance(block, dict):
+            return None
+        kind = block.get("type")
+        if kind == "image":
+            images += 1
+        elif kind == "text" and isinstance(block.get("text"), str):
+            parts.append(block["text"])
+        elif kind == "queued_command":
+            body = _delivery_body(block.get("prompt") or block.get("content") or block.get("text"))
+            if body is None:
+                return None
+            parts.append(body[0])
+            images += body[1]
+        else:
+            return None
+    return "\n".join(parts), images
+
+
+def _delivery_match(text: str, actual: str, *, image_count: int | None,
+                    native_images: int, native_image_ids: list | None,
+                    queued: bool, exclusive_boundary: bool) -> str | None:
+    """Whole input equality, or the explicitly permitted long mixed-row case.
+
+    For a new operation, text is the staged non-image text and image_count is
+    the number of images actually planned before the write. None preserves
+    the old syntax-only image matcher for historical callers.
+    """
+    if _is_local_command_output(actual) or actual.lstrip().startswith("<local-command-caveat>"):
+        return None
+    task = _parse_task_notification(actual)
+    if task and task["task_ids"]:
+        return None
+    expected = normalize_semantic_prompt_text(text).strip()
+    actual = normalize_semantic_prompt_text(actual).strip()
+    command = _DELIVERY_COMMAND_RE.fullmatch(actual)
+    if command and expected.startswith("/"):
+        actual = command[1] + (" " + command[2].strip() if command[2] else "")
+    if image_count is None:
+        if prompt_matches(expected, actual):
+            return "exact"
+    elif image_count:
+        placeholders = _IMAGE_PLACEHOLDER_RE.findall(actual)
+        # Native ordinary user entries carry image blocks or imagePasteIds.
+        # A consumed queued-command may instead carry just its placeholders.
+        if (len(placeholders) not in (0, image_count)
+                or len(set(placeholders)) != len(placeholders)
+                or (native_image_ids is not None and len(native_image_ids) != image_count)
+                or (native_images and native_images != image_count)
+                or (not native_images and native_image_ids is None
+                    and (not queued or not placeholders))):
+            return None
+        remainder = _IMAGE_PLACEHOLDER_RE.sub("", actual).strip()
+        if prompt_match_key(expected) == prompt_match_key(remainder):
+            return "exact"
+        return None
+    elif native_images or native_image_ids:
+        return None
+    else:
+        key = prompt_match_key(expected)
+        if expected and (expected == actual or (key and key == prompt_match_key(actual))):
+            return "exact"
+
+    # No partial or sampled match. The complete normalized long input must
+    # occur in one native entry, within a boundary exclusively owned by it.
+    if exclusive_boundary and image_count in (None, 0) and not native_images:
+        key = prompt_match_key(expected)
+        if sum(any(ch.isalnum() for ch in word) for word in key.split()) >= 12:
+            # Do not let containment turn a changed boundary word or number
+            # (e.g. 17 vs 170) into a positive match.
+            pattern = (r"(?<!\w)" if key[0].isalnum() else "") + re.escape(key)
+            if key[-1].isalnum():
+                pattern += r"(?!\w)"
+            if re.search(pattern, prompt_match_key(actual)):
+                return "mixed"
+    return None
+
+
+def native_delivery_events(
+    transcript_path: str | pathlib.Path,
+    text: str,
+    *,
+    after_offset: int,
+    before_offset: int | None = None,
+    image_count: int | None = 0,
+    exclusive_boundary: bool = False,
+    stats: dict | None = None,
+):
+    """Scan only complete post-fence rows for the original delivery.
+
+    Enqueue/dequeue/remove are queue hints, not placement. Only started
+    (ordinary user) and consumed (queued-command attachment) are proof. The
+    caller checks the source identity and claims each offset/UUID once.
+    """
+    for evt in _iter_transcript(
+        transcript_path, stats=stats, after_offset=after_offset,
+        before_offset=before_offset, require_complete_lines=True,
+    ):
+        if evt.get("isMeta") or evt.get("isCompactSummary") or evt.get("interruptedMessageId"):
+            continue
+        kind = evt.get("type")
+        if kind == "queue-operation":
+            kind = {"enqueue": "enqueued", "dequeue": "dequeued",
+                    "remove": "removed"}.get(evt.get("operation"))
+            if kind is None:
+                continue
+            content = evt.get("content")
+        elif kind == "attachment":
+            att = evt.get("attachment")
+            if not isinstance(att, dict) or att.get("type") != "queued_command":
+                continue
+            content = att.get("prompt") or att.get("content")
+            kind = "consumed"
+        elif kind == "user":
+            message = evt.get("message")
+            if not isinstance(message, dict):
+                continue
+            content = message.get("content")
+            kind = "consumed" if _has_queued_command_marker(evt) else "started"
+        else:
+            continue
+        body = _delivery_body(content)
+        if body is None:
+            continue
+        ids = evt.get("imagePasteIds")
+        match = _delivery_match(
+            text, body[0], image_count=image_count, native_images=body[1],
+            native_image_ids=ids if isinstance(ids, list) else None,
+            queued=kind != "started",
+            exclusive_boundary=exclusive_boundary and kind in {"started", "consumed"},
+        )
+        if match:
+            yield {
+                "kind": kind, "match": match,
+                "uuid": evt.get("uuid"), "prompt_id": evt.get("promptId"),
+                "start_offset": evt["_ccx_start_offset"],
+                "offset": evt["_ccx_end_offset"],
+                "timestamp_ms": _parse_event_ts_ms(evt),
+            }
+
+
 def exact_user_prompt_event(
     transcript_path: str | pathlib.Path,
     text: str,
     *,
     after_offset: int = 0,
 ) -> dict | None:
-    """Return exact ordinary-user start evidence for one semantic prompt.
-
-    Prompts are single-entry and must not claim an unrelated prompt merely
-    because it contains the same substring.
-    """
-    expected = normalize_semantic_prompt_text(text).strip()
-    if not expected:
-        return None
-    for evt in _iter_transcript(transcript_path, after_offset=after_offset):
-        if evt.get("type") != "user" or evt.get("isMeta"):
-            continue
-        content = (evt.get("message") or {}).get("content")
-        if not prompt_matches(expected, _block_text(content)):
-            continue
-        if _has_queued_command_marker(evt):
-            continue
-        return {
-            "uuid": evt.get("uuid"),
-            "offset": evt.get("_ccx_end_offset"),
-            "timestamp_ms": _parse_event_ts_ms(evt),
-        }
+    """Compatibility reader for an exact ordinary-user start."""
+    for evt in native_delivery_events(
+        transcript_path, text, after_offset=after_offset, image_count=None,
+    ):
+        if evt["kind"] == "started":
+            return {key: evt[key] for key in ("uuid", "offset", "timestamp_ms")}
     return None
 
 
