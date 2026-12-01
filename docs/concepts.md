@@ -65,6 +65,8 @@ image doesn't load within 15 seconds is rejected.
 
 Each `send` or `steer` has a **delivery id**, generated unless you pass
 `--delivery-id`. Repeating the same message with that id never delivers twice.
+If ccx says a message may have run (exit 6), check the worker's reply before
+you send it again with a new id.
 `ccx reconcile` looks up what happened to an id, for example after a lost
 connection.
 
@@ -132,7 +134,7 @@ Most commands work the same on both engines. The differences:
 |---|---|---|
 | Answer questions (`answer`) and MCP forms (`respond`) | yes | no |
 | Approve or reject a permission request | yes | yes |
-| `steer` can return `accepted-pending` | yes | no: placement is confirmed before success |
+| `steer` can return `accepted-pending` | yes, for up to 20 minutes | no: placement is confirmed before success |
 | `wait --next-turn` (a turn started by a background task) | yes | no |
 | `--settle` (also wait for the workers it started) | no | yes |
 | Context window percentage in `peek` | no: tokens only | yes |

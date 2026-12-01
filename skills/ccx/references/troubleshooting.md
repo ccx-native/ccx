@@ -17,11 +17,14 @@ A Claude `steer` watches for where the message landed:
 |---|---|
 | `consumed-current-turn` | the running turn took it |
 | `started-next-turn` | it runs as the next turn |
-| `accepted-pending` | ccx holds it; placement is unproven. Wait or reconcile; don't resend. |
-| `unknown` | reconcile before retrying |
+| `accepted-pending` | ccx holds it; placement is unproven. Wait or reconcile; don't resend. It ends within 20 minutes. |
+| `unknown` (older deliveries) | reconcile; don't resend |
 
-Pending Claude steering blocks other sends and steers; the refusal names its
-delivery id. Codex steering accepts or rejects at once.
+A send or steer that exits 6 with `may_have_run: true` may have run. Check
+`ccx report` before sending it again with a new id.
+
+Up to eight more Claude steers can wait behind the one being delivered.
+Codex steering accepts or rejects at once.
 
 ## Stopped, failed and revived workers
 

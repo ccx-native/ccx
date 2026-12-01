@@ -75,7 +75,7 @@ specific ones you handle:
 | `CreatePartialFailure` | usually 3 | Creation didn't finish; retain `worker` and `worker_id` to recover it. A known cause can set another exit code. |
 | `SessionWaiting` | 4 | The worker is waiting for input; `waiting_for` says what. |
 | `DeliveryRejected`, `OperationConflict` | 5 | Refused in the current state (busy, nothing to stop). Nothing changed. |
-| `TurnIncomplete` (and `SendIndeterminate`, `SteerIndeterminate`, `CompactFailed`) | 6 | The timeout ran out, the turn failed or was interrupted, or delivery is uncertain. Check before resending. |
+| `TurnIncomplete` (and `SendIndeterminate`, `SteerIndeterminate`, `CompactFailed`) | 6 | The timeout ran out, the turn failed or was interrupted, or the message may have run without ccx confirming it. Check before resending. |
 | `OperationTimeout` | 6 | A read (conversation, report) ran out of time. |
 | `BudgetStopped` | 7 | A usage cap refused or stopped the turn. |
 | `WorkerRateLimited` | 8 | The provider rate-limited the account. |

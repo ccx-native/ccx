@@ -48,7 +48,9 @@ plus `forked_from`. The source isn't changed. A Codex source must have a complet
 
 Starts a new turn on an idle worker, reviving it first if stopped or failed.
 A busy worker raises `DeliveryRejected`; one waiting for input raises
-`SessionWaiting`. Neither receives the message.
+`SessionWaiting`. Neither receives the message. If the message may have run
+without ccx confirming it, `send` raises `SendIndeterminate`; check the reply
+before sending it again.
 
 Returns `reply` (the final text, with `wait=True`), `delivery_id`,
 `delivery_status`, `turn_ref`, `settled` and `state`. With `wait=False` it
@@ -60,8 +62,10 @@ Pass a `delivery_id` you saved before calling to retry the same message safely.
 ### `steer(worker, text, *, wait=True, timeout=120, caps=None, delivery_id=None)`
 
 Adds a message to the turn that's running now. It refuses an idle worker. A
-Claude steer can come back `accepted-pending` (held by ccx until it lands);
-that isn't a failure, so don't resend it. On Codex, success confirms placement
+Claude steer can come back `accepted-pending` (held by ccx until it lands, at
+most 20 minutes); that isn't a failure, so don't resend it. A steer that may
+have run without ccx confirming it raises `SteerIndeterminate`
+(`SendIndeterminate` on Codex); don't resend that either. On Codex, success confirms placement
 without waiting for the turn's reply, regardless of `wait`.
 
 ## Waiting and reading

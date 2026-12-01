@@ -34,7 +34,7 @@ number as `exit_code`.
 | 3 | unavailable | unsafe or unreadable store, worker not running, no completed reply yet, inside the Codex sandbox |
 | 4 | waiting for input | a question, permission request or MCP form is pending |
 | 5 | refused in this state | `send` to a busy worker, `stop` with no turn running; nothing changed |
-| 6 | incomplete | a `--timeout` ran out, the turn failed or was interrupted, or delivery is uncertain |
+| 6 | incomplete | a `--timeout` ran out, the turn failed or was interrupted, or the message may have run without ccx confirming it |
 | 7 | usage cap | a `--cap-*` limit refused or stopped the turn |
 | 8 | rate limited | Anthropic returned 429; wait for the reset |
 | 9 | transient API error | 529, 5xx or a dropped stream; retry in a few minutes |
@@ -52,8 +52,10 @@ ccx reconcile "$W" --delivery-id ID
 ```
 
 A retry must keep the same text and delivery id; it never delivers twice.
-A Claude `steer` can report `accepted-pending`: the message is still pending,
-so wait or reconcile it.
+If the result says the message may have run (exit 6, `may_have_run: true`),
+check `ccx report` before sending it again with a new id: the worker may
+already be working on it. A Claude `steer` can report `accepted-pending` while
+the message waits to land; it ends within 20 minutes.
 
 If the output of `ccx new` was lost, `ccx list` shows the worker. For creation
 you can retry safely, pick a UUID yourself and pass it with `--worker-id`.

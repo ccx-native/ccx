@@ -9,6 +9,12 @@ All notable changes to ccx are documented here. The format follows
 
 - RPC `turn.send` accepts `literal_text: true`, which sends the text exactly as
   written: a line that is only an image path stays text.
+- RPC `turn.deliver` sends one message, or steers one with `mode: steer_only`
+  or `auto`, and waits until it lands, not for the reply. It returns
+  `delivered` with `placement` (`new_turn` or `current_turn`) and `turn_ref`,
+  or `failed` with `code`, `reason` and `may_have_run`. After a lost reply or
+  a timeout, repeat the call with the same delivery ID to get the same result.
+  `system.info` with `include_features: true` lists it.
 
 ### Changed
 
@@ -17,9 +23,35 @@ All notable changes to ccx are documented here. The format follows
 - You can steer a busy Claude worker several times in a row. Up to eight
   steers can wait behind the one being delivered. They arrive in order, each
   with its own delivery ID. Before, another steer was refused until the first
-  arrived. `ccx stop` is still refused while a steer is on its way to Claude.
-  After that refusal, the steers behind it wait for the next turn, so the
-  next stop goes through.
+  arrived. `ccx stop` now goes through while steers wait, and cancels them.
+  A steer ccx already pasted ends as `delivery-failed`, because it may have
+  run.
+- Every Claude send and steer now ends within 20 minutes. ccx pastes a
+  message at most twice. If it doesn't show up after 30 s of idle time
+  (before, 5 s), ccx pastes it once more. A steer that the running turn didn't
+  take is pasted again as a new message once that turn ends
+  (`started-next-turn`). If ccx still can't confirm the message, the delivery
+  ends as `rejected` with code `delivery-failed`; `may_have_run: true` says it
+  may have run. Before, it could stay `unknown` or pending.
+- A delivery that may have run exits 6 in `ccx send`, `ccx steer` and
+  `ccx reconcile`, with "don't resend". Python `send()` and `steer()` raise
+  `SendIndeterminate` or `SteerIndeterminate`. Exit 5 still means the message
+  was refused and didn't run.
+- A Codex delivery now ends within 30 s. If ccx had already sent it and Codex
+  doesn't confirm it by then, it ends as `delivery-failed` with
+  `may_have_run: true`, and a later confirmation doesn't change that. Old Codex
+  deliveries that never ended are closed the same way when the new Codex
+  daemon starts.
+- A Codex send refused before it reached Codex, for example while the worker
+  was resuming, is now recorded as `rejected` under its delivery ID. Send it
+  again with a new ID. Before, nothing was recorded and the same ID could be
+  retried.
+- After upgrading, run `ccx shutdown --engine codex` before sending to Codex
+  workers. It stops them and keeps their history. Until then ccx refuses
+  those sends.
+- After upgrading, restart running Claude workers (`ccx kill`; the next send
+  revives them) to get the new delivery behavior. `turn.deliver` refuses a
+  worker that hasn't been restarted.
 - Claude workers send the next message about 0.5 s after startup or the
   previous turn ends, down from 4–5 s. Claude Code's hook helper starts
   about 100 ms faster before each turn and around each tool call.
@@ -27,9 +59,19 @@ All notable changes to ccx are documented here. The format follows
 ### Fixed
 
 - When ccx can't confirm that Claude received a message, the worker no longer
-  refuses every later send until `ccx kill`. A few seconds after the worker is
-  idle, ccx clears its input box and ends that delivery with status `unknown`;
-  it is never sent again. Steers sent meanwhile wait and then arrive.
+  refuses every later send until `ccx kill`. The delivery ends (see Changed)
+  and later messages go through.
+- ccx pastes a message into an idle Claude worker only after clearing its
+  input box worked. If the clear fails, that message fails instead. Before, a
+  failed clear could leave old text that joined the next message.
+- A steer that Claude took in during a later turn, for example one started by
+  a background task, is now reported on that turn (`started-next-turn`).
+  Before, it was reported on the turn it was aimed at, which had already
+  ended.
+- If Claude Code changes how it records messages, ccx no longer sends each
+  message twice. When Claude accepted a message but ccx can't find it in the
+  transcript, the delivery ends as `delivery-failed` (event
+  `semantic_matcher_unmatched` in the worker's events).
 - A message with a bidirectional text mark (such as U+200F, common in Arabic
   or Hebrew text) now reaches Claude. Claude Code ignored the first Enter while
   one was in its input box, so ccx gave up with `not_submitted`. ccx now

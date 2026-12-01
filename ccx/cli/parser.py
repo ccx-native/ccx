@@ -641,8 +641,11 @@ def _add_session_parsers(sub) -> None:
             "send`.\n\n"
             "Claude: steer watches up to --timeout seconds for where the message "
             "landed. If it's still pending after that, don't resend: check it "
-            "with `ccx reconcile` and the same delivery id.\n\n"
+            "with `ccx reconcile` and the same delivery id. It ends within 20 "
+            "minutes.\n\n"
             "Codex: the running turn accepts or rejects the message at once.\n\n"
+            "A steer that may have run without ccx confirming it exits 6: "
+            "don't resend it.\n\n"
             "Caps on a steer apply to the running turn the message joins."
         ),
     )
