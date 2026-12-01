@@ -531,6 +531,11 @@ def cmd_send(args):
                 else:
                     print(f"status: {summary['status']}" +
                           (f"; error: {summary['error']}" if summary.get("error") else ""))
+        if summary["status"] == "rejected" and (delivery or {}).get("may_have_run"):
+            print(f"ccx send: delivery {token} may have run; don't resend; "
+                  f"check ccx report {owner.worker}: "
+                  + str((delivery or {}).get("rejection_message")), file=sys.stderr)
+            raise SystemExit(EXIT_TURN_INCOMPLETE)
         if summary["status"] == "rejected":
             print(
                 "ccx send rejected: " +
@@ -913,6 +918,10 @@ def cmd_reconcile(args):
             print(f"evidence: {output['evidence']}")
     if status == "not_found":
         raise SystemExit(EXIT_NOT_FOUND)
+    if status == "rejected" and (claude_delivery.public_receipt(
+            claude_delivery.read_receipt(args.target, args.delivery_id)) or {}).get("may_have_run"):
+        print("may have run; don't resend; check ccx report", file=sys.stderr)
+        raise SystemExit(EXIT_TURN_INCOMPLETE)
     if status in {"rejected", "not_delivered"}:
         raise SystemExit(EXIT_REJECTED)
     if status in {"unknown", "prepared", "owned", "submitted", "pending"}:

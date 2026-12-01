@@ -675,6 +675,13 @@ def wait_delivery(
                                         short=worker_id[:8]))
                 return {"delivery": receipt, "delivery_status": "settled",
                         "turn_ref": last_ref, "report": report}
+            if last_status == "rejected" and receipt.get("may_have_run"):
+                from ccx.errors import SendIndeterminate
+                fail(SendIndeterminate(
+                    f"delivery {delivery_id} may have run; don't resend; check report: "
+                    + str(receipt.get("rejection_message")),
+                    short=worker_id[:8], delivery_id=delivery_id, delivery_status="rejected",
+                ))
             if last_status == "rejected":
                 fail(DeliveryRejected(
                     receipt.get("rejection_message") or "turn's prompt was rejected",

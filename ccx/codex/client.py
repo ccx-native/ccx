@@ -348,6 +348,13 @@ class CodexClient:
                     )
                 time.sleep(.1)
         delivery=result.get("delivery") or {}
+        if result["status"]=="rejected" and delivery.get("may_have_run"):
+            raise SendIndeterminate(
+                f"delivery {token} may have run; don't resend; check report: "
+                + str(delivery.get("rejection_message")),
+                short=worker.split(":",1)[1][:8],
+                delivery_id=token,delivery_status="rejected",
+            )
         if result["status"]=="rejected":
             raise DeliveryRejected(
                 delivery.get("rejection_message") or "native Codex refused",
@@ -475,6 +482,13 @@ class CodexClient:
         except (codex_delivery.DeliveryReceiptError, GenerationError, OSError) as exc:
             raise SessionUnavailable(f"Cannot add this message to the running turn; check status: {exc}") from exc
         delivery = accepted["delivery"]
+        if accepted["status"] == "rejected" and delivery.get("may_have_run"):
+            raise SendIndeterminate(
+                f"steer {token} may have run; don't resend; check report: "
+                + str(delivery.get("rejection_message")),
+                short=handle.split(":", 1)[1][:8],
+                delivery_id=token, delivery_status="rejected",
+            )
         if accepted["status"] == "rejected":
             raise DeliveryRejected(
                 delivery.get("rejection_message") or "Codex steer refused",

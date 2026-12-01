@@ -183,7 +183,7 @@ def test_v2_abandoned_terminal_and_legacy_views_close_same_original(short_root, 
     from pathlib import Path
     import pytest
     from ccx import constants, CcxClient
-    from ccx.errors import DeliveryRejected
+    from ccx.errors import DeliveryRejected, SendIndeterminate
     from ccx.ops.send import send_turn
     from ccx.ops.wait import wait_delivery, reconcile_turn
     from ccx.store.root import NativeEffectIndeterminate
@@ -236,13 +236,13 @@ def test_v2_abandoned_terminal_and_legacy_views_close_same_original(short_root, 
     assert send_turn(handle, params["text"], delivery_id=token)["status"] == "rejected"
     assert reconcile_turn(handle, delivery_id=token)["status"] == "rejected"
     start = time.monotonic()
-    with pytest.raises(DeliveryRejected, match="may have run") as exc:
+    # May have run: uncertain, never a refusal that would invite a resend.
+    with pytest.raises(SendIndeterminate, match="may have run; don't resend") as exc:
         wait_delivery(handle, delivery_id=token, timeout=1)
-    assert exc.value.refusal == "delivery-failed"
     assert exc.value.delivery_status == "rejected"
     assert time.monotonic() - start < 1
 
-    with pytest.raises(DeliveryRejected, match="may have run"):
+    with pytest.raises(SendIndeterminate, match="may have run; don't resend"):
         CcxClient().send(handle, params["text"], delivery_id=token, wait=False)
 
     # Real CLI command handlers, using the same persisted original receipt.
@@ -256,7 +256,9 @@ def test_v2_abandoned_terminal_and_legacy_views_close_same_original(short_root, 
             [sys.executable, "-B", "-m", "ccx", *argv, "--delivery-id", token, "--json"],
             cwd=Path(__file__).resolve().parent.parent,
             env={**os.environ}, text=True, capture_output=True, timeout=5)
-        assert proc.returncode == constants.EXIT_REJECTED, (proc.stdout, proc.stderr)
+        # May have run: uncertain (6), never "refused, nothing changed" (5).
+        assert proc.returncode == constants.EXIT_TURN_INCOMPLETE, (proc.stdout, proc.stderr)
+        assert "don't resend" in proc.stderr
         view = json.loads(proc.stdout)
         assert view["status"] == "rejected"
         assert view["delivery"]["may_have_run"]

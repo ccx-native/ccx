@@ -1010,7 +1010,7 @@ def test_legacy_receipt_stays_readable_and_can_close_without_claiming_rejection(
 def test_terminal_failure_is_a_closed_legacy_reconcile(owners):
     from ccx.claude import delivery as cd
     from ccx.ops.wait import reconcile_turn, wait_delivery
-    from ccx.errors import DeliveryRejected
+    from ccx.errors import SendIndeterminate
     token = "closed-legacy"
     cd.prepare(A, token, "maybe delivered", mode="auto")
     cd.mark_owned(A, token, route="new_turn")
@@ -1020,5 +1020,5 @@ def test_terminal_failure_is_a_closed_legacy_reconcile(owners):
     assert view["status"] == "rejected" and view["pending"] is False
     assert view["owned"] is False and view["recommended_action"] == "none"
     assert view["delivery"]["may_have_run"] is True
-    with pytest.raises(DeliveryRejected, match="may have run"):
+    with pytest.raises(SendIndeterminate, match="may have run; don't resend"):
         wait_delivery(A, delivery_id=token, timeout=1)

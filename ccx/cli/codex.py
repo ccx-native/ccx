@@ -486,6 +486,10 @@ def cmd_send(args) -> None:
             else:
                 print(f"status: {result['status']}" +
                       (f"; error: {result['error']}" if result.get("error") else ""))
+        if result["status"]=="rejected" and (result["delivery"] or {}).get("may_have_run"):
+            print(f"ccx send: delivery {token} may have run; don't resend; "
+                  f"check ccx report {owner.worker}", file=sys.stderr)
+            raise SystemExit(EXIT_TURN_INCOMPLETE)
         if result["status"]=="rejected":
             raise SystemExit(EXIT_REJECTED)
         if should_wait and not complete:
@@ -568,6 +572,9 @@ def cmd_reconcile(args) -> None:
 
     if status == "not_found":
         raise SystemExit(EXIT_NOT_FOUND)
+    if status == "rejected" and (delivery or {}).get("may_have_run"):
+        print("may have run; don't resend; check ccx report", file=sys.stderr)
+        raise SystemExit(EXIT_TURN_INCOMPLETE)
     # Definitively not delivered shares the refused send's exit code.
     if status in {"rejected", "not_delivered"}:
         raise SystemExit(EXIT_REJECTED)

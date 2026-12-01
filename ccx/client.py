@@ -392,6 +392,12 @@ class CcxClient:
         result=observed or first
         delivery=result.get("delivery") or {}
         status=result.get("status") or delivery.get("status")
+        if status=="rejected" and delivery.get("may_have_run"):
+            raise SendIndeterminate(
+                f"delivery {token} may have run; don't resend; check report: "
+                + str(delivery.get("rejection_message")),
+                short=worker_id[:8],delivery_id=token,delivery_status="rejected",
+            )
         if status=="rejected":
             raise DeliveryRejected(
                 delivery.get("rejection_message") or "native Claude refused",
@@ -1064,6 +1070,12 @@ class CcxClient:
                 handle, token, delivery,
                 state=lifecycle.get("state"), timed_out=timed_out,
             )
+            if value.status == "rejected" and delivery.get("may_have_run"):
+                raise SteerIndeterminate(
+                    f"steer {token} may have run; don't resend; check report: "
+                    + str(delivery.get("rejection_message")),
+                    short=worker_id[:8], delivery_id=token, delivery_status="rejected",
+                )
             if value.status == "rejected":
                 raise DeliveryRejected(
                     delivery.get("rejection_message") or "Claude refused steer",
