@@ -171,3 +171,128 @@ def test_codex_pre_admission_deadline_legacy_projection(bound, monkeypatch):
     assert result(store, "turn.deliver", target=f"codex:{B}", delivery_id=token,
                   text="original prompt", mode="auto")["status"] == "failed"
     assert not calls
+
+
+def test_v2_abandoned_terminal_and_legacy_views_close_same_original(short_root, monkeypatch):
+    """The actual old receipt stays byte-for-byte unchanged on every read."""
+    import json
+    import os
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+    import pytest
+    from ccx import constants, CcxClient
+    from ccx.errors import DeliveryRejected
+    from ccx.ops.send import send_turn
+    from ccx.ops.wait import wait_delivery, reconcile_turn
+    from ccx.store.root import NativeEffectIndeterminate
+
+    monkeypatch.setattr(constants, "CCX_ROOT", short_root)
+    monkeypatch.setenv("CCX_ROOT", str(short_root))
+    store = add_worker(short_root, A, "claude", confirmed=True)
+    store.mutate_record(A, patches={"lifecycle.state": "dead"})
+    handle = f"claude:{A}"
+    token = "v2-abandoned-input"
+    params = {"target": handle, "delivery_id": token,
+              "text": "old ambiguous original", "mode": "new_turn_only"}
+    row, _ = cd.prepare(A, token, params["text"], mode=params["mode"])
+    cd.mark_owned(A, token, route="new_turn")
+    cd.mark_attempt(A, token)
+    row = cd.read_receipt(A, token)
+    # This is the v2 dead-child finalizer's actual historical shape. It
+    # erased maybeWritten even when the outcome remained unconfirmed.
+    row.update(schemaVersion=2, state="abandoned", maybeWritten=False,
+               promptText=None, evidenceStatus="abandoned")
+    row.pop("attemptFences", None)
+    row.pop("deadlineAtMs", None)
+    cd._write(A, token, row)
+    path = cd.receipt_path(A, token)
+    before = path.read_bytes()
+    # Preserve the global dispatch fence too: even this original token was
+    # submitted, none of the read surfaces may emit another native input.
+    intent = store.begin_native_intent(
+        A, family="claude-delivery", action="send", operation_id=token,
+        intent_sha256=cd.spec_digest(row))
+    def lost(_budget):
+        raise TimeoutError("original caller lost placement")
+    with pytest.raises(NativeEffectIndeterminate):
+        store.dispatch_native_intent_once(intent, bounded_submit=lost)
+    fence = store.read_receipt(A, "claude-delivery", token)
+
+    terminal = result(store, "turn.deliver", **params)
+    assert terminal == {"status": "failed", "delivery_id": token,
+                        "reason": "native placement could not be established; the message may have run",
+                        "code": "delivery-failed", "may_have_run": True}
+    for old in (result(store, "turn.send", **params),
+                result(store, "turn.reconcile", target=handle, delivery_id=token)):
+        assert old["status"] == "rejected" and old["pending"] is False
+        assert old["owned"] is False and old["owned_at_ms"] == row["ownedAtMs"]
+        assert old["recommended_action"] == "none"
+        assert old["may_have_run"] and old["maybe_written"]
+        assert old["rejection_code"] == terminal["code"]
+        assert old["rejection_message"] == terminal["reason"]
+        assert old["evidence_status"] == "abandoned"
+    assert send_turn(handle, params["text"], delivery_id=token)["status"] == "rejected"
+    assert reconcile_turn(handle, delivery_id=token)["status"] == "rejected"
+    start = time.monotonic()
+    with pytest.raises(DeliveryRejected, match="may have run") as exc:
+        wait_delivery(handle, delivery_id=token, timeout=1)
+    assert exc.value.refusal == "delivery-failed"
+    assert exc.value.delivery_status == "rejected"
+    assert time.monotonic() - start < 1
+
+    with pytest.raises(DeliveryRejected, match="may have run"):
+        CcxClient().send(handle, params["text"], delivery_id=token, wait=False)
+
+    # Real CLI command handlers, using the same persisted original receipt.
+    # Neither a waiting nor a no-wait retry should start a provider.
+    for argv in (
+        ("send", handle, params["text"], "--no-wait"),
+        ("send", handle, params["text"], "--timeout", "1"),
+        ("reconcile", handle),
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "ccx", *argv, "--delivery-id", token, "--json"],
+            cwd=Path(__file__).resolve().parent.parent,
+            env={**os.environ}, text=True, capture_output=True, timeout=5)
+        assert proc.returncode == constants.EXIT_REJECTED, (proc.stdout, proc.stderr)
+        view = json.loads(proc.stdout)
+        assert view["status"] == "rejected"
+        assert view["delivery"]["may_have_run"]
+        assert "may have run" in view["delivery"]["rejection_message"]
+    assert path.read_bytes() == before
+    assert cd.read_receipt(A, token)["state"] == "abandoned"
+    assert store.read_receipt(A, "claude-delivery", token) == fence
+
+
+def test_v2_positive_placement_unchanged_on_both_surfaces(short_root, monkeypatch):
+    from ccx import constants
+    monkeypatch.setattr(constants, "CCX_ROOT", short_root)
+    store = add_worker(short_root, A, "claude", confirmed=True)
+    store.mutate_record(A, patches={"lifecycle.state": "dead"})
+    for state in ("accepted", "delivered"):
+        token = "v2-positive-" + state
+        text = "historical positive prompt"
+        ref = "ccx-turn:claude:v1:" + token
+        cd.prepare(A, token, text, mode="auto")
+        cd.mark_owned(A, token, route="new_turn")
+        row = cd.mark_accepted(A, token, placement="new_turn", turn_ref=ref)
+        row.update(schemaVersion=2, state=state)
+        row.pop("attemptFences", None)
+        row.pop("deadlineAtMs", None)
+        cd._write(A, token, row)
+        path = cd.receipt_path(A, token)
+        before = path.read_bytes()
+        params = {"target": f"claude:{A}", "delivery_id": token,
+                  "text": text, "mode": "auto"}
+        assert result(store, "turn.deliver", **params) == {
+            "status": "delivered", "delivery_id": token,
+            "placement": "new_turn", "turn_ref": ref}
+        for old in (result(store, "turn.send", **params),
+                    result(store, "turn.reconcile", target=params["target"], delivery_id=token)):
+            assert old["status"] == "accepted"
+            assert old["turn_ref"] == ref and old["placement"] == "new_turn"
+            assert old["owned"] is True
+            assert old["rejection_code"] is None
+        assert path.read_bytes() == before

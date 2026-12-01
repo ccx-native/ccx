@@ -81,7 +81,9 @@ but unconfirmed terminal failure projects as `rejected` with
 `rejection_code: "delivery-failed"`, retained ownership timestamp,
 `may_have_run: true`, `pending: false`, and `recommended_action: "none"`.
 This compatibility projection closes the legacy input slot; it must not be
-treated as a provider's proof of non-delivery.
+treated as a provider's proof of non-delivery. Historical Claude semantic
+receipts in state `abandoned` use the same read-time projection, without
+rewriting the original receipt or historical hot journal.
 
 To discover the additive operation, call `system.info` with
 `include_features: true` and check for `"turn.deliver"` in `features`. Older

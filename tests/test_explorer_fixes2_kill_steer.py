@@ -54,7 +54,7 @@ def test_upgrade_closes_old_owned_receipts_without_trusting_hot_evidence(
 
 @pytest.mark.parametrize("state,status", [
     ("accepted", "accepted"), ("rejected", "rejected"),
-    ("delivered", "accepted"), ("abandoned", "unknown"),
+    ("delivered", "accepted"), ("abandoned", "rejected"),
 ])
 def test_old_terminal_receipt_preserved(owners, state, status):
     _, store = owners
@@ -75,13 +75,16 @@ def test_old_terminal_receipt_preserved(owners, state, status):
     assert cd.read_receipt(handle, token) == row
 
 
-def test_hot_only_read_is_immutable_and_does_not_expose_prompt(owners):
+@pytest.mark.parametrize("state,status", [
+    ("consumed", "consumed-current-turn"), ("abandoned", "unknown"),
+])
+def test_hot_only_read_is_immutable_and_does_not_expose_prompt(owners, state, status):
     path = steer_deliveries_path(A)
     path.write_text(json.dumps({"version": 1, "deliveries": [
-        {"delivery_id": "historical", "status": "consumed", "text": "private fixture",
+        {"delivery_id": "historical", "status": state, "text": "private fixture",
          "attempts": 1, "evidence_uuid": "native-row"}]}))
     before = path.read_bytes()
     public = steer_ops.public_delivery(steer_ops.get_delivery(A, "historical"))
-    assert public["status"] == "consumed-current-turn" and not public["pending"]
+    assert public["status"] == status and not public["pending"]
     assert "private fixture" not in repr(public)
     assert path.read_bytes() == before

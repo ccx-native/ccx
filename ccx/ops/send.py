@@ -371,7 +371,8 @@ def send_turn(
             "worker": {"worker": handle, "worker_id": worker_id,
                        "engine": "claude", "short": worker_id[:8]},
             "delivery": claude_delivery.public_receipt(value),
-            "status": ("rejected" if value["state"] == "failed" else value["state"]),
+            "status": ("rejected" if value["state"] in {"failed", "abandoned"}
+                       else value["state"]),
             "settled": isinstance(value.get("settlement"), dict),
             "notification": (public_parent_notification(
                 read_parent_notification(notification["eventId"]) or notification,

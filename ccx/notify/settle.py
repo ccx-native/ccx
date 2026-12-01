@@ -536,9 +536,10 @@ def _original_claude_settlement(reg: dict[str, Any]) -> dict[str, Any] | None:
         raise SessionUnavailable("original Claude notification native session unbound")
     base = {"workerState": (store.record(child).get("lifecycle") or {}).get("state"),
             "turnRef": receipt.get("turnRef"), "report": None}
-    if receipt["state"] in {"rejected", "failed"}:
+    projected = claude_delivery.public_receipt(receipt)
+    if projected["status"] == "rejected":
         return {**base, "status": "rejected", "turnStatus": "rejected",
-                "error": receipt.get("rejectionMessage") or receipt.get("rejectionCode")}
+                "error": projected.get("rejection_message") or projected.get("rejection_code")}
     # Prepared (including submitted-unknown host refusal) and host-owned
     # before original placement have no proven native turn and never complete.
     if receipt["state"] != "accepted":

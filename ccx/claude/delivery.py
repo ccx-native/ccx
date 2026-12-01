@@ -827,15 +827,26 @@ def public_receipt(value: dict[str, Any] | None) -> dict[str, Any] | None:
     if value is None:
         return None
     state = value.get("state")
+    # Historical abandoned receipts were closed after ownership without
+    # positive placement. Project the same bounded failure as v3, without
+    # rewriting the receipt or treating missing evidence as native rejection.
+    abandoned = state == "abandoned"
+    owned_at = value.get("ownedAtMs")
+    rejected_at = value.get("rejectedAtMs")
+    rejection_code = value.get("rejectionCode")
+    rejection_message = value.get("rejectionMessage")
+    if abandoned:
+        owned_at = owned_at if owned_at is not None else value.get("createdAtMs")
+        rejected_at = rejected_at if rejected_at is not None else value.get("updatedAtMs")
+        rejection_code = "delivery-failed"
+        rejection_message = (value.get("releaseReason") or rejection_message
+                             or "native placement could not be established")
+        if "may have run" not in rejection_message.lower():
+            rejection_message += "; the message may have run"
     if state in {"accepted", "delivered"}:
         status = "accepted"
         action = "none"
-    elif state == "abandoned":
-        # Public placement remains unknown, not a native refusal. Old-child
-        # death resolved its ownership: nothing remains pending/reconcilable.
-        status = "unknown"
-        action = "none"
-    elif state in {"rejected", "failed"}:
+    elif state in {"rejected", "failed", "abandoned"}:
         status = "rejected"
         action = "none"
     elif state == "prepared":
@@ -848,9 +859,9 @@ def public_receipt(value: dict[str, Any] | None) -> dict[str, Any] | None:
         "delivery_id": value.get("deliveryId"),
         "status": status,
         "caller_metadata": value.get("callerMetadata"),
-        "owned": state in {"owned", "accepted", "delivered", "abandoned"},
-        **({"pending": False, "may_have_run": bool(value.get("maybeWritten"))}
-           if state == "failed" else {}),
+        "owned": state in {"owned", "accepted", "delivered"},
+        **({"pending": False, "may_have_run": abandoned or bool(value.get("maybeWritten"))}
+           if state in {"failed", "abandoned"} else {}),
         "recommended_action": action,
         "route": value.get("route"),
         "placement": value.get("placement"),
@@ -859,19 +870,19 @@ def public_receipt(value: dict[str, Any] | None) -> dict[str, Any] | None:
         "managed_turn_ordinal": value.get("managedTurnOrdinal"),
         "created_at_ms": value.get("createdAtMs"),
         "updated_at_ms": value.get("updatedAtMs"),
-        "owned_at_ms": value.get("ownedAtMs"),
+        "owned_at_ms": owned_at,
         "accepted_at_ms": value.get("acceptedAtMs"),
         "settled_at_ms": value.get("settledAtMs"),
         "settlement": value.get("settlement"),
-        "rejected_at_ms": value.get("rejectedAtMs"),
+        "rejected_at_ms": rejected_at,
         "attempts": int(value.get("attempts") or 0),
-        "maybe_written": bool(value.get("maybeWritten")),
+        "maybe_written": abandoned or bool(value.get("maybeWritten")),
         "evidence": value.get("evidence"),
         "evidence_uuid": value.get("evidenceUuid"),
         "evidence_offset": value.get("evidenceOffset"),
         "evidence_status": value.get("evidenceStatus"),
-        "rejection_code": value.get("rejectionCode"),
-        "rejection_message": value.get("rejectionMessage"),
+        "rejection_code": rejection_code,
+        "rejection_message": rejection_message,
         "last_refusal": (
             {
                 "code": value.get("lastRefusalCode"),

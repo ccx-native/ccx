@@ -540,3 +540,42 @@ def test_claude_child_wakes_exact_original_managed_codex_parent(
     assert done['delivery']['workerId']==A
     assert done['delivery']['threadId']==store.record(A)['native']['threadId']
     assert trace.read_text().count('RPC turn/start')==before+1
+
+
+def test_historical_released_receipt_closes_parent_notification_on_read(owners, monkeypatch):
+    _, store = owners
+    _return_address(monkeypatch)
+    monkeypatch.setattr(notify_daemon, "ensure_notify_daemon", lambda **_kw: None)
+    handle, token, text = "claude:" + A, "historical-released", "old unconfirmed input"
+    from ccx.store.root import NativeEffectIndeterminate
+    def lost(*_):
+        raise TimeoutError("original caller lost native reply")
+    # The historical notification must have been armed before dispatch.
+    with pytest.raises(NativeEffectIndeterminate):
+        ops_send.send_turn(handle, text, delivery_id=token, notify_parent=True,
+                           _native_submit=lost)
+    registrations = parent_notify.iter_registrations()
+    assert len(registrations) == 1
+    reg = registrations[0]
+    claude_delivery.mark_owned(handle, token, route="new_turn")
+    claude_delivery.mark_attempt(handle, token)
+    row = claude_delivery.read_receipt(handle, token)
+    # Historical mark_released, unlike dead-child finalization, retained
+    # maybeWritten and its diagnostic reason.
+    row.update(schemaVersion=2, state="abandoned", promptText=None,
+               evidenceStatus="released-unconfirmed", releaseReason="old confirmation timeout")
+    row.pop("attemptFences", None)
+    row.pop("deadlineAtMs", None)
+    claude_delivery._write(handle, token, row)
+    path = claude_delivery.receipt_path(handle, token)
+    before = path.read_bytes()
+    first = ops_send.send_turn(
+        handle, text, delivery_id=token, notify_parent=True,
+        _native_submit=lambda *_: pytest.fail("historical token re-dispatched"))
+    assert first["status"] == "rejected"
+    assert first["notification"]["event_id"] == reg["eventId"]
+    view = notify_settle.settlement_for_registration(reg)
+    assert view["status"] == view["turnStatus"] == "rejected"
+    assert view["report"] is None
+    assert view["error"] == "old confirmation timeout; the message may have run"
+    assert path.read_bytes() == before
