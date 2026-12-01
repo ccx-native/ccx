@@ -938,3 +938,87 @@ def test_codex_cli_reconcile_receipts_exit_codes(codex_owners, monkeypatch, caps
     assert out["delivery"]["status"] == "prepared"
     assert out["delivery"]["recommended_action"] == "wait"
     assert receipt_bytes() == before
+
+
+def test_versioned_attempt_fences_and_terminal_failure_are_immutable(owners):
+    from ccx.claude import delivery as cd
+    handle, token = A, "durable-failure"
+    row, _ = cd.prepare(handle, token, "original 17", mode="auto")
+    assert row["schemaVersion"] == 3 and row["deadlineAtMs"] > row["createdAtMs"]
+    cd.mark_owned(handle, token, route="new_turn")
+    def boundary(offset):
+        return {"sessionId": "native", "transcript": "/fixture/transcript.jsonl",
+                "device": 1, "inode": 2, "offset": offset, "hostEpoch": "host",
+                "matchText": "original 17", "imageCount": 0}
+    first = cd.mark_attempt(handle, token, boundary=boundary(42), expected_attempts=0)
+    assert first["attempts"] == 1
+    with pytest.raises(cd.ClaudeDeliveryConflict):
+        cd.mark_attempt(handle, token, boundary=boundary(42), expected_attempts=0)
+    # A new caller/process reads the same charged attempt and original boundary.
+    second = cd.mark_attempt(handle, token, boundary=boundary(84), expected_attempts=1)
+    assert [f["offset"] for f in second["attemptFences"]] == [42, 84]
+    with pytest.raises(cd.ClaudeDeliveryError):
+        cd.mark_attempt(handle, token, boundary=boundary(90), expected_attempts=2)
+    result = cd.mark_failed(handle, token, reason="no matching native row")
+    assert result["state"] == "failed" and result["attempts"] == 2
+    assert result["maybeWritten"] and result["promptText"] is None
+    assert all("matchText" not in f for f in result["attemptFences"])
+    projected = cd.public_receipt(result)
+    assert projected["status"] == "rejected"
+    assert projected["owned"] is False and projected["pending"] is False
+    assert projected["owned_at_ms"] is not None
+    assert projected["recommended_action"] == "none"
+    assert projected["rejection_code"] == "delivery-failed"
+    assert "may have run" in projected["rejection_message"]
+    assert projected["may_have_run"]
+    assert cd.mark_accepted(handle, token, placement="new_turn",
+                            turn_ref="late-ack", evidence="late") == result
+    assert cd.mark_rejected(handle, token, code="native-rejected",
+                            message="late refusal") == result
+    assert cd.mark_failed(handle, token, reason="different reason") == result
+    assert cd.prepare(handle, token, "original 17", mode="auto") == (result, False)
+
+
+def test_failed_prewrite_clear_is_distinct_from_ambiguous_failure(owners):
+    from ccx.claude import delivery as cd
+    token = "clear-failure"
+    cd.prepare(A, token, "not pasted", mode="new_turn_only")
+    cd.mark_owned(A, token, route="new_turn")
+    result = cd.mark_failed(A, token, reason="editor clear failed before paste",
+                            code="editor-clear-failed")
+    assert result["state"] == "failed" and result["attempts"] == 0
+    public = cd.public_receipt(result)
+    assert public["rejection_code"] == "editor-clear-failed"
+    assert not public["may_have_run"] and not public["maybe_written"]
+
+
+def test_legacy_receipt_stays_readable_and_can_close_without_claiming_rejection(owners):
+    from ccx.claude import delivery as cd
+    token = "old-in-flight"
+    row, _ = cd.prepare(A, token, "old prompt", mode="auto")
+    row["schemaVersion"] = 2
+    row.pop("attemptFences")
+    row.pop("deadlineAtMs")
+    cd._write(A, token, row)
+    assert cd.read_receipt(A, token)["schemaVersion"] == 2
+    failed = cd.mark_failed(A, token, reason="upgraded while pending", may_have_run=True)
+    assert failed["state"] == "failed"
+    assert cd.public_receipt(failed)["rejection_code"] == "delivery-failed"
+    assert cd.public_receipt(failed)["may_have_run"]
+
+
+def test_terminal_failure_is_a_closed_legacy_reconcile(owners):
+    from ccx.claude import delivery as cd
+    from ccx.ops.wait import reconcile_turn, wait_delivery
+    from ccx.errors import DeliveryRejected
+    token = "closed-legacy"
+    cd.prepare(A, token, "maybe delivered", mode="auto")
+    cd.mark_owned(A, token, route="new_turn")
+    cd.mark_attempt(A, token)
+    cd.mark_failed(A, token, reason="deadline")
+    view = reconcile_turn(A, delivery_id=token)
+    assert view["status"] == "rejected" and view["pending"] is False
+    assert view["owned"] is False and view["recommended_action"] == "none"
+    assert view["delivery"]["may_have_run"] is True
+    with pytest.raises(DeliveryRejected, match="may have run"):
+        wait_delivery(A, delivery_id=token, timeout=1)

@@ -107,17 +107,17 @@ def test_meta_tool_result_interruption_and_background_rows_are_not_placement(tmp
     assert not evidence(p, task)
 
 
-def test_mixed_row_requires_twelve_words_exclusive_boundary_and_whole_prompt(tmp_path):
+def test_mixed_row_requires_twelve_words_and_whole_prompt(tmp_path):
     p = tmp_path / "session.jsonl"
     sent = "one two three four five six seven eight nine ten eleven twelve"
     write(p, row("old text " + sent, uuid="mixed"),
           row(sent + " " + sent, uuid="doubled"),
           row("old text " + sent.replace("twelve", "thirteen"), uuid="wrong"),
           queue("old text " + sent, "enqueue"))
-    assert not evidence(p, sent)
+    assert not evidence(p, sent, allow_mixed=False)
     assert not evidence(p, "one two three four five six seven eight nine ten eleven",
-                        exclusive_boundary=True)
-    found = evidence(p, sent, exclusive_boundary=True)
+                        allow_mixed=True)
+    found = evidence(p, sent, allow_mixed=True)
     assert [(r["uuid"], r["match"]) for r in found] == [
         ("mixed", "mixed"), ("doubled", "mixed")]
 
@@ -127,7 +127,7 @@ def test_mixed_row_does_not_match_an_extended_boundary_word_or_number(tmp_path):
     sent = "one two three four five six seven eight nine ten eleven 17"
     write(p, row("old " + sent + "0"), row("someone" + sent[3:]),
           row("old " + sent + " more", uuid="mixed"))
-    assert [r["uuid"] for r in evidence(p, sent, exclusive_boundary=True)] == ["mixed"]
+    assert [r["uuid"] for r in evidence(p, sent, allow_mixed=True)] == ["mixed"]
 
 
 def test_native_images_without_text_placeholders_are_still_structured(tmp_path):

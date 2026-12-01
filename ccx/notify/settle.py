@@ -536,7 +536,7 @@ def _original_claude_settlement(reg: dict[str, Any]) -> dict[str, Any] | None:
         raise SessionUnavailable("original Claude notification native session unbound")
     base = {"workerState": (store.record(child).get("lifecycle") or {}).get("state"),
             "turnRef": receipt.get("turnRef"), "report": None}
-    if receipt["state"] == "rejected":
+    if receipt["state"] in {"rejected", "failed"}:
         return {**base, "status": "rejected", "turnStatus": "rejected",
                 "error": receipt.get("rejectionMessage") or receipt.get("rejectionCode")}
     # Prepared (including submitted-unknown host refusal) and host-owned

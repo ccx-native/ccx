@@ -21,14 +21,15 @@ from pathlib import Path
 from typing import Any, Iterator
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+DELIVERY_DEADLINE_MS = 20 * 60 * 1000
 MAX_DELIVERY_ID = 128
 MODES = frozenset({"new_turn_only", "auto", "steer_only"})
 ROUTES = frozenset({"new_turn", "steer"})
 PLACEMENTS = frozenset({"new_turn", "current_turn"})
 STATES = frozenset({"prepared", "owned", "accepted", "rejected",
-                    "delivered", "abandoned"})
-TERMINAL_STATES = frozenset({"accepted", "rejected", "delivered", "abandoned"})
+                    "delivered", "abandoned", "failed"})
+TERMINAL_STATES = frozenset({"accepted", "rejected", "delivered", "abandoned", "failed"})
 _CALLER_METADATA_UNSET = object()
 
 HOST_LOCK_TIMEOUT_S = 2.0
@@ -193,7 +194,7 @@ def _prompt_identity(text: str) -> tuple[str, int]:
 def _validate(value: Any, *, short: str, delivery_id: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ClaudeDeliveryError("Claude delivery receipt has an invalid shape")
-    if value.get("schemaVersion") != SCHEMA_VERSION:
+    if value.get("schemaVersion") not in (2, SCHEMA_VERSION):
         raise ClaudeDeliveryError("unsupported Claude delivery receipt version")
     store = _store()
     owner = _owner(store, short)
@@ -354,6 +355,8 @@ def prepare(
             "lastRefusalState": None,
             "lastRefusalAtMs": None,
             "attempts": 0,
+            "attemptFences": [],
+            "deadlineAtMs": created + DELIVERY_DEADLINE_MS,
             "maybeWritten": False,
             "evidence": None,
             "evidenceUuid": None,
@@ -378,7 +381,8 @@ def _mutate(
         if value is None:
             raise ClaudeDeliveryError(f"unknown Claude delivery: {delivery_id}")
         updated = mutate(dict(value))
-        _write(short, delivery_id, updated)
+        if updated != value:
+            _write(short, delivery_id, updated)
         return updated
 
 
@@ -454,13 +458,88 @@ def mark_attempt(
     delivery_id: str,
     *,
     maybe_written: bool = True,
+    boundary: dict | None = None,
+    expected_attempts: int | None = None,
     timeout: float | None = None,
 ) -> dict[str, Any]:
+    """Charge an attempt durably *before* any prompt bytes.
+
+    The host supplies the exact source boundary and the staged image/text
+    plan. Its first fence survives a retry. The optional form without a
+    boundary is retained for the historical/injected direct-ACK adapter.
+    """
     def mutate(value: dict[str, Any]) -> dict[str, Any]:
         if value["state"] != "owned":
             return value
-        value["attempts"] = int(value.get("attempts") or 0) + 1
+        attempts = int(value.get("attempts") or 0)
+        if expected_attempts is not None and attempts != expected_attempts:
+            raise ClaudeDeliveryConflict("delivery attempt already charged")
+        if value.get("schemaVersion") == SCHEMA_VERSION and attempts >= 2:
+            raise ClaudeDeliveryError("delivery attempt budget exhausted")
+        if boundary is not None:
+            if (value.get("schemaVersion") != SCHEMA_VERSION
+                    or not isinstance(boundary.get("transcript"), str)
+                    or not isinstance(boundary.get("sessionId"), str)
+                    or type(boundary.get("offset")) is not int
+                    or boundary["offset"] < 0
+                    or not isinstance(boundary.get("matchText"), str)
+                    or type(boundary.get("imageCount")) is not int
+                    or boundary["imageCount"] < 0):
+                raise ClaudeDeliveryError("invalid delivery attempt boundary")
+            fences = list(value.get("attemptFences") or [])
+            if len(fences) != attempts:
+                raise ClaudeDeliveryConflict("delivery attempt history unavailable")
+            fences.append({**boundary, "atMs": now_ms()})
+            value["attemptFences"] = fences
+        value["attempts"] = attempts + 1
         value["maybeWritten"] = bool(maybe_written)
+        return value
+
+    return _mutate(short, delivery_id, timeout=timeout, mutate=mutate)
+
+
+def _forget_attempt_text(value: dict) -> None:
+    if "attemptFences" in value:
+        value["attemptFences"] = [
+            {k: v for k, v in fence.items() if k != "matchText"}
+            for fence in value["attemptFences"]
+        ]
+
+
+def mark_failed(
+    short: str,
+    delivery_id: str,
+    *,
+    reason: str,
+    code: str = "delivery-failed",
+    may_have_run: bool | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Stop trying; never assert native rejection from missing placement.
+
+    The first terminal result wins. A late host hook/ACK cannot turn a failed
+    operation into a delivered one. A legacy reader gets a closed rejection
+    projection, not a native negative-evidence claim.
+    """
+    def mutate(value: dict[str, Any]) -> dict[str, Any]:
+        if value["state"] in TERMINAL_STATES:
+            return value
+        possible = (bool(value.get("attempts") or value.get("maybeWritten"))
+                    or (may_have_run is True))
+        message = reason
+        if possible:
+            code_value = "delivery-failed"
+            if "may have run" not in message.lower():
+                message += "; the message may have run"
+        else:
+            code_value = code
+        value.update(state="failed", failedAtMs=now_ms(),
+                     rejectedAtMs=now_ms(), rejectionCode=code_value,
+                     rejectionMessage=message, evidenceStatus="failed",
+                     maybeWritten=possible, promptText=None)
+        if possible and value.get("ownedAtMs") is None:
+            value["ownedAtMs"] = now_ms()
+        _forget_attempt_text(value)
         return value
 
     return _mutate(short, delivery_id, timeout=timeout, mutate=mutate)
@@ -505,6 +584,7 @@ def mark_accepted(
     evidence: str | None = None,
     evidence_uuid: str | None = None,
     evidence_offset: int | None = None,
+    evidence_boundary: dict | None = None,
     timeout: float | None = None,
 ) -> dict[str, Any]:
     if placement not in PLACEMENTS:
@@ -513,6 +593,8 @@ def mark_accepted(
         raise ClaudeDeliveryError("accepted Claude delivery requires turn_ref")
 
     def mutate(value: dict[str, Any]) -> dict[str, Any]:
+        if value["state"] == "failed":
+            return value  # the operation already terminalized
         if value["state"] == "accepted":
             if value.get("placement") != placement or value.get("turnRef") != turn_ref:
                 raise ClaudeDeliveryConflict("accepted delivery placement/turn mismatch")
@@ -540,6 +622,9 @@ def mark_accepted(
             rejectionCode=None,
             rejectionMessage=None,
         )
+        if evidence_boundary is not None:
+            value["evidenceBoundary"] = dict(evidence_boundary)
+        _forget_attempt_text(value)
         return value
 
     return _mutate(short, delivery_id, timeout=timeout, mutate=mutate)
@@ -569,7 +654,7 @@ def finalize_dead_steer(
             raise ClaudeDeliveryError("Steering cannot be verified; inspect its delivery")
         if route == "new_turn" and fate == "delivered" and not isinstance(evidence, dict):
             raise ClaudeDeliveryError("Message delivery is not confirmed; inspect the worker")
-        if row.get("state") in {"accepted", "rejected"}:
+        if row.get("state") in {"accepted", "rejected", "failed"}:
             return row
         if row.get("state") in {"delivered", "abandoned"}:
             if row["state"] != fate:
@@ -669,7 +754,7 @@ def mark_rejected(
     timeout: float | None = None,
 ) -> dict[str, Any]:
     def mutate(value: dict[str, Any]) -> dict[str, Any]:
-        if value["state"] == "rejected":
+        if value["state"] in {"rejected", "failed", "delivered", "abandoned"}:
             return value
         if value["state"] == "accepted":
             raise ClaudeDeliveryError("accepted Claude delivery cannot be rejected")
@@ -768,7 +853,7 @@ def public_receipt(value: dict[str, Any] | None) -> dict[str, Any] | None:
         # death resolved its ownership: nothing remains pending/reconcilable.
         status = "unknown"
         action = "none"
-    elif state == "rejected":
+    elif state in {"rejected", "failed"}:
         status = "rejected"
         action = "none"
     elif state == "prepared":
@@ -782,6 +867,8 @@ def public_receipt(value: dict[str, Any] | None) -> dict[str, Any] | None:
         "status": status,
         "caller_metadata": value.get("callerMetadata"),
         "owned": state in {"owned", "accepted", "delivered", "abandoned"},
+        **({"pending": False, "may_have_run": bool(value.get("maybeWritten"))}
+           if state == "failed" else {}),
         "recommended_action": action,
         "route": value.get("route"),
         "placement": value.get("placement"),

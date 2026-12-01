@@ -506,7 +506,7 @@ def _delivery_body(content) -> tuple[str, int] | None:
 
 def _delivery_match(text: str, actual: str, *, image_count: int | None,
                     native_images: int, native_image_ids: list | None,
-                    queued: bool, exclusive_boundary: bool) -> str | None:
+                    queued: bool, allow_mixed: bool) -> str | None:
     """Whole input equality, or the explicitly permitted long mixed-row case.
 
     For a new operation, text is the staged non-image text and image_count is
@@ -549,8 +549,9 @@ def _delivery_match(text: str, actual: str, *, image_count: int | None,
             return "exact"
 
     # No partial or sampled match. The complete normalized long input must
-    # occur in one native entry, within a boundary exclusively owned by it.
-    if exclusive_boundary and image_count in (None, 0) and not native_images:
+    # occur in one native entry after its send boundary. No human-input
+    # ownership tracking is needed for the long-prompt exception.
+    if allow_mixed and image_count in (None, 0) and not native_images:
         key = prompt_match_key(expected)
         if sum(any(ch.isalnum() for ch in word) for word in key.split()) >= 12:
             # Do not let containment turn a changed boundary word or number
@@ -570,7 +571,7 @@ def native_delivery_events(
     after_offset: int,
     before_offset: int | None = None,
     image_count: int | None = 0,
-    exclusive_boundary: bool = False,
+    allow_mixed: bool = True,
     stats: dict | None = None,
 ):
     """Scan only complete post-fence rows for the original delivery.
@@ -614,7 +615,7 @@ def native_delivery_events(
             text, body[0], image_count=image_count, native_images=body[1],
             native_image_ids=ids if isinstance(ids, list) else None,
             queued=kind != "started",
-            exclusive_boundary=exclusive_boundary and kind in {"started", "consumed"},
+            allow_mixed=allow_mixed and kind in {"started", "consumed"},
         )
         if match:
             yield {
@@ -634,7 +635,7 @@ def exact_user_prompt_event(
 ) -> dict | None:
     """Compatibility reader for an exact ordinary-user start."""
     for evt in native_delivery_events(
-        transcript_path, text, after_offset=after_offset, image_count=None,
+        transcript_path, text, after_offset=after_offset, image_count=None, allow_mixed=False,
     ):
         if evt["kind"] == "started":
             return {key: evt[key] for key in ("uuid", "offset", "timestamp_ms")}

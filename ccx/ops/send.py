@@ -356,13 +356,13 @@ def send_turn(
             "worker": {"worker": handle, "worker_id": worker_id,
                        "engine": "claude", "short": worker_id[:8]},
             "delivery": claude_delivery.public_receipt(value),
-            "status": value["state"],
+            "status": ("rejected" if value["state"] == "failed" else value["state"]),
             "settled": isinstance(value.get("settlement"), dict),
             "notification": (public_parent_notification(
                 read_parent_notification(notification["eventId"]) or notification,
             ) if notification is not None else None),
         }
-    if existing["state"] in ("accepted", "rejected"):
+    if existing["state"] in claude_delivery.TERMINAL_STATES:
         if (existing["state"] == "accepted"
                 and existing.get("settlement") is None
                 and _observe_settlement is not None
@@ -441,8 +441,11 @@ def send_turn(
                     events.write((json.dumps(event) + "\n").encode())
             except Exception:
                 pass
+        if observed is not None and observed.get("state") in claude_delivery.TERMINAL_STATES:
+            store.revalidate()
+            return public(observed)
         if (observed is not None
-                and observed.get("state") in ("owned", "accepted")
+                and observed.get("state") == "owned"
                 and ((observed.get("route") == "new_turn"
                       and mode in ("new_turn_only", "auto"))
                      or (observed.get("route") == "steer"
@@ -467,6 +470,9 @@ def send_turn(
             "host ownership of the message is unconfirmed"
             + (f" ({response['error']})" if response.get("error") else "")
         )
+    latest = claude_delivery.read_receipt(handle, delivery_id)
+    if latest is not None and latest.get("state") == "failed":
+        return public(latest)
     if (response.get("workerId") != worker_id
             or response.get("engine") != "claude"
             or response.get("deliveryId") != delivery_id
@@ -532,6 +538,8 @@ def send_turn(
         turn_ref=response["turnRef"],
         evidence=response["nativeEvidenceSha256"], timeout=timeout,
     )
+    if accepted["state"] != "accepted":
+        return public(accepted)
     store.settle_native_intent(
         attempt, state="accepted",
         native_evidence_sha256=response["nativeEvidenceSha256"],
