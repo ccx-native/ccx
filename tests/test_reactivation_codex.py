@@ -752,7 +752,11 @@ def test_fresh_send_to_live_busy_original_is_typed_busy_refusal_without_effect(
         assert 'worker is busy' in command.stderr
         handle = 'codex:' + B
         for token in ('R1-busy-fresh', 'R1-busy-cli'):
-            assert codex_delivery.read_receipt(handle, token) is None
+            receipt = codex_delivery.read_receipt(handle, token)
+            assert receipt["state"] == "rejected"
+            assert receipt["rejectionCode"] == "worker-state"
+            assert receipt["mayHaveRun"] is False
+            assert receipt.get("ownedAtMs") is None
             assert store.read_receipt(handle, 'codex-send', token) is None
         assert _trace_count(trace, 'RPC turn/start') == turns
         assert _trace_count(trace, 'RPC thread/resume') == 0

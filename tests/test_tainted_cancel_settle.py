@@ -76,11 +76,11 @@ def test_tainted_escape_recovers_exact_turn_on_fresh_post_escape_native_idle(
     """Only exact original native evidence settles; Stop/marker always win."""
     repo = Path(__file__).resolve().parent.parent
     original = (repo / "tests" / "fake_claude.py").read_text()
-    anchor = '        hook("UserPromptSubmit", {"prompt": text})\n        native_row('
+    anchor = '        native_row({"type": "user", "message": {"content": text}})\n        if gated:'
     assert original.count(anchor) == 1
     fake = tmp_path / "tainted-cancel-fake-claude.py"
     fake.write_text(original.replace(anchor, (
-        '        hook("UserPromptSubmit", {"prompt": text})\n'
+        '        native_row({"type": "user", "message": {"content": text}})\n'
         '        if text.startswith("TAINT_CANCEL"):\n'
         '            hook("SubagentStop", {"agent_id": "original-late-subagent"})\n'
         '        if "NATIVE_STOP" in text:\n'
@@ -89,7 +89,7 @@ def test_tainted_escape_recovers_exact_turn_on_fresh_post_escape_native_idle(
         '                time.sleep(0.025)\n'
         '            hook("Stop", {"session_id": SESSION_ID,\n'
         '                          "last_assistant_message": "fake original native Stop"})\n'
-        '        native_row('
+        '        if gated:'
     ), 1))
     wrapper = tmp_path / "tainted-cancel-claude"
     wrapper.write_text(
@@ -113,6 +113,9 @@ def test_tainted_escape_recovers_exact_turn_on_fresh_post_escape_native_idle(
     for key in ("CCX_SELF_SHORT", "CCX_SELF_WORKER_ID", "CCX_SELF_ENGINE"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(constants, "CCX_ROOT", short_root)
+    from ccx.store import paths
+    monkeypatch.setattr(constants, "CLAUDE_HOME", provider_home)
+    monkeypatch.setattr(paths, "CLAUDE_HOME", provider_home)
     monkeypatch.setattr(constants, "CLAUDE_BIN", str(wrapper))
     store = require_ccx_active(short_root)
     handle = f"claude:{A}"

@@ -162,9 +162,13 @@ def test_worker_facade_codex_state_refusal_keeps_native_code(
     assert refusal.delivery_id == "facade-state-refusal"
     if native_state == "waiting":
         assert error.waiting_for is None and error.pending_input is None
-    # Refused at the idle load: no turn/start and no delivery receipt.
+    # Refused at idle load: durable terminal observation, no native effect.
     assert calls == ["load"]
-    assert codex_delivery.read_receipt("codex:" + B, "facade-state-refusal") is None
+    receipt = codex_delivery.read_receipt("codex:" + B, "facade-state-refusal")
+    assert receipt["state"] == "rejected"
+    assert receipt["rejectionCode"] == refusal.native_refusal
+    assert receipt["mayHaveRun"] is False
+    assert receipt.get("ownedAtMs") is None
     assert store.read_receipt("codex:" + B, "codex-send", "facade-state-refusal") is None
 
 
