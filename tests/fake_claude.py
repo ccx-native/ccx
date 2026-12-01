@@ -318,6 +318,20 @@ while True:
                         if finish == "render":
                             steer_gate(steer_index, "idle-release", render=True)
                     steer_queue_active = False
+                elif action == "later_turn":
+                    # R ends with the steer still queued; a later turn (here a
+                    # task notification) takes it in as an attachment.
+                    hook("Stop", {"last_assistant_message": "Only turn R completed"})
+                    steer_gate(steer_index, "later")
+                    native_row({"type": "user", "uuid": f"notification-{steer_index}",
+                                "message": {"content": "<task-notification>done</task-notification>"}})
+                    native_row({"type": "queue-operation", "operation": "remove",
+                                "content": text})
+                    native_row({"type": "attachment", "uuid": f"consumed-{steer_index}",
+                                "attachment": {"type": "queued_command", "prompt": text}})
+                    native_row({"type": "assistant", "message": {
+                        "content": [{"type": "text", "text": "Later turn reply"}]}})
+                    steer_queue_active = False
                 elif action in {"successor-running", "successor-stop-before-row"}:
                     # No successor UPS: the original hold may be released
                     # from the native idle sample before the user row lands.

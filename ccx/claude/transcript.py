@@ -646,6 +646,7 @@ def foreign_prompt_since(
     transcript_path: str | pathlib.Path,
     *,
     after_offset: int = 0,
+    before_offset: int | None = None,
 ) -> bool:
     """Return True when a real, non-``/compact`` user prompt follows the fence.
 
@@ -665,7 +666,8 @@ def foreign_prompt_since(
     ``<local-command-stdout>Compacted…`` result.  Counting any of them as a
     foreign turn would report a busy worker after every single compaction.
     """
-    for evt in _iter_transcript(transcript_path, after_offset=after_offset):
+    for evt in _iter_transcript(transcript_path, after_offset=after_offset,
+                                before_offset=before_offset):
         if evt.get("type") != "user" or evt.get("isMeta"):
             continue
         if evt.get("isCompactSummary"):

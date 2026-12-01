@@ -2371,6 +2371,11 @@ def _run_host(args):
                 return
             boundary = event["boundary"]
             placement = "current_turn" if event["kind"] == "consumed" else "new_turn"
+            stop_at = slot.get("target_stop_offset")
+            if (placement == "current_turn" and stop_at is not None and event["offset"] >= stop_at
+                    and foreign_prompt_since(rec["transcript"], after_offset=stop_at,
+                                             before_offset=event["offset"])):
+                placement = "new_turn"  # a later turn opened and took it in, not the target
             if placement == "current_turn":
                 turn_ref = boundary["targetTurnRef"]
             else:
@@ -2388,7 +2393,7 @@ def _run_host(args):
             result = mark_semantic_accepted(
                 short, token, placement=placement, turn_ref=turn_ref,
                 managed_turn_ordinal=ordinal,
-                evidence="queued-command" if placement == "current_turn" else "user-event",
+                evidence="queued-command" if event["kind"] == "consumed" else "user-event",
                 evidence_uuid=event["uuid"], evidence_offset=event["offset"],
                 evidence_boundary=claim, timeout=SEMANTIC_LOCK_TIMEOUT_S,
             )
@@ -2466,6 +2471,10 @@ def _run_host(args):
                     or slot["target_turn_ref"] != turn_ref):
                 continue
             slot["target_settled"] = True
+            try:  # Rows at or past this offset were taken in after the target stopped.
+                slot["target_stop_offset"] = os.path.getsize(rec["transcript"])
+            except OSError:
+                pass
             slot["phase"] = "await_evidence" if slot["attempts"] else "new_turn_fallback"
             slot.pop("submit_due", None)
 

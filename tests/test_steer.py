@@ -855,3 +855,19 @@ def test_released_successor_hold_preserves_original_report_and_held_input(
         assert launches.read_text().splitlines() == ["provider-start"]
     finally:
         _stop_disposable_original(short_root)
+
+
+def test_steer_consumed_after_its_target_stopped_binds_a_new_turn(hosted, tmp_path):
+    """A queued steer taken in by a later turn never inherits the ended target."""
+    handle, store, native, _ = hosted
+    ref = _original_busy(handle)
+    _admit_steer(handle, "late-consume", "steer consumed later")
+    eventually(native.read_bytes, lambda data: b"steer consumed later" in data)
+    _release_gate(tmp_path, 1, "consume", "later_turn")
+    eventually(lambda: reconcile_turn(handle, delivery_id="first-turn-R"),
+               lambda v: v["status"] == "settled")
+    _release_gate(tmp_path, 1, "later")
+    placed = _accepted_receipt(handle, "late-consume")
+    assert placed["placement"] == "new_turn", placed
+    assert placed["turnRef"] != ref
+    assert native.read_bytes().count(b"steer consumed later") == 1
