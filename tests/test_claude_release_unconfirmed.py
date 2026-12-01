@@ -62,3 +62,23 @@ def test_ignored_enter_is_retried_and_second_miss_releases_slot(short_root, tmp_
         assert done["status"] == "settled" and done["placement"] == "new_turn"
     finally:
         _stop_disposable_original(short_root)
+
+
+def test_hook_without_a_recognized_row_fails_once_instead_of_pasting_again(
+        short_root, tmp_path, monkeypatch):
+    """A Claude transcript format change must not make every send run twice."""
+    store, _ = _ready_worker(short_root, tmp_path, monkeypatch)
+    handle = f"claude:{A}"
+    try:
+        sent = _rpc(store, "turn.send", "fmt", target=handle, delivery_id="fmt",
+                    mode="new_turn_only", text="[future-row] format changed prompt")
+        assert sent["ok"], sent
+        result = _terminal(store, "fmt")
+        assert result["status"] == "rejected", result
+        row = cd.read_receipt(handle, "fmt")
+        assert row["state"] == "failed" and row["attempts"] == 1, row
+        assert row["rejectionCode"] == "delivery-failed" and row["maybeWritten"]
+        assert any(e["type"] == "semantic_matcher_unmatched" and e["delivery_id"] == "fmt"
+                   for e in _events(short_root))
+    finally:
+        _stop_disposable_original(short_root)

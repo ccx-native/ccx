@@ -492,7 +492,12 @@ while True:
                 time.sleep(.02)
             if not (gate / "allow-row").exists():
                 raise RuntimeError("fake delivery row gate never released")
-        native_row({"type": "user", "message": {"content": text}})
+        if text.startswith("[future-row]"):
+            # A future Claude Code row shape ccx does not parse yet.
+            native_row({"type": "user", "message": {"content": [
+                {"type": "future_block", "text": text}]}})
+        else:
+            native_row({"type": "user", "message": {"content": text}})
         if gated:
             (gate / "row-seen").touch()
             until = time.monotonic() + 15

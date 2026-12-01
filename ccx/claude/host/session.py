@@ -2503,7 +2503,8 @@ def _run_host(args):
         if receipt["state"] != "owned":
             _advance_semantic_delivery(state, slot)
             return
-        slot.update(attempts=receipt["attempts"], maybe_written=True, phase="await_evidence")
+        slot.update(attempts=receipt["attempts"], maybe_written=True, phase="await_evidence",
+                    staged_at=time.time())
         for key in ("idle_since", "clear_at", "clear_unstuck_at", "turn_ref", "stop_proof"):
             slot.pop(key, None)
         staged = stage_paste(slot["text"], literal=slot["literal_text"], image_plan=plan)
@@ -2594,6 +2595,12 @@ def _run_host(args):
         if slot["attempts"]:
             since = slot.setdefault("idle_since", now)
             if now - max(since, slot.get("hook_at", 0)) < SEND_FIRST_ACK_S:
+                return
+            if slot.get("hook_at", 0) > slot.get("staged_at", float("inf")):
+                # Claude took this paste (hook) but no transcript row matched:
+                # likely a format change. Never paste it a second time.
+                broadcast({"type": "semantic_matcher_unmatched", "delivery_id": slot["delivery_id"]})
+                semantic_fail(slot, "Claude accepted the prompt but ccx did not recognize its transcript row")
                 return
             if slot["attempts"] >= 2:
                 semantic_fail(slot, "no native placement after two attempts")
