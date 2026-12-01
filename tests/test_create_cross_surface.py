@@ -748,7 +748,7 @@ def test_initial_wait_claude_real_exact_report_once_across_surfaces(
 def test_initial_wait_claude_pending_original_gate_or_dead_host_is_not_unbounded(
     short_root,tmp_path,monkeypatch,failure,
 ):
-    """A pending original first turn cannot hang on a gate or dead host."""
+    """A placed but unsettled first turn cannot hang on a gate or dead host."""
     import signal
     from ccx import CcxClient
     from ccx.claude.delivery import read_receipt
@@ -763,8 +763,16 @@ def test_initial_wait_claude_pending_original_gate_or_dead_host_is_not_unbounded
         first=CcxClient().new(prompt,cwd=str(tmp_path),worker_id=A,
                               wait=False,start_timeout=4)
         assert first.worker_id==A
+        # Placement and completion are distinct. A host crash before
+        # placement may legitimately resume the same delivery's remaining
+        # attempt; that case is covered by test_claude_simple_restart.
+        # Here specifically exercise waiting for an already placed turn.
+        deadline=time.monotonic()+8
         rec=read_receipt(f'claude:{A}','create:initial')
-        assert rec['state'] in ('owned','accepted')
+        while rec['state']!='accepted' and time.monotonic()<deadline:
+            time.sleep(.04)
+            rec=read_receipt(f'claude:{A}','create:initial')
+        assert rec['state']=='accepted' and rec.get('settlement') is None
         if failure=='waiting':
             store.mutate_record(f'claude:{A}',patches={
                 'waitingFor':{'kind':'question','id':'first-gate',
