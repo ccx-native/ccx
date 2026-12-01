@@ -223,10 +223,8 @@ def _respawn_failure_message(short: str, rc: int) -> str:
 
 
 def _acquire_respawn_lock(handle, deadline: float | None) -> bool:
-    """Acquire one session's revive lock, respecting an optional deadline."""
+    """Try the revive lock once immediately; bound all waiting by the deadline."""
     while True:
-        if deadline is not None and time.time() >= deadline:
-            return False
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return True
@@ -234,7 +232,11 @@ def _acquire_respawn_lock(handle, deadline: float | None) -> bool:
             wait_s = 0.05
             if deadline is not None:
                 wait_s = min(wait_s, max(0.0, deadline - time.time()))
+                if not wait_s:
+                    return False
             time.sleep(wait_s)
+            if deadline is not None and time.time() >= deadline:
+                return False
 
 
 def _responsive_nonterminal_host(

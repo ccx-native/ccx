@@ -55,13 +55,14 @@ def test_explicit_kill_holds_revive_lock_until_old_receipt_closed(owners, monkey
     assert cd.read_receipt(A, "next")["state"] == "owned"
 
 
-def test_contested_revive_lock_bounds_explicit_kill(owners, monkeypatch):
+@pytest.mark.parametrize("timeout", [0, .2])
+def test_contested_revive_lock_bounds_explicit_kill(owners, monkeypatch, timeout):
     store, handle, token = _fixture(owners, monkeypatch)
     with respawn_lock_path(A).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         start = time.monotonic()
         with pytest.raises(SessionUnavailable, match="revive or teardown"):
-            terminate.confirmed_kill_uuid(store, handle, timeout=.2)
+            terminate.confirmed_kill_uuid(store, handle, timeout=timeout)
         assert time.monotonic() - start < 1
         assert cd.read_receipt(A, token)["state"] == "owned"
     assert terminate.confirmed_kill_uuid(store, handle, timeout=5)["killed"]
