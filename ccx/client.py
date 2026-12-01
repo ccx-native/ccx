@@ -52,17 +52,6 @@ from .errors import (
     worker_not_found,
 )
 from ccx.store.paths import ensure_dirs, events_ndjson_path, sock_path
-from ccx.ops.steer_ops import (
-    PUBLIC_ACCEPTED_PENDING as STEER_PENDING,
-    PUBLIC_CONSUMED as STEER_CONSUMED,
-    PUBLIC_STARTED as STEER_STARTED,
-    PUBLIC_UNKNOWN as STEER_UNKNOWN,
-    get_delivery as get_steer_delivery,
-    new_delivery_id as new_steer_delivery_id,
-    observe_delivery as observe_steer_delivery,
-    public_delivery as public_steer_delivery,
-    valid_delivery_id as valid_steer_delivery_id,
-)
 from ccx.store.records import read_record
 from ccx.ops.terminate import KILL_TIMEOUT_DEFAULT_S
 from ccx.claude.managed_turns import latest_settled_turn, settlement_for_turn
@@ -998,7 +987,7 @@ class CcxClient:
 
         This is deliberately distinct from :meth:`send` (which starts a strict
         new turn on an idle worker) and from :meth:`interrupt`: it aims a
-        prompt at a worker that is already working, with exactly-once delivery.
+        prompt at a worker that is already working, with bounded delivery attempts.
 
         The prompt and its transcript fence are journaled atomically before the
         host acknowledges ownership, so ``accepted=True`` means CCX owns the

@@ -131,10 +131,6 @@ POST_COMPACT_HOLD_GRACE_S = 10.0      # a compact that settles while a real turn
 BOUNDARY_SEND_ACK_S = 4.0             # hook relay RPC timeout headroom
 HOOK_RELAY_RETRY_S = 30.0             # a parent hook relay retries a busy host (full listen backlog) this long
 HOOK_RELAY_RETRY_POLL_S = 0.05        # pause between those connect attempts
-# Durable steering (`ccx steer`). A steer is journaled before it is written to
-# the PTY, so absence of quick evidence is never a reason to write it again.
-STEER_EVIDENCE_GRACE_S = 300.0        # a delivery pasted with no native evidence at all for this long
-                                      # becomes durable `unknown` (never a silent re-paste)
 STEER_OBSERVE_DEFAULT_S = 120.0       # caller-side observation window for stronger placement evidence
 STEER_OBSERVE_POLL_S = 0.5            # caller-side poll cadence while observing
 # Native status is a liveness fallback only; elapsed time never proves terminality.

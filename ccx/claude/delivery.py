@@ -616,35 +616,6 @@ def scan_placement(receipt: dict, transcript: str, session_id: str,
     return placement, queued if placement is None else False
 
 
-def mark_evidence(
-    short: str,
-    delivery_id: str,
-    *,
-    evidence: str | None = None,
-    evidence_uuid: str | None = None,
-    evidence_offset: int | None = None,
-    evidence_status: str | None = None,
-    maybe_written: bool | None = None,
-    timeout: float | None = None,
-) -> dict[str, Any]:
-    def mutate(value: dict[str, Any]) -> dict[str, Any]:
-        if value["state"] in TERMINAL_STATES:
-            return value
-        if evidence is not None:
-            value["evidence"] = evidence
-        if evidence_uuid is not None:
-            value["evidenceUuid"] = evidence_uuid
-        if evidence_offset is not None:
-            value["evidenceOffset"] = evidence_offset
-        if evidence_status is not None:
-            value["evidenceStatus"] = evidence_status
-        if maybe_written is not None:
-            value["maybeWritten"] = bool(maybe_written)
-        return value
-
-    return _mutate(short, delivery_id, timeout=timeout, mutate=mutate)
-
-
 def mark_accepted(
     short: str,
     delivery_id: str,
@@ -702,51 +673,6 @@ def mark_accepted(
 
 
 
-def finalize_dead_steer(
-    target: str, delivery_id: str, *, fate: str,
-    evidence: dict | None,
-) -> dict[str, Any]:
-    """Terminalize a source-scanned steer or new-turn after confirmed child death.
-
-    No native replay. The new-turn delivered case requires exact ordinary-user
-    evidence; a queued steer event cannot prove a strict new-turn submission.
-    """
-    if fate not in {"delivered", "abandoned"}:
-        raise ClaudeDeliveryError("invalid dead-child steer outcome")
-    def mutate(row: dict[str, Any]) -> dict[str, Any]:
-        route = row.get("route")
-        if route not in {"steer", "new_turn"} or row.get("state") == "prepared":
-            raise ClaudeDeliveryError("dead-child finalizer requires owned delivery")
-        if route == "steer" and fate == "delivered" and (
-            not isinstance(evidence, dict)
-            or evidence.get("kind") not in {"enqueued", "started", "consumed"}
-            or type(evidence.get("offset")) is not int
-        ):
-            raise ClaudeDeliveryError("Steering cannot be verified; inspect its delivery")
-        if route == "new_turn" and fate == "delivered" and not isinstance(evidence, dict):
-            raise ClaudeDeliveryError("Message delivery is not confirmed; inspect the worker")
-        if row.get("state") in {"accepted", "rejected", "failed"}:
-            return row
-        if row.get("state") in {"delivered", "abandoned"}:
-            if row["state"] != fate:
-                raise ClaudeDeliveryConflict("Claude stopped but delivery records disagree; inspect the worker")
-            return row
-        if row.get("state") != "owned":
-            raise ClaudeDeliveryError("Steering status is invalid; inspect the delivery")
-        row.update(
-            state=fate, maybeWritten=False, promptText=None,
-            evidence=(evidence or {}).get("kind"),
-            evidenceUuid=(evidence or {}).get("uuid"),
-            evidenceOffset=(evidence or {}).get("offset"),
-            evidenceStatus=fate,
-        )
-        if route == "new_turn" and fate == "delivered":
-            row["placement"] = "new_turn"
-        return row
-
-    return _mutate(target, delivery_id, timeout=None, mutate=mutate)
-
-
 def mark_settled(
     short: str,
     delivery_id: str,
@@ -787,30 +713,6 @@ def mark_settled(
             return value
         value["settlement"] = dict(original_positive_completion)
         value["settledAtMs"] = now_ms()
-        return value
-
-    return _mutate(short, delivery_id, timeout=timeout, mutate=mutate)
-
-
-def mark_released(
-    short: str,
-    delivery_id: str,
-    *,
-    reason: str,
-    timeout: float | None = None,
-) -> dict[str, Any]:
-    """End a written delivery that native evidence can no longer place.
-
-    It may have reached Claude, so it is never resent: the receipt becomes
-    ``abandoned`` (public status unknown) and later sends go ahead.
-    """
-    def mutate(value: dict[str, Any]) -> dict[str, Any]:
-        if value["state"] in TERMINAL_STATES:
-            return value
-        if value["state"] != "owned":
-            raise ClaudeDeliveryError("only an owned Claude delivery can be released")
-        value.update(state="abandoned", evidenceStatus="released-unconfirmed",
-                     releaseReason=reason, promptText=None)
         return value
 
     return _mutate(short, delivery_id, timeout=timeout, mutate=mutate)
@@ -987,7 +889,6 @@ __all__ = [
     "iter_receipts",
     "mark_accepted",
     "mark_attempt",
-    "mark_evidence",
     "mark_owned",
     "mark_rejected",
     "mark_retryable_refusal",

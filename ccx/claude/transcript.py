@@ -206,55 +206,15 @@ def queued_prompt_accepted(
     after_ms: int = 0,
     after_offset: int = 0,
 ) -> bool:
-    """Return True once Claude has natively accepted a queued prompt.
-
-    Claude Code records text pasted while a turn is between tool steps as a raw
-    JSONL `queue-operation` event before surfacing it to the model as a
-    `queued_command` attachment. ccx uses this as the acknowledgement that a
-    PostToolUse/SubagentStop steering paste was actually accepted, not merely
-    written to the PTY.
-
-    Only the exact normalized prompt acknowledges this delivery. Callers pass
-    the transcript size from before the paste as ``after_offset``: this is
-    polled while a hook holds the turn, so it must not rescan a long history.
-    """
-    # Claude trims a submitted prompt; an inline paste has no envelope that
-    # would keep the surrounding whitespace.
-    text = normalize_semantic_prompt_text(text).strip()
-    if not text:
-        return False
-    for evt in _iter_transcript(transcript_path, after_offset=after_offset):
-        if evt.get("type") != "queue-operation":
-            continue
-        if evt.get("operation") != "enqueue":
-            continue
-        content = evt.get("content")
-        if not isinstance(content, str) or not prompt_matches(text, content):
-            continue
-        ts_ms = _parse_event_ts_ms(evt)
-        if after_ms and ts_ms is not None and ts_ms < after_ms:
-            continue
-        return True
-    return False
-
-
-# --- steering delivery evidence ------------------------------------------------
-#
-# A steered prompt leaves several distinguishable native traces. Ranked from
-# weakest to strongest placement proof:
-#
-#   enqueued  Claude recorded a `queue-operation`/`enqueue` for the text. The
-#             TUI owns the prompt: accepted, but not yet placed in a turn.
-#   started   The text appears as an ordinary user event (or a `dequeue`),
-#             i.e. it will run as the next turn.
-#   consumed  The text reached the model as a `queued_command` attachment on
-#             the running turn — it affected the current turn.
-#
-# Matching is normalized equality within one event, fenced by transcript byte
-# offset. Offsets (not timestamps) are the correlation key: Claude journals
-# some events out of clock order, and identical prompt text may legitimately
-# occur more than once in a conversation.
-STEER_EVIDENCE_RANK = {"enqueued": 1, "started": 2, "consumed": 3}
+    """Compatibility queue hint, not proof of placement."""
+    return any(
+        event["kind"] == "enqueued" and (
+            not after_ms or event["timestamp_ms"] is None
+            or event["timestamp_ms"] >= after_ms)
+        for event in native_delivery_events(
+            transcript_path, text, after_offset=after_offset, image_count=None,
+            allow_mixed=False)
+    )
 
 
 def _block_text(content) -> str:
@@ -303,55 +263,20 @@ def steer_evidence_events(
     before_offset: int | None = None,
     stats: dict | None = None,
 ):
-    """Yield native placement evidence for one steered prompt.
+    """Compatibility diagnostic view of the single native scanner.
 
-    Each item is ``{"kind", "offset", "uuid", "rank"}`` in file order. Callers
-    correlate by ``offset`` so two deliveries with identical text can never
-    claim the same event.
+    Dequeue is a queue hint, never a started turn. Keep historical image
+    syntax matching for callers which lack an explicit image plan.
     """
-    # Claude trims a submitted prompt; an inline paste has no envelope that
-    # would keep the surrounding whitespace.
-    text = normalize_semantic_prompt_text(text).strip()
-    if not text:
-        return
-    for evt in _iter_transcript(transcript_path, stats=stats,
-                                after_offset=after_offset,
-                                before_offset=before_offset):
-        kind = None
-        if evt.get("type") == "queue-operation":
-            content = evt.get("content")
-            if not isinstance(content, str) or not prompt_matches(text, content):
-                continue
-            operation = evt.get("operation")
-            if operation == "enqueue":
-                kind = "enqueued"
-            elif operation == "dequeue":
-                kind = "started"
-            else:
-                continue
-        elif evt.get("type") == "user":
-            body = _block_text((evt.get("message") or {}).get("content"))
-            if not prompt_matches(text, body):
-                continue
-            kind = "consumed" if _has_queued_command_marker(evt) else "started"
-        elif evt.get("type") == "attachment":
-            attachment = evt.get("attachment") or {}
-            if attachment.get("type") != "queued_command":
-                continue
-            body = _block_text(attachment.get("prompt") or attachment.get("content"))
-            if not prompt_matches(text, body):
-                continue
-            # live Claude Code shape: a mid-turn queued message is persisted as
-            # its own attachment event, not necessarily inside a user event.
-            kind = "consumed"
-        else:
-            continue
-        yield {
-            "kind": kind,
-            "rank": STEER_EVIDENCE_RANK[kind],
-            "offset": evt.get("_ccx_end_offset"),
-            "uuid": evt.get("uuid"),
-        }
+    ranks = {"enqueued": 1, "dequeued": 1, "removed": 1,
+             "started": 2, "consumed": 3}
+    for event in native_delivery_events(
+        transcript_path, text, after_offset=after_offset,
+        before_offset=before_offset, image_count=None,
+        allow_mixed=False, stats=stats,
+    ):
+        yield {"kind": event["kind"], "rank": ranks[event["kind"]],
+               "offset": event["offset"], "uuid": event["uuid"]}
 
 
 _PASTED_CONTENT_RE = re.compile(
@@ -663,20 +588,12 @@ def original_started_user_event(
             or type(evidence_offset) is not int or evidence_offset <= 0
             or type(after_offset) is not int or after_offset < 0):
         return None
-    normalized = normalize_semantic_prompt_text(text).strip()
-    if not normalized:
-        return None
-    for event in _iter_transcript(transcript_path, after_offset=after_offset):
-        offset = event.get("_ccx_end_offset")
-        if type(offset) is not int:
-            continue
-        if offset > evidence_offset:
-            break
-        if (offset == evidence_offset and event.get("uuid") == evidence_uuid
-                and event.get("type") == "user" and not event.get("isMeta")
-                and not _has_queued_command_marker(event)
-                and prompt_matches(normalized, _block_text(
-                    (event.get("message") or {}).get("content")))):
+    for event in native_delivery_events(
+        transcript_path, text, after_offset=after_offset, before_offset=evidence_offset,
+        image_count=None, allow_mixed=False,
+    ):
+        if (event["kind"] == "started" and event["offset"] == evidence_offset
+                and event["uuid"] == evidence_uuid):
             return {"uuid": evidence_uuid, "offset": evidence_offset,
                     "kind": "native-started-user"}
     return None

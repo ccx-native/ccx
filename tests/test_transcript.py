@@ -72,7 +72,7 @@ def test_queued_prompt_accepted_honors_after_ms(tmp_path):
                     "timestamp": "2026-01-01T00:00:01Z", "content": "hello"}),
         json.dumps({"type": "queue-operation", "operation": "enqueue",
                     "timestamp": "2026-01-01T00:00:03Z", "content": "hello"}),
-    ]))
+    ]) + "\n")
 
     assert T.queued_prompt_accepted(p, "hello", after_ms=1767225602000)
     assert not T.queued_prompt_accepted(p, "hello", after_ms=1767225604000)

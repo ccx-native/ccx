@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+from contextlib import nullcontext
 
 from ccx.claude import delivery
 from ccx.claude.managed_turns import new_turn_ref
@@ -46,7 +47,7 @@ def recorded_turn_ref(handle: str, delivery_id: str, event: dict) -> str | None:
 
 
 def recover_stopped(store, handle: str, delivery_id: str | None = None, *,
-                    killed: bool = False) -> dict | None:
+                    killed: bool = False, lock_held: bool = False) -> dict | None:
     """Observe old placement; close expired/obsolete/explicitly killed inputs.
 
     This is also the read-only compatibility reconciliation path. No provider
@@ -68,11 +69,12 @@ def recover_stopped(store, handle: str, delivery_id: str | None = None, *,
                                         code="delivery-not-submitted", prepared_only=True)
         return original
     path = respawn_lock_path(owner.worker)
-    with path.open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return original
+    with (nullcontext(None) if lock_held else path.open("a")) as lock:
+        if lock is not None:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return original
         with store.lease():
             store.revalidate()
             record = store.record(owner.worker)

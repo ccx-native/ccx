@@ -162,6 +162,85 @@ def _claude_confirmed_kill(
             "resumable": view["resumable"], "state": state}
 
 
+def _kill_claude_locked(store, handle: str, worker_id: str, deadline: float | None,
+                        *, recover_pending: bool) -> dict:
+    """The revive lock spans explicit teardown and pending-receipt closure."""
+    record = store.record(handle)
+    native = record.get("native") or {}
+    original = record.get("lifecycle") or {}
+    identity = {key: original.get(key) for key in (
+        "hostPid", "hostStart", "workerPid", "workerStart",
+    )}
+    from ccx.store.root import RecordConflict
+    session_id = native.get("sessionId")
+    if not isinstance(session_id, str) or not session_id:
+        raise SessionUnavailable("kill: Claude session is missing; inspect the worker", short=worker_id)
+    host_pid = identity["hostPid"]
+    child_pid = identity["workerPid"]
+    host_start = identity["hostStart"]
+    child_start = identity["workerStart"]
+    # Neither signals nor claims of absence may depend on an unproved PID.
+    for pid, start, role in ((host_pid,host_start,"host"),
+                             (child_pid,child_start,"child")):
+        if owned_process(pid, start) == "unprovable":
+            raise SessionUnavailable(
+                f"kill: worker {role} process could not be verified; check status", short=worker_id)
+    def host_alive(pid):
+        return bool(pid and host_start and owned_pid_alive(pid,host_start))
+    def child_alive(pid):
+        return bool(pid and child_start and owned_pid_alive(pid,child_start))
+    from ccx.rpc.rpc import _rpc
+    status = _rpc(handle, {"op":"status"}, timeout=max(.05, left(deadline, .5)))
+    live = status.get("ok") is True
+    if live and not host_alive(host_pid):
+        raise SessionUnavailable("kill: Claude process changed; check worker status", short=worker_id)
+    if (original.get("state") not in _TERMINAL_CLAUDE and not live
+            and not (host_alive(host_pid) or child_alive(child_pid))
+            and not host_pid and not child_pid):
+        raise SessionUnavailable("kill: Claude process could not be verified; check worker status", short=worker_id)
+    def commit():
+        # A clean host exit may clear its own PID/start fields. Accept only
+        # that disappearance, never a replacement process or owner.
+        current = store.record(handle).get("lifecycle") or {}
+        for key, original_value in identity.items():
+            if current.get(key) not in (original_value, None):
+                raise SessionUnavailable("kill: worker host identity replaced", short=worker_id)
+        patches = {"lifecycle.state": S.DEAD, "lifecycle.since": int(time.time()*1000),
+                   "lifecycle.apiError": None}
+        expect = {"lifecycle."+key: current.get(key) for key in identity}
+        try:
+            return store.mutate_record(handle, patches=patches, expect=expect)["lifecycle"]["state"]
+        except RecordConflict as error:
+            raise SessionUnavailable("kill: worker host identity changed; not marked terminal",short=worker_id) from error
+    interrupted = False
+    if live and original.get("state") == S.BUSY and not recover_pending:
+        # Interrupt first: Claude ends the running tool and its processes,
+        # which a plain SIGTERM of claude leaves running on macOS.
+        try:
+            from ccx.ops.cancel import stop_worker
+            budget = 10.0 if deadline is None else min(
+                10.0, (deadline - time.monotonic()) / 2)
+            stopped = stop_worker(handle, timeout=max(.05, budget),
+                                  expected_generation=store.generation)
+            interrupted = stopped["confirmed"] and stopped["outcome"] == "interrupted"
+        except Exception:
+            pass
+    view = {"state": original.get("state"),"host_pid": host_pid,
+            "child_pid": child_pid, "live": live, "resumable": True}
+    result = _claude_confirmed_kill(
+        worker_id, deadline, view=view,
+        rpc_call=lambda budget: _rpc(handle, {"op": "kill",
+                                               "recover_pending": recover_pending},
+                                         timeout=budget),
+        terminal=commit,host_alive=host_alive,child_alive=child_alive,
+    )
+    result["interrupted"] = interrupted
+    if not recover_pending:
+        from ccx.claude.delivery_recovery import recover_stopped
+        recover_stopped(store, handle, killed=True, lock_held=True)
+    return result
+
+
 def confirmed_kill_uuid(
     store, target: str, *, timeout: float | None = KILL_TIMEOUT_DEFAULT_S,
     _respawn_lock_held: bool = False,
@@ -179,77 +258,25 @@ def confirmed_kill_uuid(
     native = record.get("native") or {}
     worker_id = owner.worker_id
     original = record.get("lifecycle") or {}
-    identity = {key: original.get(key) for key in (
-        "hostPid", "hostStart", "workerPid", "workerStart",
-    )} if owner.engine == "claude" else {}
     if owner.engine == "claude":
-        from ccx.store.root import NativeActionDenied
-        session_id = native.get("sessionId")
-        if not isinstance(session_id, str) or not session_id:
-            raise SessionUnavailable("kill: Claude session is missing; inspect the worker", short=worker_id)
-        host_pid = identity["hostPid"]
-        child_pid = identity["workerPid"]
-        host_start = identity["hostStart"]
-        child_start = identity["workerStart"]
-        # Neither signals nor claims of absence may depend on an unproved PID.
-        for pid, start, role in ((host_pid,host_start,"host"),
-                                 (child_pid,child_start,"child")):
-            if owned_process(pid, start) == "unprovable":
-                raise SessionUnavailable(
-                    f"kill: worker {role} process could not be verified; check status", short=worker_id)
-        def host_alive(pid):
-            return bool(pid and host_start and owned_pid_alive(pid,host_start))
-        def child_alive(pid):
-            return bool(pid and child_start and owned_pid_alive(pid,child_start))
-        from ccx.rpc.rpc import _rpc
-        status = _rpc(handle, {"op":"status"}, timeout=max(.05, left(deadline, .5)))
-        live = status.get("ok") is True
-        if live and not host_alive(host_pid):
-            raise SessionUnavailable("kill: Claude process changed; check worker status", short=worker_id)
-        if (original.get("state") not in _TERMINAL_CLAUDE and not live
-                and not (host_alive(host_pid) or child_alive(child_pid))
-                and not host_pid and not child_pid):
-            raise SessionUnavailable("kill: Claude process could not be verified; check worker status", short=worker_id)
-        def commit():
-            # A clean host exit may clear its own PID/start fields. Accept only
-            # that disappearance, never a replacement process or owner.
-            current = store.record(handle).get("lifecycle") or {}
-            for key, original_value in identity.items():
-                if current.get(key) not in (original_value, None):
-                    raise SessionUnavailable("kill: worker host identity replaced", short=worker_id)
-            patches = {"lifecycle.state": S.DEAD, "lifecycle.since": int(time.time()*1000),
-                       "lifecycle.apiError": None}
-            expect = {"lifecycle."+key: current.get(key) for key in identity}
-            try:
-                return store.mutate_record(handle, patches=patches, expect=expect)["lifecycle"]["state"]
-            except RecordConflict as error:
-                raise SessionUnavailable("kill: worker host identity changed; not marked terminal",short=worker_id) from error
-        interrupted = False
-        if live and original.get("state") == S.BUSY and not _respawn_lock_held:
-            # Interrupt first: Claude ends the running tool and its processes,
-            # which a plain SIGTERM of claude leaves running on macOS.
-            try:
-                from ccx.ops.cancel import stop_worker
-                budget = 10.0 if deadline is None else min(
-                    10.0, (deadline - time.monotonic()) / 2)
-                stopped = stop_worker(handle, timeout=max(.05, budget),
-                                      expected_generation=store.generation)
-                interrupted = stopped["confirmed"] and stopped["outcome"] == "interrupted"
-            except Exception:
-                pass
-        view = {"state": original.get("state"),"host_pid": host_pid,
-                "child_pid": child_pid, "live": live, "resumable": True}
-        result = _claude_confirmed_kill(
-            worker_id, deadline, view=view,
-            rpc_call=lambda budget: _rpc(handle, {"op": "kill",
-                                                   "recover_pending": _respawn_lock_held},
-                                             timeout=budget),
-            terminal=commit,host_alive=host_alive,child_alive=child_alive,
-        )
-        result["interrupted"] = interrupted
-        if not _respawn_lock_held:
-            from ccx.claude.delivery_recovery import recover_stopped
-            recover_stopped(store, handle, killed=True)
+        # Explicit kill and revive share this existing per-worker lock. Never
+        # report kill success while a replacement host can recover the killed
+        # operation before its receipts are closed.
+        if _respawn_lock_held:
+            result = _kill_claude_locked(store, handle, worker_id, deadline,
+                                         recover_pending=True)
+        else:
+            from ccx.rpc.rpc import _acquire_respawn_lock
+            from ccx.store.paths import respawn_lock_path
+            path = respawn_lock_path(handle)
+            with path.open("a") as lock:
+                remaining = left(deadline)
+                wall_deadline = None if remaining is None else time.time() + remaining
+                if not _acquire_respawn_lock(lock, wall_deadline):
+                    raise SessionUnavailable("kill: worker revive or teardown is in progress; retry",
+                                             short=worker_id)
+                result = _kill_claude_locked(store, handle, worker_id, deadline,
+                                             recover_pending=False)
     else:
         # A creation refused locally never reached Codex, so there is no
         # provider thread to unload. (A prepared one may still be dispatched.)

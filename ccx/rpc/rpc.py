@@ -263,44 +263,6 @@ def _responsive_nonterminal_host(
     )
 
 
-def _finalize_killed_steers(
-    store, handle: str, *, child_pid: int | None, child_start: str | None,
-    lock_held: bool = False,
-) -> None:
-    """Fence kill cleanup against a newer Claude lifetime on respawn.lock.
-
-    A concurrent revive can already have launched a new child and accepted its
-    own steer. Its current nativeStartProof MUST still match the old dead child
-    when the finalizer runs, or nothing in the newer hot journal is touched.
-    """
-    def finish() -> None:
-        lifecycle = (store.record(handle).get("lifecycle") or {})
-        proof = lifecycle.get("nativeStartProof") or {}
-        if (type(child_pid) is not int or not child_start
-                or proof.get("workerPid") != child_pid
-                or str(proof.get("workerStart")) != str(child_start)
-                or owned_process(child_pid, child_start) != "dead"):
-            return
-        from ccx.ops.steer_ops import finalize_dead_claude_steers
-        finalize_dead_claude_steers(
-            store, handle, child_pid=child_pid, child_start=child_start)
-
-    if lock_held:
-        # _respawn_locked already owns this same flock; reacquiring would
-        # deadlock when its park_worker path confirms an old child kill.
-        finish()
-        return
-    short = store.resolve(handle).worker_id
-    lock_path = respawn_lock_path(short)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return  # native kill succeeded; a locked revive repairs old receipts
-        finish()
-
-
 def _respawn(short: str, caps: dict | None = None,
              deadline: float | None = None, *,
              report_launch: bool = False) -> int | tuple[int, bool]:

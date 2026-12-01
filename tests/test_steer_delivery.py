@@ -79,11 +79,11 @@ def test_evidence_matches_claudes_tab_and_crlf_paste_normalization(tmp_path):
     assert queued_prompt_accepted(path, sent)
 
 
-def test_dequeue_is_started_evidence(tmp_path):
+def test_dequeue_is_only_a_queue_hint(tmp_path):
     path = _transcript(tmp_path, [
         {"type": "queue-operation", "operation": "dequeue", "content": "later"},
     ])
-    assert [e["kind"] for e in steer_evidence_events(path, "later")] == ["started"]
+    assert [e["kind"] for e in steer_evidence_events(path, "later")] == ["dequeued"]
 
 
 def test_evidence_is_fenced_by_byte_offset_not_text_containment(tmp_path):
@@ -124,63 +124,61 @@ def test_journal_busy_is_a_typed_refusal():
 
 def test_identical_steers_need_distinct_native_events(short_root, tmp_path, monkeypatch):
     from ccx import constants
+    from ccx.claude import delivery as cd
     from test_generation_store import A, add_worker
 
     monkeypatch.setattr(constants, "CCX_ROOT", short_root)
     add_worker(short_root, A, "claude")
     transcript = _transcript(tmp_path, [])
+    st = transcript.stat()
+    boundary = {"sessionId": "session", "transcript": str(transcript),
+                "device": st.st_dev, "inode": st.st_ino, "offset": 0,
+                "hostEpoch": "epoch-1", "matchText": "same text", "imageCount": 0,
+                "targetTurnRef": "original"}
     for token in ("first", "second"):
-        delivery, created = SO.begin_delivery(
-            A, delivery_id=token, text="same text", transcript=str(transcript),
-            host_epoch="epoch-1", state="busy", requested_mode="steer_only",
-            route="steer", target_turn_ref="ccx-turn:claude:v1:original",
-        )
-        assert created and delivery["status"] == "accepted"
-        SO.mark_pasted(A, token, offset=transcript.stat().st_size)
+        cd.prepare(A, token, "same text", mode="steer_only")
+        cd.mark_owned(A, token, route="steer", target_turn_ref="original")
+        cd.mark_attempt(A, token, boundary=boundary, expected_attempts=0)
 
     _append(transcript, [_enqueue("same text")])
-    resolved = SO.reconcile_pending(A, transcript=str(transcript))
-    assert [d["delivery_id"] for d in resolved] == ["first"]
-    assert SO.get_delivery(A, "first")["status"] == "enqueued"
-    assert SO.get_delivery(A, "second")["status"] == "pasted"
-
+    event, queued = cd.scan_placement(cd.read_receipt(A, "first"),
+                                      str(transcript), "session", set())
+    assert event is None and queued
     _append(transcript, [_user("same text", queued=True)])
-    resolved = SO.reconcile_pending(A, transcript=str(transcript))
-    assert [d["delivery_id"] for d in resolved] == ["first"]
-    assert SO.get_delivery(A, "first")["status"] == "consumed"
-    assert SO.get_delivery(A, "second")["status"] == "pasted"
+    event, _ = cd.scan_placement(cd.read_receipt(A, "first"),
+                                 str(transcript), "session", set())
+    assert event["kind"] == "consumed"
+    cd.mark_accepted(A, "first", placement="current_turn", turn_ref="original",
+                     evidence_uuid=event["uuid"], evidence_offset=event["offset"],
+                     evidence_boundary=event["boundary"])
+    # Reconstruct the claim from the persisted first receipt, as on restart.
+    claimed = cd.receipt_claims(cd.read_receipt(A, "first"))
+    assert claimed
+    event, _ = cd.scan_placement(cd.read_receipt(A, "second"),
+                                 str(transcript), "session", claimed)
+    assert event is None
+    _append(transcript, [{**_user("same text"), "uuid": "second-native-row"}])
+    event, _ = cd.scan_placement(cd.read_receipt(A, "second"),
+                                 str(transcript), "session", claimed)
+    assert event["kind"] == "started"
 
-    # Only a new independent event may resolve the second original delivery.
-    _append(transcript, [_user("same text")])
-    resolved = SO.reconcile_pending(A, transcript=str(transcript))
-    assert [d["delivery_id"] for d in resolved] == ["second"]
-    assert SO.get_delivery(A, "second")["status"] == "started"
 
-
-def test_unproven_steer_goes_unknown_without_repaste_and_accepts_late_evidence(
+def test_failed_operation_cannot_be_reopened_by_late_evidence(
     short_root, tmp_path, monkeypatch,
 ):
     from ccx import constants
+    from ccx.claude import delivery as cd
     from test_generation_store import A, add_worker
 
     monkeypatch.setattr(constants, "CCX_ROOT", short_root)
     add_worker(short_root, A, "claude")
     transcript = _transcript(tmp_path, [])
-    entry, created = SO.begin_delivery(
-        A, delivery_id="unproven", text="maybe delivered",
-        transcript=str(transcript), host_epoch="epoch-1",
-        requested_mode="steer_only", route="steer",
-    )
-    assert created and entry["status"] == "accepted"
-    pasted = SO.mark_pasted(A, "unproven", offset=transcript.stat().st_size)
-    result = SO.reconcile_pending(
-        A, transcript=str(transcript), grace_s=2,
-        now=pasted["pasted_at"] / 1000 + 3,
-    )
-    assert [d["status"] for d in result] == ["unknown"]
-    assert SO.get_delivery(A, "unproven")["attempts"] == 1
-
+    cd.prepare(A, "unconfirmed", "maybe delivered", mode="steer_only")
+    cd.mark_owned(A, "unconfirmed", route="steer", target_turn_ref="original")
+    cd.mark_attempt(A, "unconfirmed")
+    result = cd.mark_failed(A, "unconfirmed", reason="deadline")
     _append(transcript, [_user("maybe delivered")])
-    result = SO.reconcile_pending(A, transcript=str(transcript))
-    assert [d["status"] for d in result] == ["started"]
-    assert SO.get_delivery(A, "unproven")["attempts"] == 1
+    assert cd.mark_accepted(A, "unconfirmed", placement="new_turn",
+                            turn_ref="late-ref") == result
+    assert cd.public_receipt(result)["status"] == "rejected"
+    assert cd.public_receipt(result)["may_have_run"]

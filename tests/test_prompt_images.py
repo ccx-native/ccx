@@ -106,7 +106,7 @@ def test_queue_attachment_user_and_original_start_shapes(tmp_path, text):
     path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
     assert T.queued_prompt_accepted(path, text)
     assert [e['kind'] for e in T.steer_evidence_events(path, text)] == [
-        'enqueued', 'started', 'consumed', 'started']
+        'enqueued', 'dequeued', 'consumed', 'started']
     event = T.exact_user_prompt_event(path, text)
     assert event['uuid'] == 'native-user'
     assert T.original_started_user_event(

@@ -240,7 +240,7 @@ def test_generic_turn_start_then_late_exact_semantic_accept_must_settle_on_stop(
 
     repo = Path(__file__).resolve().parent.parent
     original = (repo / "tests" / "fake_claude.py").read_text()
-    ups_anchor = '\n        hook("UserPromptSubmit", {"prompt": text})\n        native_row('
+    ups_anchor = '\n        hook("UserPromptSubmit", {"prompt": text})\n        gate_dir = os.environ.get("FAKE_DELIVERY_CRASH_GATE")'
     stop_anchor = '            time.sleep(0.3)\n            hook("Stop", {'
     assert original.count(ups_anchor) == original.count(stop_anchor) == 1
     # One controlled original-provider race: a UPS arrives (and legitimately
@@ -250,7 +250,7 @@ def test_generic_turn_start_then_late_exact_semantic_accept_must_settle_on_stop(
     modified = original.replace(
         ups_anchor,
         '\n        hook("UserPromptSubmit", {"prompt": '
-        '(text + " [fake pre-transcript hook drift]" if "SETTLE_RACE" in text else text)})\n        native_row(',
+        '(text + " [fake pre-transcript hook drift]" if "SETTLE_RACE" in text else text)})\n        gate_dir = os.environ.get("FAKE_DELIVERY_CRASH_GATE")',
     ).replace(
         stop_anchor,
         '            if "SETTLE_RACE" in text:\n'

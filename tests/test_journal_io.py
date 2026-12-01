@@ -7,11 +7,10 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from ccx.ops import compact_ops
-from ccx.ops import steer_ops
+from test_generation_store import short_root  # noqa: F401
 
 
-@pytest.fixture(params=[(steer_ops, 'steer_deliveries_lock_path', 'steer_deliveries_path', 'SteerJournalBusy'),
-                        (compact_ops, 'lock_path', 'compact_operations_path', 'CompactJournalBusy')])
+@pytest.fixture(params=[(compact_ops, 'lock_path', 'compact_operations_path', 'CompactJournalBusy')])
 def journal(request, tmp_path, monkeypatch):
     module, lock_name, journal_name, error_name = request.param
     monkeypatch.setattr(module, lock_name, lambda short: tmp_path / f'{short}.lock')
@@ -58,12 +57,19 @@ def test_journal_publication_fsyncs_file_then_directory(journal, tmp_path, monke
     assert not list(tmp_path.glob('*.tmp'))
 
 
-def test_distinct_journal_paths_do_not_share_reentrancy(tmp_path, monkeypatch):
-    monkeypatch.setattr(steer_ops, 'steer_deliveries_lock_path', lambda _: tmp_path / 'steer.lock')
-    monkeypatch.setattr(compact_ops, 'lock_path', lambda _: tmp_path / 'compact.lock')
-    with (tmp_path / 'compact.lock').open('w') as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with steer_ops.journal_lock('same-worker', timeout=0):
-            with pytest.raises(compact_ops.CompactJournalBusy):
-                with compact_ops.journal_lock('same-worker', timeout=0):
-                    pytest.fail('distinct journal bypassed flock')
+def test_distinct_semantic_receipt_locks_do_not_share_reentrancy(short_root, monkeypatch):
+    from ccx import constants
+    from ccx.claude import delivery
+    from test_generation_store import A, add_worker
+
+    monkeypatch.setattr(constants, "CCX_ROOT", short_root)
+    add_worker(short_root, A, "claude")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with delivery.receipt_lock(A, "first", timeout=0):
+            with delivery.receipt_lock(A, "first", timeout=0):
+                with delivery.receipt_lock(A, "second", timeout=0):
+                    def contend():
+                        with pytest.raises(delivery.ClaudeDeliveryBusy):
+                            with delivery.receipt_lock(A, "first", timeout=0):
+                                pytest.fail("contender acquired held receipt lock")
+                    pool.submit(contend).result(timeout=2)
