@@ -210,8 +210,11 @@ class CodexDaemon:
         self._recovery_queue: "queue.Queue[tuple[Worker, str]]" = queue.Queue()
         self._recovery_thread: threading.Thread | None = None
         self._recovery_done: set[tuple[str, str]] = set()
+        self._delivery_due: dict[tuple[str, str], int] = {}
+        self._delivery_dirs_seen: dict[str, int] = {}
+        self._next_delivery_scan = 0.0
 
-    def queue_delivery_recovery(self, worker: "Worker", client_id: str) -> None:
+    def _start_delivery_recovery(self) -> None:
         with self.lock:
             if self._recovery_thread is None:
                 self._recovery_thread = threading.Thread(
@@ -219,57 +222,115 @@ class CodexDaemon:
                     name="ccx-codex-delivery-recovery",
                 )
                 self._recovery_thread.start()
+
+    def queue_delivery_recovery(self, worker: "Worker", client_id: str) -> None:
+        self._start_delivery_recovery()
         self._recovery_queue.put((worker, client_id))
+
+    def track_delivery(self, worker_id: str, delivery_id: str, deadline_ms: int) -> None:
+        """One deadline watcher, including requests whose caller disappeared."""
+        with self.lock:
+            key = (worker_id, delivery_id)
+            self._delivery_due[key] = min(self._delivery_due.get(key, deadline_ms), deadline_ms)
+        self._start_delivery_recovery()
+
+    def _scan_delivery_receipts(self) -> None:
+        """Discover crash survivors and pre-daemon IPC gaps from durable state.
+
+        Atomic receipt writes change the containing directory's mtime. Scan
+        changed directories only, not the entire history every tick.
+        """
+        from ccx.codex import delivery
+        store = self._uuid_store
+        with store.lease():
+            try:
+                with store._gen("semantic-deliveries", "codex") as fd, os.scandir(fd) as entries:
+                    dirs = [(entry.name, entry.stat(follow_symlinks=False).st_mtime_ns)
+                            for entry in entries if entry.is_dir(follow_symlinks=False)]
+            except FileNotFoundError:
+                return
+        for worker_id, stamp in dirs:
+            if self._delivery_dirs_seen.get(worker_id) == stamp:
+                continue
+            handle = f"codex:{worker_id}"
+            try:
+                for receipt in delivery.iter_receipts(handle):
+                    token = receipt["deliveryId"]
+                    if receipt["state"] not in delivery.TERMINAL_STATES:
+                        self.track_delivery(worker_id, token, delivery.deadline_at_ms(receipt))
+                    elif receipt.get("nativeEvidenceSha256"):
+                        effect = store.read_receipt(handle, "codex-send", token)
+                        if effect and effect.get("state") == "submitted-unknown":
+                            self.track_delivery(worker_id, token, now_ms())
+                self._delivery_dirs_seen[worker_id] = stamp
+            except Exception as error:
+                print(f"ccx codexd: delivery scan deferred {worker_id}: {error}",
+                      file=sys.stderr, flush=True)
 
     def _delivery_recovery_loop(self) -> None:
         while not self.stop.is_set():
             try:
                 worker, client_id = self._recovery_queue.get(timeout=.5)
             except queue.Empty:
-                continue
+                pass
+            else:
+                try:
+                    self._recover_delivery(worker, client_id)
+                except Exception as error:  # noqa: BLE001 - one delivery, never the loop
+                    print("ccx codexd: delivery recovery deferred: "
+                          + type(error).__name__ + ": " + str(error)[:200],
+                          file=sys.stderr, flush=True)
             try:
-                self._recover_delivery(worker, client_id)
-            except Exception as error:  # noqa: BLE001 - one delivery, never the loop
-                print("ccx codexd: delivery recovery deferred: "
-                      + type(error).__name__ + ": " + str(error)[:200],
-                      file=sys.stderr, flush=True)
+                if time.monotonic() >= self._next_delivery_scan:
+                    self._next_delivery_scan = time.monotonic() + 5.0
+                    self._scan_delivery_receipts()
+                with self.lock:
+                    due = [key for key, deadline in self._delivery_due.items()
+                           if deadline <= now_ms()]
+                    for key in due:
+                        del self._delivery_due[key]
+                for worker_id, token in due:
+                    try:
+                        self._resolve_tracked_delivery(worker_id, token)
+                    except Exception as error:
+                        # A transient receipt lock or damaged evidence must not
+                        # discard the deadline or stop unrelated operations.
+                        self.track_delivery(worker_id, token, now_ms() + 1000)
+                        print(f"ccx codexd: delivery deadline deferred: {error}",
+                              file=sys.stderr, flush=True)
+            except Exception as error:
+                print(f"ccx codexd: delivery scan deferred: {error}", file=sys.stderr, flush=True)
 
     def _recover_delivery(self, worker: "Worker", client_id: str) -> None:
-        """Recover one journaled user message's delivery, then wake readers.
+        """A journaled user message wakes the same no-send resolver early."""
+        from ccx.codex.delivery_recovery import delivery_for_client
+        handle = f"codex:{worker.worker_id}"
+        token = delivery_for_client(handle, client_id)
+        if token is not None:
+            self.track_delivery(worker.worker_id, token, now_ms())
 
-        Retries only while a lock is held (a dispatching caller owns the
-        native intent for at most its bounded dispatch), never on missing or
-        ambiguous evidence. The wake line is written strictly after the
-        receipt is accepted, so a reader that sees it reconciles a final
-        answer; a reader that read earlier sees this later line.
-        """
-        from ccx.codex.delivery_recovery import delivery_for_client, recover
-        from ccx.store.root import GenerationBusy
-        key = (worker.worker_id, client_id)
+    def _resolve_tracked_delivery(self, worker_id: str, token: str) -> None:
+        from ccx.codex import delivery
+        from ccx.codex.delivery_recovery import recover
+        store = self._uuid_store
+        handle = f"codex:{worker_id}"
+        receipt = recover(store, handle, token)
+        if receipt is None:
+            return
+        if receipt["state"] not in delivery.TERMINAL_STATES:
+            self.track_delivery(worker_id, token, delivery.deadline_at_ms(receipt))
+            return
+        if receipt.get("nativeEvidenceSha256"):
+            effect = store.read_receipt(handle, "codex-send", token)
+            if (effect and effect.get("state") == "submitted-unknown"
+                    and now_ms() < delivery.deadline_at_ms(receipt) + 10_000):
+                self.track_delivery(worker_id, token, now_ms() + 250)
+        key = (worker_id, token)
         if key in self._recovery_done:
             return
-        handle = f"codex:{worker.worker_id}"
-        receipt = None
-        for _attempt in range(40):
-            store = self._uuid_store
-            try:
-                store.revalidate()
-                delivery = delivery_for_client(handle, client_id)
-                if delivery is None:
-                    return
-                receipt = recover(store, handle, delivery)
-                effect = store.read_receipt(handle, "codex-send", delivery)
-            except GenerationBusy:
-                receipt = None
-            else:
-                if not isinstance(receipt, dict) or receipt.get("state") != "accepted":
-                    return  # Unknown stays unknown; a later item may retry.
-                if not (isinstance(effect, dict)
-                        and effect.get("state") == "submitted-unknown"):
-                    break
-            if self.stop.wait(.25):
-                return
-        if not isinstance(receipt, dict) or receipt.get("state") != "accepted":
+        with self.lock:
+            worker = self.workers.get(worker_id)
+        if worker is None:
             return
         self._recovery_done.add(key)
         with worker.lock:
@@ -798,7 +859,7 @@ class CodexDaemon:
                     else "ready" if self.ready.is_set() else "booting"
                 ),
                 "runtimeId": self.instance_id,
-                "features": ["literal_text"],
+                "features": ["literal_text", "delivery_terminalization"],
                 "pid": os.getpid(),
                 "appServerPid": (
                     self.client.process.pid if self.client else None
@@ -1452,6 +1513,7 @@ class CodexDaemon:
                 self._start_client()
                 self._reconcile_orphan_records()
                 self.ready.set()
+                self._start_delivery_recovery()
                 threading.Thread(
                     target=self._janitor, name="ccx-codexd-janitor",
                     daemon=True,

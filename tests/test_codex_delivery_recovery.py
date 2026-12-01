@@ -64,6 +64,11 @@ def _fake_with_recovery_controls(path: Path, trace: Path) -> Path:
     old = "HELD_APPROVAL_TURNS={}"
     assert script.count(old) == 1
     script = script.replace(old, old + "\n" + _CONTROL_HELPERS, 1)
+    # Native idle/busy truth is independent of notification delivery.
+    old = "            observed=dict(threads[tid])"
+    assert script.count(old) == 1
+    script = script.replace(old, old + "\n"
+        "            observed['status']={'type': 'active' if any(t.get('status')=='inProgress' for t in observed['turns']) else 'idle'}", 1)
     # turn/steer: the item and the response in a controlled order.
     old = """            if prompt.startswith('finish-original-'):"""
     assert script.count(old) == 1
@@ -83,6 +88,9 @@ def _fake_with_recovery_controls(path: Path, trace: Path) -> Path:
     script = script.replace(old, old + """
             ctl=_ctl()
             if ctl.get('controlled'):
+                if ctl.get('silent_start'):
+                    _reply(msg['id'],result,ctl)
+                    continue
                 def _notes():
                     _note('turn/started',{'threadId':tid,'turn':{'id':turn_id}})
                     _user_message(tid,turn_id,params,ctl,text)
@@ -312,7 +320,9 @@ def test_codexd_never_recovers_from_missing_or_mismatched_evidence(codex, eviden
         "wrong_turn": {"turn": "native-fake-turn-elsewhere"},
         "not_user_message": {"item_type": "agentMessage"},
     }[evidence]
-    control(trace, order="message-first", response_delay=1.5, **overrides)
+    # A positive daemon ACK is sufficient even with absent item evidence.
+    # Drop it here so these cases exercise only the recovery journal.
+    control(trace, order="message-first", drop_response=True, **overrides)
     lost_send(B, f"negative {evidence}", token, mode="steer_only")
     time.sleep(2.5)  # Past the late reply and any recovery attempt.
     receipt = codex_delivery.read_receipt(B, token)
@@ -325,3 +335,95 @@ def test_codexd_never_recovers_from_missing_or_mismatched_evidence(codex, eviden
     assert pending["recommended_action"] == "wait"
     assert trace.read_text().count("RPC turn/steer") == 1
     uncontrolled(trace)
+
+
+def test_daemon_ack_survives_lost_caller_without_user_item(codex):
+    store, trace = codex
+    turn = _hold_busy(store, trace)
+    token = "lost-caller-positive-native-ack"
+    control(trace, order="response-first", response_delay=1.5, emit_message=False)
+    lost_send(B, "accepted without notification", token, mode="steer_only")
+    assert until(lambda: codex_delivery.read_receipt(B, token)["state"] == "accepted")
+    receipt = codex_delivery.read_receipt(B, token)
+    assert receipt["turnId"] == turn and receipt["nativeEvidenceSha256"]
+    assert not any(c == receipt["clientUserMessageId"]
+                   for _, c in journaled_user_messages(B))
+    result = send_turn(B, "accepted without notification", delivery_id=token,
+                       mode="steer_only")
+    assert result["delivery"]["status"] == "accepted"
+    assert trace.read_text().count("RPC turn/steer") == 1
+
+
+def test_daemon_deadline_wakes_and_frees_next_input(codex):
+    store, trace = codex
+    turn = _hold_busy(store, trace)
+    token = "never-acknowledged"
+    control(trace, order="message-first", drop_response=True, emit_message=False)
+    lost_send(B, "might have been placed", token, mode="steer_only")
+    # Force the persisted deadline, rather than a process-local clock or a
+    # production timeout override. The daemon must discover it autonomously.
+    with codex_delivery.receipt_lock(B, token):
+        value = codex_delivery.read_receipt(B, token)
+        value["deadlineAtMs"] = codex_delivery.now_ms() - 1
+        codex_delivery._write(B, token, value)
+    assert until(lambda: codex_delivery.read_receipt(B, token)["state"] == "rejected",
+                 seconds=10)
+    failed = codex_delivery.read_receipt(B, token)
+    assert failed["mayHaveRun"] is True
+    assert failed["rejectionCode"] == "delivery-failed"
+    assert until(lambda: [w for w in wakes(B) if w["deliveryId"] == token])
+    assert [w for w in wakes(B) if w["deliveryId"] == token][0]["state"] == "rejected"
+    assert store.read_receipt(B, "codex-send", token)["state"] == "submitted-unknown"
+    repeated = send_turn(B, "might have been placed", delivery_id=token, mode="steer_only")
+    assert repeated["delivery"]["status"] == "rejected"
+    assert codex_delivery.read_receipt(B, token) == failed
+    uncontrolled(trace)
+    next_result = send_turn(B, "subsequent input", delivery_id="new-independent-id",
+                            mode="steer_only")
+    assert next_result["delivery"]["status"] == "accepted"
+    assert next_result["delivery"]["turn_id"] == turn
+    assert trace.read_text().count("RPC turn/steer") == 2
+
+
+def test_silent_start_deadline_releases_only_after_native_idle(codex):
+    from ccx.codex.delivery_recovery import recover
+    store, trace = codex
+    token = "silent-native-start"
+    control(trace, drop_response=True, silent_start=True)
+    lost_send(B, "no native notifications", token, mode="new_turn_only")
+    assert until(lambda: (store.record(B).get("nativeTurnStart") or {}).get("state") == "unknown")
+    with codex_delivery.receipt_lock(B, token):
+        value = codex_delivery.read_receipt(B, token)
+        value["deadlineAtMs"] = codex_delivery.now_ms() - 1
+        codex_delivery._write(B, token, value)
+    failed = recover(store, B, token)
+    assert failed["state"] == "rejected" and failed["mayHaveRun"] is True
+    uncontrolled(trace)
+    result = send_turn(B, "new start after native idle", delivery_id="after-silent-start",
+                       mode="new_turn_only")
+    assert result["delivery"]["status"] == "accepted"
+    assert store.record(B).get("nativeTurnStart") is None
+    assert codex_delivery.read_receipt(B, token) == failed
+    assert trace.read_text().count("RPC turn/start") == 2
+
+
+def test_daemon_positive_ack_after_forced_failure_cannot_resurrect(codex):
+    from ccx.codex.delivery_recovery import recover
+    store, trace = codex
+    _hold_busy(store, trace)
+    token = "late-positive-native-ack"
+    control(trace, order="response-first", response_delay=1.8, emit_message=False)
+    lost_send(B, "late native ACK", token, mode="steer_only")
+    with codex_delivery.receipt_lock(B, token):
+        value = codex_delivery.read_receipt(B, token)
+        value["deadlineAtMs"] = codex_delivery.now_ms() - 1
+        codex_delivery._write(B, token, value)
+    failed = recover(store, B, token)
+    assert failed["state"] == "rejected" and failed["mayHaveRun"] is True
+    # The fake app-server emits its valid JSON-RPC response after this write.
+    time.sleep(1.2)
+    assert codex_delivery.read_receipt(B, token) == failed
+    assert store.read_receipt(B, "codex-send", token)["state"] == "submitted-unknown"
+    repeated = send_turn(B, "late native ACK", delivery_id=token, mode="steer_only")
+    assert repeated["delivery"]["status"] == "rejected"
+    assert trace.read_text().count("RPC turn/steer") == 1

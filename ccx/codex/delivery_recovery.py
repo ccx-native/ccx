@@ -1,22 +1,9 @@
-"""Recover a Codex delivery left ``submitted`` from exact native evidence.
+"""Resolve exact native placement or bounded failure; never send anything.
 
-Only the V2 caller writes ``accepted``, after codexd's answer. When that
-answer is lost (caller budget expired, native request timed out, caller
-killed), the receipt would stay ``submitted`` although the input landed. The
-native ``userMessage`` item carries the ``clientId`` CCX minted for exactly
-this delivery, and codexd journals it before reducing it. That item, and
-nothing else, is positive evidence of placement.
-
-One resolver, two callers: codexd, when it journals a matching user message
-(off its app-server reader thread), and ``reconcile_turn``, for recovery after
-a restart. Acceptance goes through the receipt's own ``mark_accepted`` and the
-global native intent's ``settle_native_intent`` with the very evidence digest
-codexd's acknowledgment carries, so a late acknowledgment and this resolver
-converge on one immutable answer in either order.
-
-Missing, ambiguous, foreign or degraded evidence changes nothing: the receipt
-stays ``submitted`` (unknown). Absence never proves rejection, and nothing
-here ever sends anything native.
+A durable daemon ACK or the original userMessage/clientId on the bound
+thread proves placement. Missing/degraded evidence is not a native refusal:
+at the durable deadline the semantic result closes, possibly having run.
+The global dispatch fence remains intact in that case.
 """
 from __future__ import annotations
 
@@ -71,13 +58,11 @@ def _placement(read: codex_evidence.JournalRead, client_id: str,
 
 def recover(store, handle: str, delivery_id: str, *,
             journal: codex_evidence.JournalRead | None = None) -> dict | None:
-    """Accept a ``submitted`` receipt only from exact journaled placement.
+    """Resolve exact placement, or close missing evidence at its deadline.
 
-    Also completes an ``accepted`` receipt whose global native intent was left
-    ``submitted-unknown`` (a caller that died between the two writes), from
-    the same evidence. Returns the current receipt (None if there is none).
-    Receipt conflicts raise; a busy native-intent lock leaves the intent for
-    a later call and still returns the accepted receipt.
+    Also finishes the global native intent of a terminal validated ACK when
+    the caller died between those writes. Receipt conflicts raise; a busy
+    native-intent lock leaves the intent for a later call. Never sends input.
     """
     owner = store.resolve(handle)
     if owner.engine != "codex":
@@ -104,11 +89,28 @@ def _pinned(store):
 
 def _recover_pinned(store, owner, delivery_id: str,
                     journal: codex_evidence.JournalRead | None) -> dict | None:
+    from ccx.store.root import StorageIntegrityError
+    try:
+        value = _recover_evidence(store, owner, delivery_id, journal)
+    except (StorageIntegrityError, OSError):
+        # A damaged evidence/fence file cannot prove placement. The original
+        # readable semantic record still has a finite observation window.
+        value = codex_delivery.read_receipt(owner.worker, delivery_id)
+    if (isinstance(value, dict) and value.get("state") not in codex_delivery.TERMINAL_STATES
+            and codex_delivery.now_ms() >= codex_delivery.deadline_at_ms(value)):
+        return codex_delivery.fail_if_expired(owner.worker, delivery_id)
+    return value
+
+
+def _recover_evidence(store, owner, delivery_id: str,
+                      journal: codex_evidence.JournalRead | None) -> dict | None:
     from ccx.store.root import GenerationBusy
     from ccx.store.store import OperationIntent, _digest
     receipt = codex_delivery.read_receipt(owner.worker, delivery_id)
-    if not isinstance(receipt, dict) or receipt.get("state") not in ("submitted", "accepted"):
+    if not isinstance(receipt, dict) or receipt.get("state") not in ("submitted", "accepted", "rejected"):
         return receipt
+    if receipt.get("state") == "rejected" and not receipt.get("nativeEvidenceSha256"):
+        return receipt  # Terminal deadline failure (or local refusal), never recover.
     effect = store.read_receipt(owner.worker, "codex-send", delivery_id)
     if (not isinstance(effect, dict)
             or effect.get("action") != "send"
@@ -116,10 +118,38 @@ def _recover_pinned(store, owner, delivery_id: str,
             or effect.get("engine") != "codex"
             or effect.get("generation") != store.generation
             or effect.get("intentSha256") != _digest(codex_delivery.intent_spec(receipt))
-            or effect.get("state") not in ("submitted-unknown", "accepted")):
+            or effect.get("state") not in ("submitted-unknown", "accepted", "rejected")):
         return receipt
-    if receipt["state"] == "accepted" and effect["state"] == "accepted":
+    if receipt["state"] in codex_delivery.TERMINAL_STATES and effect["state"] == receipt["state"]:
         return receipt  # Both terminal: nothing to write, nothing asserted.
+
+    binding = codex_delivery.bound_source(store, owner.worker, receipt)
+    if binding is None:
+        return receipt
+    source, thread_id = binding
+
+    def settle_effect(state, digest):
+        if effect["state"] == "submitted-unknown":
+            try:
+                store.settle_native_intent(OperationIntent(
+                    owner.worker_id, "codex", "codex-send", delivery_id,
+                    effect["intentSha256"], "submitted-unknown", store.generation,
+                ), state=state, native_evidence_sha256=digest)
+            except GenerationBusy:
+                # The dispatching caller still holds its bounded lock.
+                return False
+        return True
+
+    if receipt["state"] == "rejected":
+        if (effect["state"] == "submitted-unknown" and not receipt.get("mayHaveRun")
+                and isinstance(receipt.get("rejectionCode"), str)):
+            digest = codex_delivery.ack_digest(
+                receipt, source, thread_id, code=receipt["rejectionCode"])
+            if receipt.get("nativeEvidenceSha256") == digest:
+                settle_effect("rejected", digest)
+        return receipt
+    if effect["state"] == "rejected":
+        return receipt
 
     route = codex_delivery.route(receipt)
     client_id = receipt.get("clientUserMessageId")
@@ -132,30 +162,19 @@ def _recover_pinned(store, owner, delivery_id: str,
             or (route == "new_turn" and target is not None)):
         return receipt
 
-    record = store.record(owner.worker)
-    native = record.get("native") or {}
-    thread_id = native.get("threadId")
-    activation = store.native_activation(owner.worker)
-    # The confirmed activation's source, not codex_source(): that one also
-    # demands send capability, and recovery is a read of past evidence that
-    # must work for a worker stopped since.
-    source = activation.get("source")
-    binding = activation.get("nativeBinding") or {}
-    if (not isinstance(thread_id, str) or not thread_id
-            or not isinstance(source, str) or not source
-            or native.get("threadSource") != source
-            or activation.get("state") != "confirmed"
-            or not isinstance(binding, dict)
-            or binding.get("threadId") != thread_id):
-        return receipt
-
-    read = journal if journal is not None else codex_evidence.read_journal(owner.worker_id)
-    health = record.get("evidence")
-    status, _warnings = codex_evidence._merged_health(
-        read, health if isinstance(health, dict) else None)
-    if status != "complete":
-        return receipt  # Degraded evidence never decides.
-    turn_id = _placement(read, client_id, thread_id)
+    # A validated ACK is itself durable positive placement. It need not be
+    # corroborated by a later item notification (which may never arrive).
+    turn_id = receipt.get("turnId") if receipt["state"] == "accepted" else None
+    if (not isinstance(turn_id, str) or not turn_id
+            or receipt.get("nativeEvidenceSha256") != codex_delivery.ack_digest(
+                receipt, source, thread_id, turn_id=turn_id)):
+        read = journal if journal is not None else codex_evidence.read_journal(owner.worker_id)
+        health = store.record(owner.worker).get("evidence")
+        status, _warnings = codex_evidence._merged_health(
+            read, health if isinstance(health, dict) else None)
+        if status != "complete":
+            return receipt  # Degraded evidence never proves placement.
+        turn_id = _placement(read, client_id, thread_id)
     if turn_id is None:
         return receipt
     if route == "steer" and turn_id != target:
@@ -172,28 +191,17 @@ def _recover_pinned(store, owner, delivery_id: str,
             return receipt
 
     # Exactly the digest codexd's native-send acknowledgment carries.
-    evidence = _digest({
-        "source": source, "threadId": thread_id, "turnId": turn_id,
-        "deliveryId": delivery_id, "route": route, "targetTurnId": target,
-        "clientUserMessageId": client_id,
-    })
+    evidence = codex_delivery.ack_digest(receipt, source, thread_id, turn_id=turn_id)
     if (effect["state"] == "accepted"
             and effect.get("nativeEvidenceSha256") != evidence):
         # An immutable terminal global proof of something else (or of
         # nothing valid): never fabricate a consistent answer over it.
         return receipt
     store.revalidate()
-    accepted = codex_delivery.mark_accepted(owner.worker, delivery_id, turn_id=turn_id)
-    if effect["state"] == "submitted-unknown":
-        try:
-            store.settle_native_intent(OperationIntent(
-                owner.worker_id, "codex", "codex-send", delivery_id,
-                effect["intentSha256"], "submitted-unknown", store.generation,
-            ), state="accepted", native_evidence_sha256=evidence)
-        except GenerationBusy:
-            # The dispatching caller still holds this intent; it settles it
-            # with the same digest, or a later call does.
-            return accepted
+    accepted = codex_delivery.mark_accepted(owner.worker, delivery_id, turn_id=turn_id,
+                                            evidence=evidence)
+    if accepted["state"] != "accepted" or not settle_effect("accepted", evidence):
+        return accepted  # A concurrent terminal failure or busy intent won.
     if route == "new_turn" and accepted.get("settlement") is None:
         from ccx.codex.completion import settle_from_journal
         try:

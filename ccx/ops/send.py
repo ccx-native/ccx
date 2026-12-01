@@ -777,17 +777,14 @@ def _send_codex_original(
     """Codex half of EXISTING protocol_ops.send_turn, original semantic IDs."""
     from ccx.codex import delivery as codex_delivery
     from ccx import constants
-    from ccx.store.root import NativeActionDenied, NativeEffectIndeterminate, _HASH, require_ccx_active
+    from ccx.store.root import GenerationBusy, NativeActionDenied, NativeEffectIndeterminate, _HASH, require_ccx_active
+    from ccx.codex.delivery_recovery import recover
     from ccx.store.store import _digest
     store = require_ccx_active(
         constants.CCX_ROOT, expected_generation=expected_generation,
     )
     rec = store.record(handle)
     native = rec.get("native")
-    if (not isinstance(native, dict)
-            or not isinstance(native.get("threadId"), str)
-            or native.get("threadSource") != store.codex_source(handle)):
-        raise NativeActionDenied("Codex conversation is not ready; check worker status and retry")
     original = codex_delivery.read_receipt(handle, delivery_id)
     notification = None
     if original is not None:
@@ -798,6 +795,17 @@ def _send_codex_original(
             literal_text=literal_text,
             **({"caller_metadata": caller_metadata} if parent is not None else {}),
         )
+        # Reattachment is a read of the original operation, including after
+        # the worker stopped or its daemon died. Never revive to recover it.
+        try:
+            original = recover(store, handle, delivery_id) or original
+        except GenerationBusy:
+            original = codex_delivery.read_receipt(handle, delivery_id) or original
+    if original is None or original["state"] not in codex_delivery.TERMINAL_STATES:
+        if (not isinstance(native, dict)
+                or not isinstance(native.get("threadId"), str)
+                or native.get("threadSource") != store.codex_source(handle)):
+            raise NativeActionDenied("Codex conversation is not ready; check worker status and retry")
     if original is None or original.get("state") == "prepared":
         store.authorize_native_action(handle, "send")
         original_effect = store.read_receipt(handle, "codex-send", delivery_id)
@@ -825,14 +833,35 @@ def _send_codex_original(
         )):
             try:
                 ensure_ready(handle, expected_generation=store.generation)
-            except DeliveryRejected as error:
-                error.delivery_id = delivery_id
+            except (DeliveryRejected, SessionUnavailable) as error:
+                # The readiness RPC cannot emit a user input. Persist a
+                # definitive refusal, but do not overwrite a competing send.
+                codex_delivery.prepare(
+                    handle, delivery_id, text, mode=mode, cap=cap,
+                    literal_text=literal_text,
+                    **({"caller_metadata": caller_metadata} if parent is not None else {}),
+                )
+                code = getattr(error, "refusal", None) or "worker-unavailable"
+                closed = codex_delivery.reject_preflight(
+                    handle, delivery_id, code=code, message=str(error))
+                if closed["state"] != "rejected":
+                    raise NativeEffectIndeterminate("same delivery advanced concurrently; inspect its original result") from error
+                if isinstance(error, DeliveryRejected):
+                    error.delivery_id = delivery_id
+                    error.delivery_status = "rejected"
                 raise
-        if real_native_transport and literal_text:
+        if real_native_transport:
             from ccx.codex.runtime import daemon_rpc
             status = daemon_rpc({"op": "daemon-status", "workers": False}, timeout=.5)
-            if (not isinstance(status, dict) or status.get("ok") is not True
-                    or "literal_text" not in (status.get("features") or [])):
+            if (isinstance(status, dict) and status.get("ok") is True
+                    and "delivery_terminalization" not in (status.get("features") or [])):
+                raise SessionUnavailable(
+                    "Codex daemon lacks bounded delivery support; run "
+                    "`ccx shutdown --engine codex` before sending; no native input sent",
+                    short=worker_id[:8],
+                )
+            if literal_text and (not isinstance(status, dict) or status.get("ok") is not True
+                                 or "literal_text" not in (status.get("features") or [])):
                 raise SessionUnavailable(
                     "Codex daemon does not support literal_text; run "
                     "`ccx shutdown --engine codex` before retrying; no delivery receipt written",
@@ -899,6 +928,8 @@ def _send_codex_original(
     # Auto/steer stay prepared; the daemon owns their route under its lock.
     if mode == "new_turn_only":
         submitted = codex_delivery.mark_submitted(handle, delivery_id)
+        if submitted.get("state") in codex_delivery.TERMINAL_STATES:
+            return public(submitted)
         if submitted.get("state") != "submitted":
             raise NativeEffectIndeterminate("Codex message was not submitted; inspect its delivery status")
     answer = store.dispatch_native_intent_once(
@@ -909,6 +940,9 @@ def _send_codex_original(
     # Auto/steer freeze the native route and kind-correct client id in codexd.
     # Read its original receipt afresh; never compare ACK to pre-route None.
     frozen = codex_delivery.read_receipt(handle, delivery_id)
+    if (isinstance(frozen, dict) and frozen.get("state") == "rejected"
+            and frozen.get("rejectionCode") in ("delivery-failed", "delivery-not-submitted")):
+        return public(frozen)
     frozen_route = codex_delivery.route(frozen) if isinstance(frozen, dict) else None
     frozen_target = frozen.get("targetTurnId") if isinstance(frozen, dict) else None
     frozen_client = frozen.get("clientUserMessageId") if isinstance(frozen, dict) else None
@@ -924,7 +958,8 @@ def _send_codex_original(
             or answer.get("workerId") != worker_id
             or answer.get("engine") != "codex"
             or answer.get("deliveryId") != delivery_id
-            or answer.get("nativeSource") != store.codex_source(handle)
+            or codex_delivery.bound_source(store, handle, frozen) != (
+                answer.get("nativeSource"), answer.get("threadId"))
             or answer.get("threadId") != native["threadId"]
             or answer.get("clientUserMessageId") != frozen_client
             or (mode != "new_turn_only"
@@ -943,10 +978,12 @@ def _send_codex_original(
         code = answer.get("rejectionCode")
         if not isinstance(code, str) or not code:
             raise NativeEffectIndeterminate("native rejection has no code")
-        finished = codex_delivery.mark_rejected(
-            handle, delivery_id, code=code,
-            message=str(answer.get("rejectionMessage") or code),
-        )
+        finished = (codex_delivery.record_ack(store, handle, delivery_id, answer)
+                    if real_native_transport else codex_delivery.mark_rejected(
+                        handle, delivery_id, code=code,
+                        message=str(answer.get("rejectionMessage") or code)))
+        if finished.get("rejectionCode") != code or finished.get("mayHaveRun"):
+            return public(finished)  # Deadline failure won the race.
         store.settle_native_intent(
             intent, state="rejected",
             native_evidence_sha256=answer["nativeEvidenceSha256"],
@@ -959,9 +996,11 @@ def _send_codex_original(
         return public(finished)
     if answer.get("accepted") is not True or not isinstance(answer.get("turnId"), str) or not answer["turnId"]:
         raise NativeEffectIndeterminate("Codex turn was not confirmed accepted; reconcile its delivery")
-    accepted = codex_delivery.mark_accepted(
-        handle, delivery_id, turn_id=answer["turnId"],
-    )
+    accepted = (codex_delivery.record_ack(store, handle, delivery_id, answer)
+                if real_native_transport else codex_delivery.mark_accepted(
+                    handle, delivery_id, turn_id=answer["turnId"]))
+    if accepted["state"] != "accepted":
+        return public(accepted)  # No global positive proof over a closed failure.
     store.settle_native_intent(
         intent, state="accepted",
         native_evidence_sha256=answer["nativeEvidenceSha256"],

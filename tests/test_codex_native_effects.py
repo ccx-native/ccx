@@ -871,12 +871,11 @@ def test_normal_codex_cli_new_send_report_retry_over_real_daemon(
                           _native_submit=native_reply_lost)
         assert lost.value.delivery_id==lost_token
         assert len(native_lost)==1
-        with pytest.raises(SendIndeterminate) as replay:
-            internal_send(B,"lost reply native once",delivery_id=lost_token)
-        assert replay.value.delivery_id==lost_token
+        replay=internal_send(B,"lost reply native once",delivery_id=lost_token)
+        assert replay["delivery"]["status"]=="accepted"
         assert trace.read_text().count("RPC turn/start")==5
-        assert store.read_receipt(B,"codex-send",lost_token)["state"]=="submitted-unknown"
-        assert original_semantic(B,lost_token)["state"]=="submitted"
+        assert store.read_receipt(B,"codex-send",lost_token)["state"]=="accepted"
+        assert original_semantic(B,lost_token)["state"]=="accepted"
         assert not (root/"codex").exists()
         assert not (root/"sessions").exists()
     finally:

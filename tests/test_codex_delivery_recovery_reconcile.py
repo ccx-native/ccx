@@ -112,6 +112,71 @@ def no_native_send(calls):
     assert not [c for c in calls if c.get("op") in ("native-send", "send")], calls
 
 
+def force_deadline(monkeypatch, receipt):
+    monkeypatch.setattr(codex_delivery, "now_ms",
+                        lambda: receipt["deadlineAtMs"] + 1)
+
+
+def test_expired_after_crash_is_stable_against_late_ack_and_evidence(bound, monkeypatch):
+    store, thread, calls = bound
+    token = "expired-after-crash"
+    receipt = lost(store, token, route="steer", target=TURN_R)
+    force_deadline(monkeypatch, receipt)
+    failed = recover(store, B, token)
+    assert failed["state"] == "rejected" and failed["mayHaveRun"] is True
+    assert failed["rejectionCode"] == "delivery-failed"
+    projected = codex_delivery.public_receipt(failed)
+    assert projected["recommended_action"] == "none" and projected["owned"] is False
+    assert projected["may_have_run"] is True
+    journal(*user_message(thread, TURN_R, receipt["clientUserMessageId"]))
+    answer = {"accepted": True, "workerId": B, "engine": "codex",
+              "deliveryId": token, "nativeSource": store.native_activation(B)["source"],
+              "threadId": thread, "turnId": TURN_R, "route": "steer",
+              "targetTurnId": TURN_R, "clientUserMessageId": receipt["clientUserMessageId"],
+              "nativeEvidenceSha256": ack_digest(store, receipt, TURN_R)}
+    assert codex_delivery.record_ack(store, B, token, answer) == failed
+    assert recover(store, B, token) == failed
+    assert store.read_receipt(B, "codex-send", token)["state"] == "submitted-unknown"
+    repeated = send_turn(B, "lost ack", delivery_id=token, mode="steer_only")
+    assert repeated["delivery"]["status"] == "rejected"
+    assert codex_delivery.read_receipt(B, token) == failed
+    no_native_send(calls)
+
+
+def test_expired_after_crash_recovers_existing_exact_placement_first(bound, monkeypatch):
+    store, thread, calls = bound
+    receipt = lost(store, "expired-but-placed", route="steer", target=TURN_R)
+    journal(*user_message(thread, TURN_R, receipt["clientUserMessageId"]))
+    force_deadline(monkeypatch, receipt)
+    recovered = recover(store, B, receipt["deliveryId"])
+    assert recovered["state"] == "accepted" and recovered["turnId"] == TURN_R
+    no_native_send(calls)
+
+
+@pytest.mark.parametrize("crossed_global_fence", [False, True])
+def test_expired_prepared_crash_distinguishes_no_submission_from_maybe_run(
+        bound, monkeypatch, crossed_global_fence):
+    store, _, calls = bound
+    token = "prepared-crash"
+    receipt, _ = codex_delivery.prepare(B, token, "original", mode="auto")
+    if crossed_global_fence:
+        intent = store.begin_native_intent(
+            B, family="codex-send", action="send", operation_id=token,
+            intent_sha256=_digest(codex_delivery.intent_spec(receipt)))
+        def lost_reply(_budget):
+            raise TimeoutError("caller died after global fence")
+        with pytest.raises(NativeEffectIndeterminate):
+            store.dispatch_native_intent_once(intent, bounded_submit=lost_reply)
+    force_deadline(monkeypatch, receipt)
+    failed = recover(store, B, token)
+    assert failed["state"] == "rejected"
+    assert failed["mayHaveRun"] is crossed_global_fence
+    assert failed["rejectionCode"] == ("delivery-failed" if crossed_global_fence
+                                       else "delivery-not-submitted")
+    assert recover(store, B, token) == failed
+    no_native_send(calls)
+
+
 # -- positive evidence ---------------------------------------------------------
 
 def test_new_turn_recovers_then_settles_by_exact_turn(bound):

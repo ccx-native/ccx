@@ -102,6 +102,62 @@ def _original_subscription_in_this_runtime(
     )
 
 
+def _release_terminal_send_start(daemon, worker) -> None:
+    """Release an expired send's launch marker only on native idle proof.
+
+    The operation lock is held by the caller. A terminal delivery failure
+    never itself implies the provider is idle or that the message did not run.
+    """
+    from ccx.codex import delivery
+    handle = f"codex:{worker.worker_id}"
+
+    def eligible():
+        lifecycle = worker.record.get("lifecycle") or {}
+        return (worker.loaded and not worker.killed.is_set()
+                and not worker.kill_intent.is_set() and not worker.teardown_claimed
+                and worker.launch is None and lifecycle.get("state") == "busy"
+                and not lifecycle.get("activeTurnId")
+                and not worker.record.get("activeCompact")
+                and not worker.record.get("pendingApprovals"))
+
+    with worker.lock:
+        marker = worker.record.get("nativeTurnStart")
+        if (not eligible() or not isinstance(marker, dict)
+                or marker.get("kind") != "send" or marker.get("state") != "unknown"
+                or not isinstance(marker.get("deliveryId"), str)):
+            return
+        marker = dict(marker)
+    store = daemon._uuid_store
+    receipt = delivery.read_receipt(handle, marker["deliveryId"])
+    if (not receipt or receipt.get("state") != "rejected"
+            or receipt.get("rejectionCode") != "delivery-failed"
+            or receipt.get("clientUserMessageId") != marker.get("clientUserMessageId")):
+        return
+    binding = delivery.bound_source(store, handle, receipt)
+    if binding is None:
+        return
+    source, thread_id = binding
+    if daemon.client is None:
+        return
+    try:
+        observed = daemon.client.request("thread/read", {
+            "threadId": thread_id, "includeTurns": False,
+        }, timeout=1.)
+    except (ProtocolError, TimeoutError):
+        return
+    thread = observed.get("thread") if isinstance(observed, dict) else None
+    status = thread.get("status") if isinstance(thread, dict) else None
+    if (not isinstance(thread, dict) or thread.get("id") != thread_id
+            or thread.get("threadSource") != source
+            or not isinstance(status, dict) or status.get("type") != "idle"):
+        return
+    store.revalidate()
+    with worker.lock:
+        if eligible() and worker.record.get("nativeTurnStart") == marker:
+            worker._forget_native_turn_start_locked()
+            worker._commit_state("idle", activeTurnId=None)
+
+
 def _load_original_native_worker(
     daemon, worker_id: str, timeout: float | None,
 ) -> dict[str, Any]:
@@ -119,6 +175,8 @@ def _load_original_native_worker(
         daemon._uuid_store.authorize_native_action(handle, "resume")
         worker = daemon._adopt_original_native_worker(handle, read_timeout=budget)
         original_native = (worker.record.get("native") or {}).get("threadId")
+        with worker.operation_lock:
+            _release_terminal_send_start(daemon, worker)
         with worker.load_lock:
             with daemon.lock:
                 if daemon.workers.get(worker_id) is not worker or daemon.stopping:
@@ -1259,7 +1317,10 @@ def _original_full_uuid_native(daemon, message: dict[str, Any]) -> dict[str, Any
             admission_deadline=admission_deadline,
         )
     elif action == "native-send":
-        from ccx.codex.delivery import intent_spec, requested_mode, mark_owned, mark_submitted
+        from ccx.codex.delivery import (
+            intent_spec, requested_mode, mark_owned, mark_submitted,
+            receipt_lock, deadline_at_ms, record_ack, ack_digest, bound_source,
+        )
         from ccx.codex.provenance import parse_client_message_id
         from ccx.claude.usage import _merge_caps
         from ccx.workers import _check_caps
@@ -1299,6 +1360,9 @@ def _original_full_uuid_native(daemon, message: dict[str, Any]) -> dict[str, Any
                 or hashlib.sha256(message["text"].encode()).hexdigest()
                 != receipt.get("promptSha256")):
             raise RuntimeError("original Codex send payload changed")
+        if bound_source(store, owner.worker, receipt) != (source, thread_id):
+            raise NativeEffectIndeterminate("original Codex delivery thread binding changed")
+        daemon.track_delivery(worker_id, token, deadline_at_ms(receipt))
         original_worker = daemon._adopt_original_native_worker(owner.worker)
         if daemon.client is None or not daemon.ready.is_set():
             raise RuntimeError("Codex app-server not ready")
@@ -1309,27 +1373,50 @@ def _original_full_uuid_native(daemon, message: dict[str, Any]) -> dict[str, Any
             chosen = send_receipt_route(frozen)
             target = frozen.get("targetTurnId")
             client_id = frozen.get("clientUserMessageId")
-            return {
+            answer = {
                 "accepted": False, "nativeStatus": "rejected",
                 "rejectionCode": code, "rejectionMessage": detail,
                 "workerId": worker_id, "engine": "codex",
                 "nativeSource": source, "threadId": thread_id,
                 "deliveryId": token, "route": chosen,
                 "targetTurnId": target, "clientUserMessageId": client_id,
-                "nativeEvidenceSha256": _digest({
-                    "source": source, "threadId": thread_id,
-                    "deliveryId": token, "code": code,
-                    "route": chosen, "targetTurnId": target,
-                    "clientUserMessageId": client_id,
-                }),
+                "nativeEvidenceSha256": ack_digest(frozen, source, thread_id, code=code),
             }
+            record_ack(store, owner.worker, token, answer)
+            daemon.track_delivery(worker_id, token, now_ms())
+            return answer
+
+        def placed(turn_id: str) -> dict:
+            answer = {
+                "accepted": True, "workerId": worker_id,
+                "engine": "codex", "nativeSource": source,
+                "threadId": thread_id, "deliveryId": token,
+                "clientUserMessageId": receipt.get("clientUserMessageId"),
+                "route": send_receipt_route(receipt), "targetTurnId": receipt.get("targetTurnId"),
+                "turnId": turn_id,
+                "nativeEvidenceSha256": ack_digest(receipt, source, thread_id, turn_id=turn_id),
+            }
+            record_ack(store, owner.worker, token, answer)
+            daemon.track_delivery(worker_id, token, now_ms())
+            return answer
 
         # Same operation lock as cancel/kill/compact, before store.lease.
-        if original_worker.killed.is_set() or original_worker.kill_intent.is_set():
-            return refused("worker-killed", "original worker is being killed")
+        key = hashlib.sha256(("send" + "\x00" + token).encode()).hexdigest()
         with original_worker.operation_lock:
+            # Even a pre-provider refusal must not overwrite an earlier
+            # invocation that already crossed this token's native fence.
+            with store.lease():
+                try:
+                    with store._gen("runtime-metadata", "codex-native-effects", worker_id) as directory:
+                        if _read_json(directory, key+".json") is not None:
+                            raise NativeEffectIndeterminate("original Codex request already fenced; no replay")
+                except FileNotFoundError:
+                    pass
+            if original_worker.killed.is_set() or original_worker.kill_intent.is_set():
+                return refused("worker-killed", "original worker is being killed")
             if not daemon._still_registered(original_worker):
                 return refused("not-registered", "original worker is no longer registered")
+            _release_terminal_send_start(daemon, original_worker)
             store.revalidate()
             latest = store.record(owner.worker)
             bound = latest.get("native") or {}
@@ -1419,7 +1506,6 @@ def _original_full_uuid_native(daemon, message: dict[str, Any]) -> dict[str, Any
                         current=receipt,
                     )
 
-            key = hashlib.sha256(("send" + "\x00" + token).encode()).hexdigest()
             with store.lease():
                 with store._gen(
                     "runtime-metadata", "codex-native-effects", worker_id,
@@ -1429,20 +1515,28 @@ def _original_full_uuid_native(daemon, message: dict[str, Any]) -> dict[str, Any
                         directory, key+".lock", exclusive=True,
                         create=True, timeout=.5,
                     ):
-                        if _read_json(directory, key+".json") is not None:
-                            raise NativeEffectIndeterminate(
-                                "this original native Codex request was already "
-                                "submitted, provider result unknown; no replay"
-                            )
-                        _write_json(directory, key+".json", {
-                            "workerId": worker_id, "engine": "codex",
-                            "generation": store.generation, "kind": "send",
-                            "token": token, "requestedMode": mode,
-                            "route": route_kind, "targetTurnId": target_turn,
-                            "clientUserMessageId": client_id,
-                            "intentSha256": effect["intentSha256"],
-                            "state": "submitted-unknown",
-                        })
+                        # The deadline resolver takes this same semantic lock.
+                        # Once failure is terminal no new provider fence can
+                        # be acquired; once fenced, absence may mean it ran.
+                        with receipt_lock(owner.worker, token):
+                            fresh = semantic_receipt(owner.worker, token)
+                            if (fresh.get("state") != "submitted"
+                                    or now_ms() >= deadline_at_ms(fresh)):
+                                raise NativeEffectIndeterminate("Codex delivery expired before native dispatch")
+                            if _read_json(directory, key+".json") is not None:
+                                raise NativeEffectIndeterminate(
+                                    "this original native Codex request was already "
+                                    "submitted, provider result unknown; no replay"
+                                )
+                            _write_json(directory, key+".json", {
+                                "workerId": worker_id, "engine": "codex",
+                                "generation": store.generation, "kind": "send",
+                                "token": token, "requestedMode": mode,
+                                "route": route_kind, "targetTurnId": target_turn,
+                                "clientUserMessageId": client_id,
+                                "intentSha256": effect["intentSha256"],
+                                "state": "submitted-unknown",
+                            })
                         store.revalidate()
                         if receipt.get("literalText"):
                             native_input = [{"type": "text", "text": message["text"]}]
@@ -1453,20 +1547,27 @@ def _original_full_uuid_native(daemon, message: dict[str, Any]) -> dict[str, Any
                                 native_input.append({"type": "text", "text": rest})
                         if route_kind == "steer":
                             try:
-                                daemon.client.request("turn/steer", {
+                                response = daemon.client.request("turn/steer", {
                                     "threadId": thread_id,
                                     "expectedTurnId": target_turn,
                                     "input": native_input,
                                     "clientUserMessageId": client_id,
                                 }, timeout=2)
                             except ProtocolError as error:
+                                if isinstance(error, ProtocolNotSent):
+                                    return refused("native-not-sent", str(error), current=receipt)
                                 if (not isinstance(error, ProtocolTransportError)
                                         and error.request_id is not None):
                                     return refused(
                                         "native-rejected", str(error), current=receipt,
                                     )
                                 raise
+                            # Older app-server replies are empty; a present
+                            # turn id must agree with the exact expectedTurnId.
+                            if response.get("turnId", target_turn) != target_turn:
+                                raise NativeEffectIndeterminate("Codex steer reply names a different turn")
                             turn_id = target_turn
+                            answer = placed(turn_id)
                         else:
                             turn_params = {
                                 "threadId": thread_id,
@@ -1480,9 +1581,7 @@ def _original_full_uuid_native(daemon, message: dict[str, Any]) -> dict[str, Any
                             with original_worker.lock:
                                 if (original_worker.killed.is_set()
                                         or original_worker.kill_intent.is_set()):
-                                    raise RuntimeError(
-                                        "original worker is being killed; no native turn/start"
-                                    )
+                                    return refused("worker-killed", "original worker is being killed; no native turn/start", current=receipt)
                                 launch = _TurnLaunch()
                                 original_worker.launch = launch
                                 lifecycle = original_worker.record["lifecycle"]
@@ -1508,15 +1607,17 @@ def _original_full_uuid_native(daemon, message: dict[str, Any]) -> dict[str, Any
                                     raise NativeEffectIndeterminate(
                                         "Codex turn/start reply lacks exact native turn"
                                     )
+                                answer = placed(turn_id)
                             except Exception as error:
                                 with original_worker.lock:
-                                    if (isinstance(error, ProtocolError)
+                                    if (isinstance(error, ProtocolNotSent) or (isinstance(error, ProtocolError)
                                             and not isinstance(error, ProtocolTransportError)
-                                            and error.request_id is not None):
+                                            and error.request_id is not None)):
                                         original_worker.record["nativeTurnStart"] = None
                                         original_worker.record["lifecycle"] = pre_launch_lifecycle
                                         return refused(
-                                            "native-rejected", str(error), current=receipt,
+                                            "native-not-sent" if isinstance(error, ProtocolNotSent) else "native-rejected",
+                                            str(error), current=receipt,
                                         )
                                     original_worker._mark_native_turn_start_unknown_locked(error)
                                 raise
@@ -1557,20 +1658,7 @@ def _original_full_uuid_native(daemon, message: dict[str, Any]) -> dict[str, Any
                                     ])
                             original_worker.check_active_caps(
                                 daemon._cap_data_from_cache())
-                        return {
-                            "accepted": True, "workerId": worker_id,
-                            "engine": "codex", "nativeSource": source,
-                            "threadId": thread_id, "deliveryId": token,
-                            "clientUserMessageId": client_id,
-                            "route": route_kind, "targetTurnId": target_turn,
-                            "turnId": turn_id,
-                            "nativeEvidenceSha256": _digest({
-                                "source": source, "threadId": thread_id,
-                                "turnId": turn_id, "deliveryId": token,
-                                "route": route_kind, "targetTurnId": target_turn,
-                                "clientUserMessageId": client_id,
-                            }),
-                        }
+                        return answer
     else:
         raise RuntimeError("unknown native Codex effect")
 

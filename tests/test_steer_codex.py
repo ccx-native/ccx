@@ -338,9 +338,9 @@ def test_same_token_lost_ack_never_replays_or_borrows_completion(original_codex)
                   mode="steer_only", _native_submit=lose_ack)
     assert lost.value.delivery_id == token
     assert len(sent) == 1 and trace.read_text().count("RPC turn/steer") == 1
-    assert codex_delivery.read_receipt(B, token)["state"] == "submitted"
+    assert codex_delivery.read_receipt(B, token)["state"] == "accepted"
     intent = store.read_receipt(B, "codex-send", token)
-    assert intent["state"] == "submitted-unknown"
+    assert intent["state"] in ("submitted-unknown", "accepted")
     from ccx.store.store import _digest
     owned = codex_delivery.read_receipt(B, token)
     assert owned["clientUserMessageId"] is not None
@@ -350,10 +350,9 @@ def test_same_token_lost_ack_never_replays_or_borrows_completion(original_codex)
     def no_replay(*args):
         pytest.fail("same submitted original token cannot call native again")
 
-    with pytest.raises(SendIndeterminate) as again:
-        send_turn(B, "one steer maybe landed", delivery_id=token,
-                  mode="steer_only", _native_submit=no_replay)
-    assert again.value.delivery_id == token
+    again = send_turn(B, "one steer maybe landed", delivery_id=token,
+                      mode="steer_only", _native_submit=no_replay)
+    assert again["delivery"]["status"] == "accepted"
     assert trace.read_text().count("RPC turn/steer") == 1
     for changed, mode in (("changed text", "steer_only"),
                           ("one steer maybe landed", "auto")):
@@ -363,7 +362,7 @@ def test_same_token_lost_ack_never_replays_or_borrows_completion(original_codex)
     # Existing exact receipt observation is not a new model completion or
     # permission to submit once more.
     pending = reconcile_turn(B, delivery_id=token)
-    assert pending["status"] == "submitted" and pending["pending"]
+    assert pending["status"] == "accepted" and not pending["pending"]
     assert trace.read_text().count("RPC turn/steer") == 1
 
 def test_v1_auto_existing_op_and_codex_capabilities(original_codex):

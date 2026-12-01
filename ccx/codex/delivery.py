@@ -1,9 +1,8 @@
 """Durable caller-known delivery receipts for Codex turn starts.
 
-A receipt is persisted before a turn can be submitted. The daemon moves the
-receipt to submitted immediately before the irreversible native turn/start
-call, and to accepted only after a native turn id is known. A receipt observed
-in submitted is never re-submitted.
+A receipt is persisted before a turn can be submitted. Native placement or
+an exact refusal closes it; missing evidence closes it at a durable deadline.
+The native dispatch fences are never reopened by a delivery failure.
 """
 
 from __future__ import annotations
@@ -19,7 +18,8 @@ from typing import Any, Iterator
 
 from ccx.codex.provenance import new_client_message_id
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+DELIVERY_DEADLINE_MS = 30_000
 MAX_DELIVERY_ID = 128
 STATES = frozenset({"prepared", "owned", "submitted", "accepted", "rejected"})
 TERMINAL_STATES = frozenset({"accepted", "rejected"})
@@ -104,7 +104,7 @@ def receipt_lock(short: str, delivery_id: str) -> Iterator[None]:
 def _validate(value: Any, *, short: str, delivery_id: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise DeliveryReceiptError("Codex send receipt has invalid shape")
-    if value.get("schemaVersion") != SCHEMA_VERSION:
+    if value.get("schemaVersion") not in (2, SCHEMA_VERSION):
         raise DeliveryReceiptError("unsupported Codex send receipt version")
     store = _store()
     owner = _owner(store, short)
@@ -154,6 +154,15 @@ def requested_mode(entry: dict[str, Any]) -> str:
     """Old receipts predate modes and are strict new-turn deliveries."""
     value = entry.get("requestedMode")
     return value if value in MODES else "new_turn_only"
+
+
+def deadline_at_ms(entry: dict[str, Any]) -> int:
+    deadline = entry.get("deadlineAtMs")
+    if type(deadline) is int:
+        return deadline
+    # Existing v2 nonterminal receipts get the same bounded observation window,
+    # not a new attempt or a fresh deadline on each restart.
+    return (entry.get("createdAtMs") or 0) + DELIVERY_DEADLINE_MS
 
 
 def intent_spec(entry: dict[str, Any]) -> dict[str, Any]:
@@ -258,12 +267,15 @@ def prepare(
             return prior, False
         digest, byte_count = _prompt_identity(text)
         created = now_ms()
+        native = _store().record(short).get("native") or {}
         value = {
             "schemaVersion": SCHEMA_VERSION,
             "workerId": _owner(_store(), short).worker_id,
             "engine": "codex",
             "generation": _store().generation,
             "deliveryId": delivery_id,
+            "nativeSource": native.get("threadSource"),
+            "nativeThreadId": native.get("threadId"),
             "promptSha256": digest,
             "promptByteCount": byte_count,
             "requestedMode": mode,
@@ -289,6 +301,7 @@ def prepare(
             "turnRef": None,
             "ownedAtMs": None,
             "createdAtMs": created,
+            "deadlineAtMs": created + DELIVERY_DEADLINE_MS,
             "updatedAtMs": created,
             "submittedAtMs": None,
             "acceptedAtMs": None,
@@ -460,6 +473,8 @@ def mark_submitted(
         current = value.get("state")
         if current == "submitted":
             return value
+        if current in TERMINAL_STATES:
+            return value
         if current == "prepared":
             if requested_mode(value) != "new_turn_only":
                 raise DeliveryReceiptError(
@@ -521,7 +536,8 @@ def mark_retryable_refusal(
 
 
 def mark_accepted(
-    short: str, delivery_id: str, *, turn_id: str
+    short: str, delivery_id: str, *, turn_id: str,
+    evidence: str | None = None,
 ) -> dict[str, Any]:
     if not isinstance(turn_id, str) or not turn_id:
         raise DeliveryReceiptError("Accepted Codex message has no turn ID; inspect the delivery")
@@ -533,11 +549,15 @@ def mark_accepted(
             if value.get("turnId") != turn_id:
                 raise DeliveryReceiptConflict("accepted delivery turn mismatch")
             return value
+        if value.get("state") == "rejected" and value.get("rejectionCode") == "delivery-failed":
+            return value  # The deadline won the race; never resurrect a failure.
         if value.get("state") != "submitted":
             raise DeliveryReceiptError(
                 f"cannot accept Codex delivery from state={value.get('state')!r}"
             )
         actual_route = route(value) or "new_turn"
+        if actual_route == "steer" and value.get("targetTurnId") != turn_id:
+            raise DeliveryReceiptConflict("accepted delivery target-turn mismatch")
         updated = {
             **value,
             "state": "accepted",
@@ -547,6 +567,7 @@ def mark_accepted(
             "turnRef": turn_ref_for(turn_id),
             "rejectionCode": None,
             "rejectionMessage": None,
+            **({"nativeEvidenceSha256": evidence} if evidence else {}),
         }
         _write(short, delivery_id, updated)
         return updated
@@ -597,16 +618,176 @@ def mark_rejected(
     *,
     code: str,
     message: str,
+    evidence: str | None = None,
 ) -> dict[str, Any]:
     return _transition(
         short,
         delivery_id,
-        {"prepared", "submitted"},
+        {"prepared", "owned", "submitted"},
         "rejected",
         rejectedAtMs=now_ms(),
         rejectionCode=code,
         rejectionMessage=message,
+        mayHaveRun=False,
+        **({"nativeEvidenceSha256": evidence} if evidence else {}),
     )
+
+
+def bound_source(store, handle: str, receipt: dict[str, Any]) -> tuple[str, str] | None:
+    """The confirmed original thread, including the immutable v3 binding.
+
+    Unlike codex_source(), this is a read of historical evidence, not a
+    native-send authorization (a stopped worker can still have delivered).
+    """
+    native = store.record(handle).get("native") or {}
+    activation = store.native_activation(handle)
+    source, thread = activation.get("source"), native.get("threadId")
+    binding = activation.get("nativeBinding") or {}
+    if (not isinstance(source, str) or not source
+            or not isinstance(thread, str) or not thread
+            or native.get("threadSource") != source
+            or activation.get("state") != "confirmed"
+            or not isinstance(binding, dict)
+            or binding.get("threadId") != thread
+            or (receipt.get("schemaVersion") == SCHEMA_VERSION
+                and (receipt.get("nativeSource"), receipt.get("nativeThreadId"))
+                != (source, thread))):
+        return None
+    return source, thread
+
+
+def ack_digest(receipt: dict[str, Any], source: str, thread: str, *,
+               turn_id: str | None = None, code: str | None = None) -> str:
+    from ccx.store.store import _digest
+    return _digest({
+        "source": source, "threadId": thread, "deliveryId": receipt["deliveryId"],
+        "route": route(receipt), "targetTurnId": receipt.get("targetTurnId"),
+        "clientUserMessageId": receipt.get("clientUserMessageId"),
+        **({"code": code} if code is not None else {"turnId": turn_id}),
+    })
+
+
+def record_ack(store, handle: str, delivery_id: str, answer: dict) -> dict:
+    """Journal an exact request-bound ACK before replying to the caller.
+
+    The semantic receipt itself is the durable ACK journal. A lost caller
+    reply cannot strand placement; the separate dispatch fence is settled
+    by the caller or recovery, never by weakening its at-most-once guard.
+    """
+    from ccx.codex.provenance import parse_client_message_id
+    from ccx.store.store import _digest
+    from ccx.store.root import NativeEffectIndeterminate
+    with store.lease():
+        store.revalidate()
+        value = read_receipt(handle, delivery_id)
+        if not isinstance(value, dict):
+            raise NativeEffectIndeterminate("original Codex ACK receipt missing")
+        if value.get("state") == "rejected" and value.get("rejectionCode") in (
+                "delivery-failed", "delivery-not-submitted"):
+            return value  # The bounded result won; a late ACK cannot change it.
+        binding = bound_source(store, handle, value)
+        effect = store.read_receipt(handle, "codex-send", delivery_id)
+        client = value.get("clientUserMessageId")
+        chosen, target = route(value), value.get("targetTurnId")
+        if (binding is None or not isinstance(effect, dict)
+                or effect.get("action") != "send"
+                or effect.get("state") not in ("submitted-unknown", "accepted", "rejected")
+                or effect.get("intentSha256") != _digest(intent_spec(value))
+                or answer.get("workerId") != value.get("workerId")
+                or answer.get("engine") != "codex"
+                or answer.get("deliveryId") != delivery_id
+                or (answer.get("nativeSource"), answer.get("threadId")) != binding
+                or answer.get("clientUserMessageId") != client
+                or answer.get("route") != chosen
+                or answer.get("targetTurnId") != target):
+            raise NativeEffectIndeterminate("Codex ACK original source/route/client identity mismatch")
+        source, thread = binding
+        if answer.get("accepted") is False and answer.get("nativeStatus") == "rejected":
+            code = answer.get("rejectionCode")
+            if not isinstance(code, str) or not code:
+                raise NativeEffectIndeterminate("Codex ACK missing refusal code")
+            digest = ack_digest(value, source, thread, code=code)
+            if answer.get("nativeEvidenceSha256") != digest:
+                raise NativeEffectIndeterminate("Codex refusal ACK digest mismatch")
+            if effect["state"] == "accepted" or (effect["state"] == "rejected"
+                    and effect.get("nativeEvidenceSha256") != digest):
+                raise NativeEffectIndeterminate("Codex refusal conflicts with terminal native proof")
+            if value["state"] == "rejected" and value.get("rejectionCode") != code:
+                raise DeliveryReceiptConflict("Codex refusal conflicts with original receipt")
+            return mark_rejected(handle, delivery_id, code=code,
+                                 message=str(answer.get("rejectionMessage") or code), evidence=digest)
+        turn = answer.get("turnId")
+        parsed = parse_client_message_id(client)
+        if (answer.get("accepted") is not True or not isinstance(turn, str) or not turn
+                or not parsed or parsed.get("workerId") != value.get("workerId")
+                or chosen not in ROUTES
+                or parsed.get("kind") != ("steer" if chosen == "steer" else "start")
+                or (chosen == "steer" and target != turn)
+                or (chosen == "new_turn" and target is not None)):
+            raise NativeEffectIndeterminate("Codex ACK missing exact native placement")
+        digest = ack_digest(value, source, thread, turn_id=turn)
+        if (answer.get("nativeEvidenceSha256") != digest
+                or effect["state"] == "rejected"
+                or (effect["state"] == "accepted" and effect.get("nativeEvidenceSha256") != digest)):
+            raise NativeEffectIndeterminate("Codex placement ACK digest mismatch")
+        if chosen == "new_turn":
+            opener = receipt_for_turn(handle, turn)
+            if opener and opener.get("deliveryId") != delivery_id and route(opener) != "steer":
+                raise DeliveryReceiptConflict("Codex ACK turn already owned by another delivery")
+        return mark_accepted(handle, delivery_id, turn_id=turn, evidence=digest)
+
+
+def reject_preflight(short: str, delivery_id: str, *, code: str, message: str) -> dict:
+    """Record a local readiness refusal only if this token has not advanced."""
+    with receipt_lock(short, delivery_id):
+        value = read_receipt(short, delivery_id)
+        if value is None:
+            raise DeliveryReceiptError("preflight receipt missing")
+        effect = _store().read_receipt(short, "codex-send", delivery_id)
+        if value["state"] != "prepared" or (effect and effect.get("state") != "prepared"):
+            return value  # A competing same-ID caller may already be sending.
+        updated = {**value, "state": "rejected", "rejectedAtMs": now_ms(),
+                   "rejectionCode": code, "rejectionMessage": message, "mayHaveRun": False}
+        _write(short, delivery_id, updated)
+        return updated
+
+
+def fail_if_expired(short: str, delivery_id: str) -> dict[str, Any] | None:
+    """Close missing evidence, after the resolver has checked for placement.
+
+    This lock also fences the daemon's final native admission. An expired
+    operation never acquires a new provider submission fence. A submitted
+    intent is conservative uncertainty, even when no native bytes are known.
+    """
+    with receipt_lock(short, delivery_id):
+        value = read_receipt(short, delivery_id)
+        if (value is None or value["state"] in TERMINAL_STATES
+                or now_ms() < deadline_at_ms(value)):
+            return value
+        # A v2 record or unreadable global fence is not proof of no input.
+        from ccx.store.root import StorageIntegrityError
+        try:
+            effect = _store().read_receipt(short, "codex-send", delivery_id)
+        except StorageIntegrityError:
+            effect = {"state": "unknown"}
+        may_have_run = (value.get("schemaVersion") != SCHEMA_VERSION
+                        or (effect is None and value["state"] != "prepared")
+                        or (effect is not None and effect.get("state") != "prepared"))
+        updated = {
+            **value,
+            "state": "rejected",
+            "rejectedAtMs": now_ms(),
+            "mayHaveRun": may_have_run,
+            "rejectionCode": "delivery-failed" if may_have_run else "delivery-not-submitted",
+            "rejectionMessage": (
+                "Codex delivery deadline expired without placement evidence; message may have run"
+                if may_have_run else "Codex delivery deadline expired before submission"
+            ),
+            "ownedAtMs": (value.get("ownedAtMs") or value.get("createdAtMs")
+                          if may_have_run else value.get("ownedAtMs")),
+        }
+        _write(short, delivery_id, updated)
+        return updated
 
 
 def _receipt_rows(short: str, *, strict: bool) -> Iterator[dict[str, Any]]:
@@ -725,6 +906,7 @@ def public_receipt(value: dict[str, Any] | None) -> dict[str, Any] | None:
         "rejected_at_ms": value.get("rejectedAtMs"),
         "rejection_code": value.get("rejectionCode"),
         "rejection_message": value.get("rejectionMessage"),
+        "may_have_run": bool(value.get("mayHaveRun")),
         "last_refusal": (
             {
                 "code": value.get("lastRefusalCode"),
