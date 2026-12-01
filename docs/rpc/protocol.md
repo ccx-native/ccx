@@ -46,6 +46,7 @@ Save the mutation's id and parameters before writing to stdin. The outer
 |---|---|---|
 | `worker.create`, `worker.fork` | Optional `worker_id`, a lowercase UUIDv4 | Repeat with the same id and parameters. Supply an id if you need reliable recovery. |
 | `turn.send` | Required `delivery_id` and send parameters | Call `turn.reconcile` with that id; follow its `recommended_action`. |
+| `turn.deliver` | Required `delivery_id` | Reissue the exact original operation until its terminal result is available. |
 | `input.answer`, `input.decide`, `input.respond` | Required `response_id`, input `request_id` and answer | Repeat the same operation with the same ids and content. |
 | `turn.cancel` | Required `cancellation_id` and `turn_ref` | Repeat with the same id and turn reference. |
 | `worker.compact` | Required `operation_id` | Read `worker.compact.status` with that id. |
@@ -53,6 +54,11 @@ Save the mutation's id and parameters before writing to stdin. The outer
 
 Reusing an id with conflicting parameters is refused. A new id means a new
 action. Do not generate a new delivery id just because a send timed out.
+
+For `turn.deliver`, a lost response or caller deadline means reattach by
+reissuing the same operation and original delivery ID/specification. Only
+`delivered` or `failed` in a successful response closes that operation; no
+client-side native retry or model-turn settlement wait is required.
 
 For sends, a lost response, `incomplete`, or uncertain delivery data calls for
 reconciliation. `recommended_action: "wait"` means wait or reconcile again;

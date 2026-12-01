@@ -12,7 +12,7 @@ outer `timeout_ms`, not a timeout inside `params`.
 
 | Operation | Parameters | Result |
 |---|---|---|
-| `system.info` | None | `protocol_version`, `ccx_version`. |
+| `system.info` | `include_features` | `protocol_version`, `ccx_version`; opt-in `features`. |
 | `worker.create` | **`engine`**, **`cwd`**, `worker_id`, `name`, `model`, `effort`, `permissions`, `idle_timeout`, `sandbox`, `approval_policy` | `worker` (handle), `worker_view` (status), `created`, `reconciled`. |
 | `worker.fork` | **`target`**, `worker_id`, `name`, `model`, `effort` | `worker`, `worker_view`, `created`, `reconciled`. |
 | `worker.inspect` | **`target`** | `worker`, `worker_view` (recorded status) and `transcript_locator`. |
@@ -39,6 +39,7 @@ See [workers and turns](workers.md) for live versus recorded state.
 | Operation | Parameters | Result |
 |---|---|---|
 | `turn.send` | **`target`**, **`text`**, **`delivery_id`**, `mode`, `literal_text`, `notify_parent`, `caller_metadata` | `delivery` and optional `notification`. |
+| `turn.deliver` | **`target`**, **`text`**, **`delivery_id`**, `mode`, `literal_text`, `notify_parent`, `caller_metadata` | Terminal `delivery` result; waits for placement, not completion. |
 | `turn.reconcile` | **`target`**, `delivery_id`, `turn_id`, `hold_while_pending` | `delivery`; sends no message. Supply exactly one delivery or turn id. |
 | `turn.cancel` | **`target`**, **`cancellation_id`**, **`turn_ref`** | `cancellation` with status and recommended action. |
 | `input.answer` | **`target`**, **`request_id`**, **`response_id`**, **`answers`**, `notify_parent` | `input` and optional `notification`. Claude questions only. |
@@ -55,6 +56,37 @@ line breaks, as Claude Code itself would keep it.
 `delivery_id`; `turn_id` lookup is Codex-only. Use the saved delivery id for
 recovery on either engine. Input's `params.request_id` identifies the pending
 input, separately from the outer RPC request id.
+
+### Terminal delivery
+
+`turn.deliver` accepts `new_turn_only` (default), `steer_only`, or `auto` on
+both engines. A successful response contains a canonical worker handle and a
+`delivery` with exactly one terminal status:
+
+- `delivered`: `delivery_id`, `placement` (`new_turn` or `current_turn`),
+  and `turn_ref`. The native input was placed; the turn need not be complete.
+- `failed`: `delivery_id`, `code`, `reason`, and `may_have_run`. CCX stopped
+  trying; failure after possible native submission is not proof of non-arrival.
+
+Both results release the operation's input ownership. The same delivery ID and
+specification reattach to that operation, not a second message. If the RPC
+times out or disconnects, reissue `turn.deliver` with that ID and the original
+parameters. A caller timeout is not a terminal failure. Use a longer caller
+budget for long-running queued steers (the engine's own deadline is bounded).
+Claude permits at most two physical attempts, and Codex never blindly resends
+an ambiguous native submission.
+
+`turn.send` and `turn.reconcile` retain the V2 receipt vocabulary. An attempted
+but unconfirmed terminal failure projects as `rejected` with
+`rejection_code: "delivery-failed"`, retained ownership timestamp,
+`may_have_run: true`, `pending: false`, and `recommended_action: "none"`.
+This compatibility projection closes the legacy input slot; it must not be
+treated as a provider's proof of non-delivery.
+
+To discover the additive operation, call `system.info` with
+`include_features: true` and check for `"turn.deliver"` in `features`. Older
+binaries may refuse that parameter. The default `system.info` shape is
+unchanged.
 
 See [retry identities](protocol.md#retry-identities) and
 [answering input](input.md) for safe recovery and payload examples.

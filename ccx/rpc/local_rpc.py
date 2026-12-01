@@ -60,7 +60,7 @@ DEFAULT_TIMEOUT_S = 90.0
 CANCEL_OP = "request.cancel"
 
 _ALLOWED_PARAMS: dict[str, frozenset[str]] = {
-    "system.info": frozenset(),
+    "system.info": frozenset({"include_features"}),
     "worker.create": frozenset({
         "worker_id",
         "name",
@@ -89,6 +89,10 @@ _ALLOWED_PARAMS: dict[str, frozenset[str]] = {
         "literal_text",
         "notify_parent",
         "caller_metadata",
+    }),
+    "turn.deliver": frozenset({
+        "target", "text", "delivery_id", "mode", "literal_text",
+        "notify_parent", "caller_metadata",
     }),
     "turn.reconcile": frozenset({
         "target", "delivery_id", "turn_id", "hold_while_pending"
@@ -454,6 +458,11 @@ def _rpc_result(op: str, result: dict, store, params: dict) -> dict:
             out["evidence"] = {key: value for key, value in out["evidence"].items()
                                if key != "compact_turn_id"}
         return out
+
+    if op == "turn.deliver":
+        # The canonical operation deliberately does not inherit legacy
+        # acceptance/settlement vocabulary.
+        return {**source, "worker": handle}
 
     if op in {"turn.send", "turn.reconcile"}:
         receipt = dict(source.get("delivery") or {})
@@ -826,6 +835,22 @@ def _op_turn_send(
     )
 
 
+def _op_turn_deliver(params: dict[str, Any], timeout: float, *,
+                     expected_generation: str | None = None) -> dict[str, Any]:
+    from ccx.ops.deliver import deliver_turn
+    mode = _optional_text(params, "mode", "new_turn_only", allow_null=False)
+    if mode not in {"new_turn_only", "auto", "steer_only"}:
+        raise InvalidRequest("turn.deliver mode must be new_turn_only, auto or steer_only")
+    return deliver_turn(
+        _required_text(params, "target"), _required_text(params, "text"),
+        delivery_id=_required_text(params, "delivery_id"), mode=mode,
+        literal_text=_optional_bool(params, "literal_text", False),
+        notify_parent=_optional_bool(params, "notify_parent", False),
+        caller_metadata=_optional_object(params, "caller_metadata"),
+        timeout=timeout, expected_generation=expected_generation,
+    )
+
+
 def _op_turn_reconcile(
     params: dict[str, Any], timeout: float
 ) -> dict[str, Any]:
@@ -1171,6 +1196,9 @@ def _error_from_exception(
             request_id, "provider_protocol_error", str(error), details=details
         )
     if isinstance(error, (OperationTimeout, TurnIncomplete)):
+        if operation == "turn.deliver" and getattr(error, "delivery_id", None):
+            details.update(delivery_id=error.delivery_id,
+                           recommended_action="reattach_same_id")
         return _error(request_id, "timeout", str(error), details=details)
     if isinstance(error, WorkerApiError):
         details["api_error"] = _api_error_details(error)
@@ -1351,7 +1379,7 @@ FULL_UUID_OBSERVATIONAL_OPS = frozenset({
 FULL_UUID_PREPARATION_OPS = frozenset({"worker.create", "worker.fork"})
 # Reused handlers for the full-UUID native/receipt operations.
 FULL_UUID_NATIVE_OPS = frozenset({
-    "turn.send", "turn.reconcile", "turn.cancel", "worker.report", "worker.kill",
+    "turn.send", "turn.deliver", "turn.reconcile", "turn.cancel", "worker.report", "worker.kill",
     "worker.compact", "input.answer", "input.decide", "input.respond",
 })
 
@@ -1405,7 +1433,10 @@ def _full_uuid_pure_reply(request: Any) -> dict[str, Any] | None:
             _required_text(params, "response_id")
         _timeout_seconds(request, DEFAULT_TIMEOUT_S)
         if op == "system.info":
-            return _success(request_id, {"protocol_version": 2, "ccx_version": ccx_version()})
+            info = {"protocol_version": 2, "ccx_version": ccx_version()}
+            if _optional_bool(params, "include_features", False):
+                info["features"] = ["turn.deliver"]
+            return _success(request_id, info)
         return None
     except InvalidRequest as error:
         return _error(request_id, "invalid_request", str(error))
@@ -1509,6 +1540,11 @@ def dispatch_full_uuid(request: Any, store, *, deadline: float | None = None) ->
             budget = _timeout_seconds(request, DEFAULT_TIMEOUT_S)
             if op == "worker.compact":
                 result = _op_worker_compact(params, budget, store=store)
+            elif op == "turn.deliver":
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise OperationTimeout("delivery request deadline elapsed before admission")
+                result = _op_turn_deliver(params, remaining, expected_generation=store.generation)
             else:
                 result = original_handlers[op](params, budget)
         elif op == "worker.compact.status":

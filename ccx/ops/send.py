@@ -28,6 +28,7 @@ def send_turn(
     expected_generation: str | None = None,
     _native_submit: Callable | None = None,
     _observe_settlement: Callable | None = None,
+    _require_simple_delivery: bool = False,
 ) -> dict[str, Any]:
     """Actual Claude semantic send with full-ID native fence.
 
@@ -261,9 +262,10 @@ def send_turn(
                     "Claude worker connection could not be verified for this session; "
                     "check its status; no delivery receipt written"
                 )
-            if reattach_admission and "simple_delivery" not in (response.get("features") or []):
-                raise NativeEffectIndeterminate(
-                    "original Claude host must support simple delivery before same-ID admission reattachment"
+            if (reattach_admission or _require_simple_delivery) and "simple_delivery" not in (response.get("features") or []):
+                raise SessionUnavailable(
+                    "Claude host lacks bounded delivery support; restart the worker "
+                    "before sending; no new native input sent", short=worker_id[:8],
                 )
             if literal_text and "literal_text" not in (response.get("features") or []):
                 raise SessionUnavailable(
