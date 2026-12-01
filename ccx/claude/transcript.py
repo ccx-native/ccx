@@ -471,7 +471,8 @@ def prompt_mismatch_event(delivery_id: str, expected: str, actual: str | None) -
 
 
 _DELIVERY_COMMAND_RE = re.compile(
-    r"\s*<command-name>(/[^<>\s]+)</command-name>\s*"
+    r"\s*(?:<command-message>[^<>]*</command-message>\s*)?"
+    r"<command-name>(/[^<>\s]+)</command-name>\s*"
     r"(?:<command-message>[^<>]*</command-message>\s*)?"
     r"(?:<command-args>(.*?)</command-args>\s*)?",
     re.DOTALL,
@@ -521,8 +522,15 @@ def _delivery_match(text: str, actual: str, *, image_count: int | None,
     expected = normalize_semantic_prompt_text(text).strip()
     actual = normalize_semantic_prompt_text(actual).strip()
     command = _DELIVERY_COMMAND_RE.fullmatch(actual)
-    if command and expected.startswith("/"):
+    if command:
+        # Slash commands have their own structured equality, never a mixed
+        # row exception. Accept either order of the native message/name tags.
+        if actual.count("<command-message>") > 1:
+            return None
         actual = command[1] + (" " + command[2].strip() if command[2] else "")
+        return "exact" if (expected.startswith("/") and not native_images
+                           and not native_image_ids and not image_count
+                           and prompt_match_key(expected) == prompt_match_key(actual)) else None
     if image_count is None:
         if prompt_matches(expected, actual):
             return "exact"
@@ -548,19 +556,12 @@ def _delivery_match(text: str, actual: str, *, image_count: int | None,
         if expected and (expected == actual or (key and key == prompt_match_key(actual))):
             return "exact"
 
-    # No partial or sampled match. The complete normalized long input must
-    # occur in one native entry after its send boundary. No human-input
-    # ownership tracking is needed for the long-prompt exception.
+    # Full normalized containment in a single native row, with the replay-
+    # verified minimum length. Short prompts always require equality.
     if allow_mixed and image_count in (None, 0) and not native_images:
         key = prompt_match_key(expected)
-        if sum(any(ch.isalnum() for ch in word) for word in key.split()) >= 12:
-            # Do not let containment turn a changed boundary word or number
-            # (e.g. 17 vs 170) into a positive match.
-            pattern = (r"(?<!\w)" if key[0].isalnum() else "") + re.escape(key)
-            if key[-1].isalnum():
-                pattern += r"(?!\w)"
-            if re.search(pattern, prompt_match_key(actual)):
-                return "mixed"
+        if len(key) >= 200 and key in prompt_match_key(actual):
+            return "mixed"
     return None
 
 

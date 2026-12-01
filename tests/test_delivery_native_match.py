@@ -64,15 +64,28 @@ def test_numbers_punctuation_and_order_are_preserved(tmp_path, other):
     assert [r["uuid"] for r in evidence(p, "Ship 17 items, then stop.")] == ["match"]
 
 
-def test_native_command_wrapper_not_output_or_prefix(tmp_path):
+@pytest.mark.parametrize("message_first", [False, True])
+def test_native_command_wrapper_not_output_or_prefix(tmp_path, message_first):
     p = tmp_path / "session.jsonl"
-    wrapper = ("<command-name>/foo</command-name>\n"
-               "<command-message>foo</command-message>\n"
-               "<command-args>17, things</command-args>")
+    name = "<command-name>/foo</command-name>"
+    message = "<command-message>foo</command-message>"
+    wrapper = "\n".join([message, name] if message_first else [name, message])
+    wrapper += "\n<command-args>17, things</command-args>"
     write(p, row(wrapper + " other input"), row("<local-command-stdout>/foo 17, things</local-command-stdout>"),
           row(wrapper, uuid="command"))
     assert [r["uuid"] for r in evidence(p, "/foo 17, things")] == ["command"]
     assert not evidence(p, "/foo 18, things")
+    assert not evidence(p, "/foo 17; things")
+    assert not evidence(p, "/bar 17, things")
+
+
+def test_long_structured_command_requires_whole_equality(tmp_path):
+    p = tmp_path / "session.jsonl"
+    args = "send " + "a" * 200
+    wrapper = "<command-message>foo</command-message><command-name>/foo</command-name>"
+    write(p, row(wrapper + "<command-args>" + args + " more</command-args>"),
+          row(wrapper + "<command-args>" + args + "</command-args>", uuid="exact"))
+    assert [(r["uuid"], r["match"]) for r in evidence(p, "/foo " + args)] == [("exact", "exact")]
 
 
 def test_native_image_count_and_literal_text_are_distinct(tmp_path):
@@ -107,27 +120,19 @@ def test_meta_tool_result_interruption_and_background_rows_are_not_placement(tmp
     assert not evidence(p, task)
 
 
-def test_mixed_row_requires_twelve_words_and_whole_prompt(tmp_path):
+def test_mixed_row_requires_two_hundred_normalized_characters(tmp_path):
     p = tmp_path / "session.jsonl"
-    sent = "one two three four five six seven eight nine ten eleven twelve"
-    write(p, row("old text " + sent, uuid="mixed"),
-          row(sent + " " + sent, uuid="doubled"),
-          row("old text " + sent.replace("twelve", "thirteen"), uuid="wrong"),
+    sent = "x" * 193 + " end 17"
+    assert len(sent) == 200
+    write(p, row("old text" + sent, uuid="mixed"),
+          row(sent + sent, uuid="doubled"),
+          row("old text " + sent.replace("17", "18"), uuid="wrong"),
           queue("old text " + sent, "enqueue"))
     assert not evidence(p, sent, allow_mixed=False)
-    assert not evidence(p, "one two three four five six seven eight nine ten eleven",
-                        allow_mixed=True)
-    found = evidence(p, sent, allow_mixed=True)
+    assert not evidence(p, sent[1:])  # 199 chars, strict equality only
+    found = evidence(p, sent.replace(" end", "  \n\tend"))
     assert [(r["uuid"], r["match"]) for r in found] == [
         ("mixed", "mixed"), ("doubled", "mixed")]
-
-
-def test_mixed_row_does_not_match_an_extended_boundary_word_or_number(tmp_path):
-    p = tmp_path / "session.jsonl"
-    sent = "one two three four five six seven eight nine ten eleven 17"
-    write(p, row("old " + sent + "0"), row("someone" + sent[3:]),
-          row("old " + sent + " more", uuid="mixed"))
-    assert [r["uuid"] for r in evidence(p, sent, allow_mixed=True)] == ["mixed"]
 
 
 def test_native_images_without_text_placeholders_are_still_structured(tmp_path):
