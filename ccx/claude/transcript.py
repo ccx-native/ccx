@@ -275,6 +275,8 @@ def steer_evidence_events(
         before_offset=before_offset, image_count=None,
         allow_mixed=False, stats=stats,
     ):
+        if event["match"] == "queue-hint":
+            continue
         yield {"kind": event["kind"], "rank": ranks[event["kind"]],
                "offset": event["offset"], "uuid": event["uuid"]}
 
@@ -505,6 +507,8 @@ def native_delivery_events(
     Enqueue/dequeue/remove are queue hints, not placement. Only started
     (ordinary user) and consumed (queued-command attachment) are proof. The
     caller checks the source identity and claims each offset/UUID once.
+    Claude's textless dequeue is an unattributed queue hint, not a match
+    to this delivery and never placement evidence.
     """
     for evt in _iter_transcript(
         transcript_path, stats=stats, after_offset=after_offset,
@@ -533,16 +537,22 @@ def native_delivery_events(
             kind = "consumed" if _has_queued_command_marker(evt) else "started"
         else:
             continue
-        body = _delivery_body(content)
-        if body is None:
-            continue
-        ids = evt.get("imagePasteIds")
-        match = _delivery_match(
-            text, body[0], image_count=image_count, native_images=body[1],
-            native_image_ids=ids if isinstance(ids, list) else None,
-            queued=kind != "started",
-            allow_mixed=allow_mixed and kind in {"started", "consumed"},
-        )
+        if kind == "dequeued" and content in (None, ""):
+            # Native dequeue rows normally have no prompt body. This can
+            # retire an old enqueue hint once the target has settled, but
+            # cannot establish where (or whether) the prompt was placed.
+            match = "queue-hint"
+        else:
+            body = _delivery_body(content)
+            if body is None:
+                continue
+            ids = evt.get("imagePasteIds")
+            match = _delivery_match(
+                text, body[0], image_count=image_count, native_images=body[1],
+                native_image_ids=ids if isinstance(ids, list) else None,
+                queued=kind != "started",
+                allow_mixed=allow_mixed and kind in {"started", "consumed"},
+            )
         if match:
             yield {
                 "kind": kind, "match": match,

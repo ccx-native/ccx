@@ -301,7 +301,7 @@ while True:
                 if action == "next_turn":
                     hook("Stop", {"last_assistant_message": "Only turn R completed"})
                     native_row({"type": "queue-operation", "operation": "dequeue",
-                                "content": text, "uuid": f"dequeue-{steer_index}"})
+                                "uuid": f"dequeue-{steer_index}"})
                     native_row({"type": "user", "uuid": f"successor-{steer_index}",
                                 "message": {"content": text}})
                     # Let transcript reconciliation beat the successor UPS.

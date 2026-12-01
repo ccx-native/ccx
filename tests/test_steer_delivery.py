@@ -182,3 +182,28 @@ def test_failed_operation_cannot_be_reopened_by_late_evidence(
                             turn_ref="late-ref") == result
     assert cd.public_receipt(result)["status"] == "rejected"
     assert cd.public_receipt(result)["may_have_run"]
+
+
+def test_bare_dequeue_is_a_hint_and_newer_enqueue_remains_pending(tmp_path):
+    from ccx.claude import delivery as cd
+
+    path = _transcript(tmp_path, [])
+    st = path.stat()
+    fence = {"sessionId": "session", "transcript": str(path),
+             "device": st.st_dev, "inode": st.st_ino, "offset": 0,
+             "hostEpoch": "epoch-1", "matchText": "queued input",
+             "imageCount": 0, "targetTurnRef": "original"}
+    receipt = {"attemptFences": [fence]}
+    def scan():
+        return cd.scan_placement(receipt, str(path), "session", set())
+
+    bare = {"type": "queue-operation", "operation": "dequeue"}
+    _append(path, [bare, {**_enqueue("queued input"), "promptId": "ours"}])
+    assert scan() == (None, True)
+    # An explicit different native identity cannot retire our queue hint.
+    _append(path, [{**bare, "promptId": "different"}])
+    assert scan() == (None, True)
+    _append(path, [bare])
+    assert scan() == (None, False)
+    _append(path, [_enqueue("queued input")])
+    assert scan() == (None, True)

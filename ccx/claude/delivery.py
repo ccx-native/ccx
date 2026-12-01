@@ -575,6 +575,7 @@ def scan_placement(receipt: dict, transcript: str, session_id: str,
     """
     from ccx.claude.transcript import PinnedNativeSource, native_delivery_events
     queued = False
+    queued_prompt_id = None
     placement = None
     try:
         with open(transcript, "rb") as stream:
@@ -600,8 +601,16 @@ def scan_placement(receipt: dict, transcript: str, session_id: str,
                         # editor. A replacement host still scans old placement
                         # before spending the remaining attempt.
                         queued = host_epoch is None or fence.get("hostEpoch") == host_epoch
+                        queued_prompt_id = event.get("prompt_id") if queued else None
                     elif kind in {"removed", "dequeued"}:
+                        # If native identity identifies a different queued
+                        # item, keep our hint. Otherwise a bare dequeue
+                        # retires the earlier enqueue hint, not the delivery.
+                        if (queued_prompt_id and event.get("prompt_id")
+                                and queued_prompt_id != event["prompt_id"]):
+                            continue
                         queued = False
+                        queued_prompt_id = None
                     elif kind == "started" or (kind == "consumed" and fence.get("targetTurnRef")):
                         # Keep the earliest unclaimed native row. When both
                         # attempts match that same row, its most recent

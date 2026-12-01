@@ -2515,7 +2515,12 @@ def _run_host(args):
         if not slot["attempts"] and steer and slot["phase"] == "steer_boundary":
             semantic_stage(slot, target=active)
             return
-        if not idle or slot.get("native_queued"):
+        # A textless dequeue only removes a queue hint. An attempted
+        # steer can retry after its target settles and the surface stays
+        # safely idle, never just because a dequeue was journaled.
+        if (not idle or slot.get("native_queued")
+                or (slot["route"] == "steer" and slot["attempts"]
+                    and not slot.get("target_settled"))):
             for key in ("idle_since", "clear_unstuck_at", "clear_at"):
                 slot.pop(key, None)
             return

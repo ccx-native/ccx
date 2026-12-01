@@ -30,7 +30,7 @@ def test_only_post_fence_complete_rows_and_consumption_are_placement(tmp_path):
     actual = "one    two"
     write(p, row(actual, uuid="old"))
     fence = p.stat().st_size
-    write(p, queue(actual, "enqueue"), queue(actual, "dequeue"))
+    write(p, queue(actual, "enqueue"), {"type": "queue-operation", "operation": "dequeue"})
     attachment = {"type": "attachment", "uuid": "consumed",
                   "attachment": {"type": "queued_command", "prompt": actual}}
     with p.open("ab") as out:
@@ -41,6 +41,7 @@ def test_only_post_fence_complete_rows_and_consumption_are_placement(tmp_path):
         out.write(b"\n")
     found = evidence(p, sent, after_offset=fence)
     assert [r["kind"] for r in found] == ["enqueued", "dequeued", "consumed"]
+    assert found[1]["match"] == "queue-hint"
     assert found[-1]["uuid"] == "consumed"
     assert found[-1]["offset"] == p.stat().st_size
 

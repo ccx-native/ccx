@@ -65,7 +65,7 @@ def make_slot(text="", *, route="new_turn", attempts=0):
             "maybe_written": bool(attempts), "deadline_at_ms": 1_300_000}
 
 
-def host_env(fake):
+def host_env(fake, *, native_reconcile=False):
     """Load real host closures with a deterministic clock and receipt writer."""
     tree = ast.parse(Path(H.__file__).read_text())
     runner = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_run_host")
@@ -73,6 +73,8 @@ def host_env(fake):
              "semantic_delivery_pump", "semantic_user_prompt", "semantic_target_completed",
              "semantic_foreign_turn_start", "semantic_cancel_pending", "reclaim_missed_turn",
              "handle_client_msg", "current_semantic_slot"}
+    if native_reconcile:
+        names.add("reconcile_semantic_delivery")
     bodies = [n for n in runner.body if isinstance(n, ast.FunctionDef) and n.name in names]
     assert len(bodies) == len(names)
     events, failures, charges = [], [], []
@@ -400,3 +402,94 @@ def test_busy_queued_and_gated_delivery_never_resends_and_deadline_releases(monk
     tick(env, fake)
     assert failures[0]["maybeWritten"] and fake.state["semantic_delivery"] is None
     assert not fake.writes
+
+
+@pytest.mark.parametrize("delayed_consumed", [False, True])
+def test_bare_dequeue_allows_retry_only_after_target_stop_and_safe_idle(
+        monkeypatch, tmp_path, delayed_consumed):
+    """Run the actual reconcile + pump against native-shaped JSONL rows.
+
+    Dequeue alone is not delivery proof. The old target must settle, gates
+    must clear, and eligible idle time must pass. A consumed row appearing
+    even after the checked clear still wins over the remaining paste.
+    """
+    fake = FakePTY(monkeypatch)
+    env, slot, events, failures, charges = host_env(fake, native_reconcile=True)
+    text = "the original queued message"
+    slot.update(make_slot(text, route="steer", attempts=1))
+    fake.state.update(current=H.S.BUSY, active_turn_ref="target", turns=1)
+    path = tmp_path / "session.jsonl"
+    path.touch()
+    st = path.stat()
+    receipt = {"state": "owned", "route": "steer", "attempts": 1,
+               "attemptFences": [{"sessionId": "native-session",
+                                  "transcript": str(path),
+                                  "device": st.st_dev, "inode": st.st_ino,
+                                  "offset": 0, "hostEpoch": "host-epoch",
+                                  "targetTurnRef": "target",
+                                  "matchText": text, "imageCount": 0}]}
+    accepted = []
+    def append(row):
+        with path.open("a") as out:
+            out.write(json.dumps(row) + "\n")
+
+    def accept(_worker, _token, **kwargs):
+        accepted.append(kwargs)
+        return {**receipt, "state": "accepted", "evidence": kwargs["evidence"]}
+
+    charge = env["mark_semantic_attempt"]
+    def persist_attempt(*args, **kwargs):
+        result = charge(*args, **kwargs)
+        receipt["attemptFences"].append(kwargs["boundary"])
+        receipt["attempts"] = result["attempts"]
+        return result
+
+    env.update(rec={"transcript": str(path)}, semantic_claimed=set(),
+               read_semantic_receipt=lambda *_: receipt,
+               mark_semantic_accepted=accept,
+               mark_semantic_attempt=persist_attempt)
+    append({"type": "queue-operation", "operation": "enqueue", "content": text})
+    tick(env, fake)
+    assert slot["native_queued"]
+    append({"type": "queue-operation", "operation": "dequeue"})
+    tick(env, fake, seconds=H.SEND_FIRST_ACK_S + 1, count=2)
+    assert not slot["native_queued"]
+    assert not fake.writes and not accepted and not charges
+
+    # An idle-looking state alone is not a confirmed target end.
+    fake.state.update(current=H.S.IDLE, active_turn_ref=None)
+    tick(env, fake, seconds=H.SEND_FIRST_ACK_S + 1, count=2)
+    assert not fake.writes and not charges
+    # This is the lifecycle transition the real Stop/finalizer calls.
+    env["semantic_target_completed"]("target")
+    fake.state["pending_permission"] = {"id": "gate"}
+    tick(env, fake, seconds=H.SEND_FIRST_ACK_S + 1, count=2)
+    assert not fake.writes and "idle_since" not in slot
+    fake.state.pop("pending_permission")
+
+    idle_since = fake.now
+    tick(env, fake, seconds=H.SEND_FIRST_ACK_S - 1)
+    tick(env, fake, seconds=.5)
+    assert not fake.writes and not accepted and not charges
+    until(env, fake, lambda: "clear_at" in slot)
+    assert fake.writes[0][0] >= idle_since + H.SEND_FIRST_ACK_S
+    assert [data for _, data in fake.writes] == [P.unstick_bytes(), P.clear_input_bytes()]
+    if delayed_consumed:
+        append({"type": "attachment", "uuid": "late-consumed",
+                "attachment": {"type": "queued_command", "prompt": text}})
+        tick(env, fake)
+        assert len(accepted) == 1
+        assert accepted[0]["placement"] == "current_turn"
+        assert accepted[0]["turn_ref"] == "target"
+        assert accepted[0]["evidence_uuid"] == "late-consumed"
+        assert fake.state["semantic_delivery"] is None
+        assert not charges and len(fake.writes) == 2
+    else:
+        until(env, fake, lambda: slot["phase"] == "staged")
+        tick(env, fake)
+        assert len(charges) == 1 and slot["attempts"] == 2
+        assert charges[0]["targetTurnRef"] is None
+        assert fake.writes[-1][1] == b"\r"
+        assert not accepted
+    assert not failures
+    assert not [event for event in events if event["type"] == "semantic_receipt_error"]
