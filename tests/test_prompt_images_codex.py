@@ -50,6 +50,7 @@ def test_native_input_items_and_confirmation_id(short_root, tmp_path, monkeypatc
     if mode == 'new_turn_only':
         receipt = D.mark_submitted(B, token)
     native_calls = []
+    scheduled = []
 
     def request(method, params, **kwargs):
         native_calls.append((method, params))
@@ -58,7 +59,7 @@ def test_native_input_items_and_confirmation_id(short_root, tmp_path, monkeypatc
     worker = SimpleNamespace(
         killed=threading.Event(), kill_intent=threading.Event(),
         lock=threading.RLock(), operation_lock=threading.RLock(),
-        loaded=True, teardown_claimed=False, launch=None,
+        worker_id=B, loaded=True, teardown_claimed=False, launch=None,
         record={'lifecycle': {'state': 'idle' if route == 'new_turn' else 'busy',
                               'activeTurnId': None if route == 'new_turn' else 'fixture-running-turn'}},
         _save=lambda: None, _native_turn_start_marker=lambda **kw: kw,
@@ -68,7 +69,8 @@ def test_native_input_items_and_confirmation_id(short_root, tmp_path, monkeypatc
     daemon = SimpleNamespace(
         _uuid_store=store, _adopt_original_native_worker=lambda _: worker,
         client=SimpleNamespace(request=request), ready=ready,
-        _still_registered=lambda _: True, instance_id='fixture-daemon')
+        _still_registered=lambda _: True, instance_id='fixture-daemon',
+        track_delivery=lambda *args: scheduled.append(args))
     message = {
         'op': 'native-send', 'workerId': B, 'threadId': thread_id,
         'deliveryId': token, 'text': text,
@@ -77,6 +79,13 @@ def test_native_input_items_and_confirmation_id(short_root, tmp_path, monkeypatc
     answer = store.dispatch_native_intent_once(
         intent, bounded_submit=lambda _: _original_full_uuid_native(daemon, message))
     assert answer['accepted']
+    durable = D.read_receipt(B, token)
+    assert durable['state'] == 'accepted'
+    assert durable['turnId'] == answer['turnId']
+    assert len(scheduled) == 2
+    assert scheduled[0] == (B, token, durable['deadlineAtMs'])
+    assert scheduled[1][:2] == (B, token)
+    assert scheduled[1][2] <= scheduled[0][2]
     assert len(native_calls) == 1
     method, params = native_calls[0]
     assert method == ('turn/start' if route == 'new_turn' else 'turn/steer')

@@ -1,5 +1,4 @@
 """Regression coverage with inert workers and mocked provider boundaries."""
-import ccx.codex.daemon.native as daemon_native
 import ccx.store.root as store_root
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -31,136 +30,113 @@ def test_retire_unresolved_start_keeps_durable_field(short_root, tmp_path, monke
     assert record['lifecycle']['state'] == 'crashed'
 
 
-@pytest.mark.parametrize('answered', [True, False])
-def test_turn_start_refusal_restores_state_only_when_answered(tmp_path, monkeypatch, answered):
-    import hashlib
-    import os
+def _native_send_fixture(short_root, monkeypatch, *, mode, prompt, cap=None):
+    """Real disposable store and receipts; mock only app-server and worker I/O."""
     import threading
-    from contextlib import nullcontext
-    from ccx.codex import delivery as codex_delivery
-    from ccx.codex import provenance as codex_provenance
+    from ccx import constants
+    from ccx.codex import delivery
     from ccx.codex.daemon.daemon import CodexDaemon
     from ccx.codex.daemon.worker import Worker
-    from ccx.codex.protocol import ProtocolError, ProtocolTransportError
     from ccx.store.store import _digest
-    from ccx.store.identity import WorkerOwner
-    prompt = 'original prompt'
-    receipt = {'state': 'submitted', 'mode': 'new_turn_only', 'route': 'new_turn',
-               'clientUserMessageId': 'client-id', 'promptSha256': hashlib.sha256(prompt.encode()).hexdigest()}
-    monkeypatch.setattr(codex_delivery, 'read_receipt', lambda *a: receipt)
-    monkeypatch.setattr(codex_delivery, 'requested_mode', lambda _: 'new_turn_only')
-    monkeypatch.setattr(codex_delivery, 'intent_spec', lambda _: {})
-    monkeypatch.setattr(codex_provenance, 'parse_client_message_id',
-                        lambda _: {'workerId': A, 'kind': 'start'})
-    from ccx.codex.daemon import daemon as codexd
-    monkeypatch.setattr(daemon_native, 'send_receipt_route', lambda _: 'new_turn')
-    record = {'native': {'threadId': 'thread', 'threadSource': 'source'},
-              'lifecycle': {'state': 'idle', 'since': 123, 'activeTurnId': None}}
-    daemon = CodexDaemon()
-    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
-    store = SimpleNamespace(
-        generation='generation', revalidate=lambda: None,
-        resolve=lambda _: WorkerOwner(A, 'codex'), record=lambda _: record,
-        codex_source=lambda _: 'source', authorize_native_action=lambda *a: None,
-        read_receipt=lambda *a: {'state': 'submitted-unknown', 'action': 'send',
-            'workerId': A, 'generation': 'generation', 'intentSha256': _digest({})},
-        lease=lambda: nullcontext(), _gen=lambda *a, **k: nullcontext(directory))
+    from test_generation_store import add_worker
+
+    monkeypatch.setattr(constants, "CCX_ROOT", short_root)
+    store = add_worker(short_root, A, "codex", confirmed=True)
+    receipt, _ = delivery.prepare(A, "original", prompt, mode=mode, cap=cap)
+    intent = store.begin_native_intent(
+        A, family="codex-send", action="send", operation_id="original",
+        intent_sha256=_digest(delivery.intent_spec(receipt)))
+    if mode == "new_turn_only":
+        receipt = delivery.mark_submitted(A, "original")
+    record = store.record(A)
+    lifecycle = {"state": "busy" if mode == "steer_only" else "idle",
+                 "since": 123,
+                 "activeTurnId": "turn-1" if mode == "steer_only" else None}
+    record["lifecycle"] = dict(lifecycle)
     worker = SimpleNamespace(
-        record=record, loaded=True, killed=threading.Event(), kill_intent=threading.Event(),
-        teardown_claimed=False, launch=None, lock=threading.RLock(),
-        operation_lock=threading.RLock(), _save=Mock(),
-        _native_turn_start_marker=lambda **k: {'state': 'pending'})
-    worker._mark_native_turn_start_unknown_locked = lambda err: Worker._mark_native_turn_start_unknown_locked(worker, err)
+        worker_id=A, record=record, loaded=True, killed=threading.Event(),
+        kill_intent=threading.Event(), teardown_claimed=False, launch=None,
+        lock=threading.RLock(), operation_lock=threading.RLock(), _save=Mock(),
+        _native_turn_start_marker=lambda **k: {"state": "pending"})
+    worker._mark_native_turn_start_unknown_locked = (
+        lambda err: Worker._mark_native_turn_start_unknown_locked(worker, err))
+    daemon = CodexDaemon()
     daemon._uuid_store = store
     daemon._adopt_original_native_worker = lambda _: worker
     daemon._still_registered = lambda _: True
+    # The deadline scheduling itself is real; no background thread is needed
+    # to check a synchronous app-server response or preflight refusal.
+    monkeypatch.setattr(daemon, "_start_delivery_recovery", lambda: None)
     daemon.ready.set()
-    error = (ProtocolError('invalid input', request_id=7, code=-32602) if answered
-             else ProtocolTransportError('lost reply', request_id=7))
+    message = {
+        "op": "native-send", "workerId": A,
+        "threadId": record["native"]["threadId"], "deliveryId": "original",
+        "clientUserMessageId": receipt.get("clientUserMessageId"), "text": prompt,
+        **({"cap": cap} if cap else {}),
+    }
+    return daemon, worker, lifecycle, intent, message
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_turn_start_refusal_restores_state_only_when_answered(short_root, monkeypatch, answered):
+    from ccx.codex import delivery
+    from ccx.codex.protocol import ProtocolError, ProtocolTransportError
+    from ccx.store.root import NativeEffectIndeterminate
+
+    daemon, worker, before, intent, message = _native_send_fixture(
+        short_root, monkeypatch, mode="new_turn_only", prompt="original prompt")
+    error = (ProtocolError("invalid input", request_id=7, code=-32602) if answered
+             else ProtocolTransportError("lost reply", request_id=7))
     daemon.client = SimpleNamespace(request=Mock(side_effect=error))
-    message = {'op': 'native-send', 'workerId': A, 'threadId': 'thread',
-               'deliveryId': 'original', 'clientUserMessageId': 'client-id', 'text': prompt}
-    try:
-        if answered:
-            result = daemon._original_full_uuid_native(message)
-            assert result['accepted'] is False
-            assert result['rejectionCode'] == 'native-rejected'
-            assert record['lifecycle'] == {'state': 'idle', 'since': 123, 'activeTurnId': None}
-            assert record['nativeTurnStart'] is None
-        else:
-            with pytest.raises(ProtocolTransportError):
-                daemon._original_full_uuid_native(message)
-            assert record['lifecycle']['state'] == 'busy'
-            assert record['nativeTurnStart']['state'] == 'unknown'
-        assert worker.launch is None
-        assert daemon.client.request.call_count == 1
-    finally:
-        os.close(directory)
+    def submit():
+        return daemon._uuid_store.dispatch_native_intent_once(
+            intent, bounded_submit=lambda _: daemon._original_full_uuid_native(message))
+    if answered:
+        result = submit()
+        assert result["accepted"] is False
+        assert result["rejectionCode"] == "native-rejected"
+        assert worker.record["lifecycle"] == before
+        assert worker.record["nativeTurnStart"] is None
+        assert delivery.read_receipt(A, "original")["state"] == "rejected"
+    else:
+        with pytest.raises(NativeEffectIndeterminate) as exc:
+            submit()
+        assert isinstance(exc.value.__cause__, ProtocolTransportError)
+        assert worker.record["lifecycle"]["state"] == "busy"
+        assert worker.record["nativeTurnStart"]["state"] == "unknown"
+        assert delivery.read_receipt(A, "original")["state"] == "submitted"
+    assert worker.launch is None
+    assert daemon.client.request.call_count == 1
 
 
 @pytest.mark.parametrize("route", ["new_turn", "steer"])
-def test_native_send_cold_weekly_cap_refuses_before_any_turn_start(monkeypatch, route):
+def test_native_send_cold_weekly_cap_refuses_before_any_turn_start(short_root, monkeypatch, route):
     """An over-cap turn or steer never reaches the app-server's turn/start or turn/steer."""
-    import hashlib
-    import threading
-    from ccx.codex import delivery as codex_delivery
+    from ccx.codex import delivery
     from ccx.codex.daemon import daemon as codexd
-    from ccx.store.store import _digest
-    from ccx.store.identity import WorkerOwner
 
-    prompt = "short turn must be refused"
-    caps = {"7d": 20}
     steer = route == "steer"
-    receipt = {
-        "state": "prepared" if steer else "submitted", "route": route, "cap": caps,
-        "requestedMode": "steer_only" if steer else "new_turn_only",
-        "clientUserMessageId": "client-id",
-        "promptSha256": hashlib.sha256(prompt.encode()).hexdigest(),
-    }
-    monkeypatch.setattr(codex_delivery, "read_receipt", lambda *a: receipt)
-    monkeypatch.setattr(codex_delivery, "intent_spec", lambda _: {})
-    monkeypatch.setattr(daemon_native, "send_receipt_route", lambda _: route)
-    lifecycle = ({"state": "busy", "activeTurnId": "turn-1"} if steer
-                 else {"state": "idle", "activeTurnId": None})
-    record = {
-        "native": {"threadId": "thread", "threadSource": "source"},
-        "lifecycle": dict(lifecycle),
-    }
-    daemon = codexd.CodexDaemon()
-    daemon._uuid_store = SimpleNamespace(
-        generation="gen", revalidate=lambda: None,
-        resolve=lambda _: WorkerOwner(A, "codex"), record=lambda _: record,
-        codex_source=lambda _: "source", authorize_native_action=lambda *a: None,
-        read_receipt=lambda *a: {
-            "state": "submitted-unknown", "action": "send",
-            "workerId": A, "generation": "gen", "intentSha256": _digest({}),
-        },
-    )
-    worker = SimpleNamespace(
-        record=record, loaded=True, killed=threading.Event(),
-        kill_intent=threading.Event(), teardown_claimed=False, launch=None,
-        lock=threading.RLock(), operation_lock=threading.RLock(),
-    )
-    daemon._adopt_original_native_worker = lambda _: worker
-    daemon._still_registered = lambda _: True
-    daemon.ready.set()
+    daemon, worker, before, intent, message = _native_send_fixture(
+        short_root, monkeypatch, mode="steer_only" if steer else "new_turn_only",
+        prompt="short turn must be refused", cap={"7d": 20})
     provider = Mock(return_value={"rateLimits": {
         "primary": {"usedPercent": 29, "windowDurationMins": 10080,
                     "resetsAt": 4102444800},
     }})
     daemon.client = SimpleNamespace(request=provider)
-    result = daemon._original_full_uuid_native({
-        "op": "native-send", "workerId": A, "threadId": "thread",
-        "deliveryId": "original", "clientUserMessageId": "client-id",
-        "text": prompt, "cap": caps,
-    })
+    result = daemon._uuid_store.dispatch_native_intent_once(
+        intent, bounded_submit=lambda _: daemon._original_full_uuid_native(message))
     assert result["accepted"] is False
     assert result["rejectionCode"] == "budget-stopped"
     assert f"no {'message' if steer else 'turn'} delivered" in result["rejectionMessage"]
     assert provider.call_args_list == [
         call("account/rateLimits/read", timeout=codexd.CAP_ADMISSION_READ_TIMEOUT_S),
     ]
-    assert record["lifecycle"] == lifecycle
+    assert worker.record["lifecycle"] == before
+    receipt = delivery.read_receipt(A, "original")
+    assert receipt["state"] == "rejected"
+    assert receipt["rejectionCode"] == "budget-stopped"
+    assert receipt["mayHaveRun"] is False
 
 
 def test_shutdown_cleans_provider_and_sockets_after_retirement_failure(tmp_path, monkeypatch):

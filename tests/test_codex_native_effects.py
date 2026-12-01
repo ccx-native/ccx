@@ -1584,8 +1584,19 @@ def _f2_fake_processes(short_root, tmp_path, monkeypatch, **fake_options):
                 # for the daemon's own pending/held counts; never auto-force.
                 until = time.monotonic() + 5
                 while True:
-                    evidence = daemon_rpc({"op": "daemon-status"}, timeout=2)[
-                        "nativeStartEvidence"]
+                    status = daemon_rpc({"op": "daemon-status"}, timeout=2)
+                    # In the crash fixture the daemon was SIGKILLed just
+                    # before restart. Its Popen may not yet be reaped even
+                    # though the original socket is already gone.
+                    if processes[-1].poll() is not None:
+                        return start_daemon()
+                    if not status.get("ok"):
+                        try:
+                            processes[-1].wait(timeout=.2)
+                        except subprocess.TimeoutExpired:
+                            raise AssertionError(status)
+                        return start_daemon()
+                    evidence = status["nativeStartEvidence"]
                     if evidence["pending"] + evidence["held"] == 0:
                         break
                     assert time.monotonic() < until, evidence
