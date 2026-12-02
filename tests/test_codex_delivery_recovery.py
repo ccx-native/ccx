@@ -143,9 +143,21 @@ def journaled_user_messages(worker) -> list[tuple[str, str]]:
 
 
 def lost_send(worker, text, token, *, mode):
-    """The REAL V2 send path; its answer is lost (caller budget or native timeout)."""
-    with pytest.raises(SendIndeterminate):
-        send_turn(worker, text, delivery_id=token, mode=mode)
+    """The REAL V2 send path; its answer is lost and the caller gives up.
+
+    A live caller waits for the daemon's outcome (test_codex_late_ack.py);
+    these tests cover what codexd does when no caller is left waiting.
+    """
+    import ccx.ops.send as ops_send
+    from ccx.store.root import NativeEffectIndeterminate
+
+    def gave_up(*_args, **_kwargs):
+        raise NativeEffectIndeterminate("caller gave up waiting")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ops_send, "_await_codex_outcome", gave_up)
+        with pytest.raises(SendIndeterminate):
+            send_turn(worker, text, delivery_id=token, mode=mode)
 
 
 # -- reproduction: positive evidence exists, receipt stays submitted ----------
