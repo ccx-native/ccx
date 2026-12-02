@@ -476,7 +476,7 @@ def test_write_all_failed_single_escape_has_zero_bytes():
 def test_unstick_and_clear_input_bytes():
     # The host writes these two on SEPARATE pump ticks (the inter-tick gap lets
     # the unstick's async editor update apply before the clear races it).
-    assert H_pty.unstick_bytes() == b"\x1b[201~"
+    assert H_pty.unstick_bytes() == b"\x1b[200~ \x1b[201~"
     assert H_pty.clear_input_bytes() == b"\x03"
 
 

@@ -622,3 +622,50 @@ def test_successor_row_after_target_idle_does_not_release_held_steer_early(
     assert [data for _, data in fake.writes][:2] == [P.unstick_bytes(), P.clear_input_bytes()]
     assert fake.writes[-1][1] == b"\r"
     assert not [event for event in events if event["type"] == "semantic_receipt_error"]
+
+
+
+def claude_pastes(data: bytes) -> list[str | None]:
+    """What Claude 2.1.334 inserts for each paste in ``data``; None for a paste
+    it treats as empty, which on WSL and macOS attaches the clipboard image.
+    Every closing marker ends a paste, even one that was never opened, and a
+    paste whose raw text ends in a focus report ("[I", "[O") loses it."""
+    pastes, buf, inside = [], "", False
+    for part in data.decode().split("\x1b[20"):
+        if part.startswith("0~"):
+            inside, buf, part = True, "", part[2:]
+        elif part.startswith("1~"):
+            empty = buf in ("", "[I", "[O")
+            pastes.append(None if empty else buf[:-2] if buf.endswith(("[I", "[O")) else buf)
+            inside, buf, part = False, "", part[2:]
+        if inside:
+            buf += part
+    return pastes
+
+
+TRICKY = "x" * (P.PASTE_INLINE_MAX_UNITS - 1) + "[Item]\nline two\nthree [O"
+
+
+@pytest.mark.parametrize("attempts", [0, 1])
+def test_claude_inserts_exactly_the_message_after_the_idle_clear(monkeypatch, attempts):
+    fake = FakePTY(monkeypatch)
+    env, slot, _, failures, charges = host_env(fake)
+    slot.update(make_slot(TRICKY, attempts=attempts))
+    if attempts:
+        slot["idle_since"] = fake.now - H.SEND_FIRST_ACK_S
+    until(env, fake, lambda: slot["phase"] == "staged")
+    tick(env, fake)
+    assert not failures and len(charges) == 1
+    pastes = claude_pastes(b"".join(data for _, data in fake.writes))
+    assert None not in pastes, pastes
+    assert pastes[0] == " " and "".join(pastes[1:]) == TRICKY  # Ctrl-C clears the " "
+
+
+@pytest.mark.parametrize("rows", [40, 5])  # 5 rows: one paste, no inline line breaks
+@pytest.mark.parametrize("text", [TRICKY, "[I", "[O", "a[I", "[[I", "see [O]"],
+                         ids=["long", "I", "O", "aI", "bI", "mid"])
+def test_no_paste_ends_in_a_focus_report(text, rows):
+    payload, _, count = P.prompt_paste(text, rows)
+    pastes = claude_pastes(payload)
+    assert len(pastes) == count and None not in pastes
+    assert "".join(pastes) == text

@@ -7,6 +7,13 @@ All notable changes to ccx are documented here. The format follows
 
 ### Fixed
 
+- On WSL and macOS, a message to a Claude worker no longer picks up the image
+  in your clipboard. In ccx 0.4.0, a send to an idle Claude worker could make
+  Claude attach that image to the message. ccx then didn't recognize the
+  message and sent it a second time.
+- A message to a Claude worker that ends in `[I` or `[O`, or has one where
+  ccx splits a long message, now arrives whole. Claude dropped those two
+  characters, so ccx sent the message twice and then reported it failed.
 - A Codex send no longer fails with "Codex response did not match this
   worker" (exit 6) after the message was delivered. ccx 0.4.0 read every
   earlier message of the worker before confirming a send, which took about a

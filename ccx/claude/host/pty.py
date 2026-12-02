@@ -34,6 +34,13 @@ _IMAGE_EXTENSION_DOT = re.compile(
     re.IGNORECASE)
 
 
+# Claude (2.1.334) takes a paste whose raw text ends in "[I" or "[O" for one
+# cut short by a terminal focus report: it drops those two characters, and a
+# paste of only "[I" or "[O" counts as empty, which on WSL and macOS attaches
+# the clipboard image. So a paste boundary goes between "[" and "I" or "O".
+_FOCUS_TAIL = re.compile(r"\[(?=[IO])")
+
+
 def set_winsize(fd, rows, cols):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
@@ -84,10 +91,12 @@ def paste_chunks(text: str, max_newlines: int,
     no paste may carry one (a PTY under ``PASTE_INLINE_ROWS_RESERVED + 1``
     rows), so the caller falls back to a single paste.
 
-    No text paste holds an image extension whole (see ``_IMAGE_EXTENSION_DOT``).
-    Image paths are staged separately, after checking they exist.
+    No text paste holds an image extension whole (see ``_IMAGE_EXTENSION_DOT``)
+    or ends in a focus report (see ``_FOCUS_TAIL``). Image paths are staged
+    separately, after checking they exist.
     """
-    breaks = {m.end() for m in _IMAGE_EXTENSION_DOT.finditer(text)}
+    breaks = {m.end() for pattern in (_IMAGE_EXTENSION_DOT, _FOCUS_TAIL)
+              for m in pattern.finditer(text)}
     chunks: list[str] = []
     cur: list[str] = []
     units = newlines = 0
@@ -142,7 +151,10 @@ def prompt_paste(text: str, rows: int) -> tuple[bytes, float, int]:
     """
     chunks = paste_chunks(text, inline_paste_newline_cap(rows))
     if chunks is None:
-        return paste_bytes(text), paste_submit_delay(text), 1
+        cut = len(text) - 1 if text.endswith(("[I", "[O")) else len(text)
+        parts = [part for part in (text[:cut], text[cut:]) if part]
+        return (b"".join(paste_bytes(part) for part in parts),
+                paste_submit_delay(text), len(parts))
     chunks = chunks or [text]
     return b"".join(paste_bytes(c) for c in chunks), PASTE_SUBMIT_DELAY_S, len(chunks)
 
@@ -332,12 +344,18 @@ def pty_tail_reason(buf: bytes | bytearray, *, max_chars: int = 300) -> str | No
 
 
 def unstick_bytes() -> bytes:
-    """A lone closing bracketed-paste marker (\\x1b[201~). If a lost first paste
-    left Claude's decoder stuck IN_PASTE (its closing marker never arrived),
-    control keys are swallowed into the paste buffer and ignored; this marker
-    forces the decoder back to normal and materializes whatever partial it held
-    into the visible editor, where a kill key can then remove it."""
-    return b"\x1b[201~"
+    """A paste of one space. If a lost first paste left Claude's decoder stuck
+    IN_PASTE (its closing marker never arrived), control keys are swallowed
+    into the paste buffer and ignored; the opening marker drops that partial
+    and the closing one returns the decoder to normal. The space lands in the
+    editor, where the following kill key removes it. With text in the editor,
+    Ctrl-C only clears it; on an empty editor it may stop background work or
+    arm Claude's exit (2.1.334).
+
+    Never an empty paste: Claude (2.1.334) emits a paste event for every
+    closing marker, and on WSL and macOS an empty paste reads the system
+    clipboard and attaches any image it holds to the next prompt."""
+    return b"\x1b[200~ \x1b[201~"
 
 
 def drain_bytes(kill_repeat: int = CLEAR_KILL_REPEAT) -> bytes:

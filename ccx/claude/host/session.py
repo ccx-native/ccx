@@ -2178,9 +2178,9 @@ def _run_host(args):
         )
 
     def write_unstick() -> bool:
-        """Phase 1 of the retry clear: force Claude's decoder out of any stuck
-        paste-decode state so the buffered residue lands in the visible editor.
-        See unstick_bytes()."""
+        """Phase 1 of the editor clear: force Claude's decoder out of any stuck
+        paste-decode state, leaving the editor for the kill key. See
+        unstick_bytes()."""
         return write_pty(unstick_bytes())
 
     def write_drain() -> bool:
