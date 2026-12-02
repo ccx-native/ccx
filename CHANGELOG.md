@@ -3,6 +3,16 @@
 All notable changes to ccx are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- A Codex send no longer fails with "Codex response did not match this
+  worker" (exit 6) after the message was delivered. ccx 0.4.0 read every
+  earlier message of the worker before confirming a send, which took about a
+  second on workers with a long history. It no longer does, and if the Codex
+  daemon still answers late, `ccx send` waits for the recorded result.
+
 ## [0.4.0] - 2026-12-01
 
 ### Added
