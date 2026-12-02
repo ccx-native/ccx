@@ -16,6 +16,16 @@ def _events(root):
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
+def _event_seen(root, kind, token, seconds=10):
+    """The host writes the receipt before it broadcasts the event."""
+    until = time.monotonic() + seconds
+    while not any(e["type"] == kind and e["delivery_id"] == token for e in _events(root)):
+        if time.monotonic() > until:
+            return False
+        time.sleep(.1)
+    return True
+
+
 def _terminal(store, token, seconds=85):
     until = time.monotonic() + seconds
     while True:
@@ -49,8 +59,7 @@ def test_ignored_enter_is_retried_and_second_miss_releases_slot(short_root, tmp_
                 assert result["recommended_action"] == "none"
                 assert row["rejectionCode"] == "delivery-failed"
                 assert "may have run" in row["rejectionMessage"]
-                assert any(e["type"] == "semantic_failed" and e["delivery_id"] == token
-                           for e in _events(short_root))
+                assert _event_seen(short_root, "semantic_failed", token)
             replay = _rpc(store, "turn.send", token + "-replay", target=handle,
                           delivery_id=token, mode="new_turn_only", text=prompt)
             assert replay["ok"], replay
