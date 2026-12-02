@@ -48,3 +48,21 @@ def test_ack_does_not_scan_every_receipt_of_the_worker(original_codex, monkeypat
     monkeypatch.setattr(codex_delivery, "record_ack", ack)
     result = send_turn(f"codex:{A}", "plain ack", delivery_id="no-scan-ack")
     assert result["status"] == "accepted", result
+
+
+def test_waiting_for_a_lost_reply_respects_the_caller_timeout(original_codex, monkeypatch):
+    import time
+    from ccx.errors import SendIndeterminate
+    real_rpc = runtime.daemon_rpc
+
+    def lost(message, timeout=10, **kwargs):
+        if message.get("op") == "native-send":  # never reaches the daemon
+            return {"ok": False, "error": "codexd unavailable: TimeoutError",
+                    "transport": "inconclusive"}
+        return real_rpc(message, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr(runtime, "daemon_rpc", lost)
+    started = time.monotonic()
+    with pytest.raises(SendIndeterminate, match="not recorded yet"):
+        send_turn(f"codex:{A}", "lost reply", delivery_id="lost-bounded", timeout=1)
+    assert time.monotonic() - started < 5  # not the 30 s delivery deadline

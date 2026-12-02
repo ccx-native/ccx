@@ -117,7 +117,7 @@ def send_turn(
                 real_native_transport=real_native_transport,
                 expected_generation=expected_generation,
                 parent=parent, caller_metadata=metadata, settle=settle,
-                cap=cap, literal_text=literal_text,
+                cap=cap, literal_text=literal_text, timeout=timeout,
             )
         except codex_delivery.DeliveryReceiptConflict as exc:
             raise OperationConflict(
@@ -809,6 +809,7 @@ def _send_codex_original(
     settle: bool = False,
     cap: dict | None = None,
     literal_text: bool = False,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     """Codex half of EXISTING protocol_ops.send_turn, original semantic IDs."""
     from ccx.codex import delivery as codex_delivery
@@ -999,7 +1000,7 @@ def _send_codex_original(
         # The daemon reply was late or lost, not a refusal. The receipt is
         # the daemon's ACK journal, and every Codex delivery ends by its
         # deadline: wait for that outcome instead of guessing.
-        outcome = _await_codex_outcome(store, handle, delivery_id)
+        outcome = _await_codex_outcome(store, handle, delivery_id, timeout=timeout)
         return finish(outcome) if outcome["state"] == "accepted" else public(outcome)
     # Auto/steer freeze the native route and kind-correct client id in codexd.
     # Read its original receipt afresh; never compare ACK to pre-route None.
@@ -1072,11 +1073,13 @@ def _send_codex_original(
     return finish(accepted)
 
 
-def _await_codex_outcome(store, handle: str, delivery_id: str) -> dict[str, Any]:
+def _await_codex_outcome(store, handle: str, delivery_id: str, *,
+                         timeout: float | None = None) -> dict[str, Any]:
     """Wait for the daemon-recorded result of one dispatched Codex delivery."""
     from ccx.codex import delivery as codex_delivery
     from ccx.codex.delivery_recovery import recover
     from ccx.store.root import GenerationBusy, NativeEffectIndeterminate
+    until = None if timeout is None else time.monotonic() + timeout
     while True:
         try:
             row = recover(store, handle, delivery_id)
@@ -1085,9 +1088,10 @@ def _await_codex_outcome(store, handle: str, delivery_id: str) -> dict[str, Any]
         row = row or codex_delivery.read_receipt(handle, delivery_id)
         if row["state"] in ("accepted", "rejected"):
             return row
-        if time.time() * 1000 > codex_delivery.deadline_at_ms(row) + 5_000:
+        if (time.time() * 1000 > codex_delivery.deadline_at_ms(row) + 5_000
+                or (until is not None and time.monotonic() > until)):
             raise NativeEffectIndeterminate(
-                "Codex delivery result unknown after its deadline; reconcile it")
+                "Codex delivery result not recorded yet; reconcile it")
         time.sleep(.1)
 
 
