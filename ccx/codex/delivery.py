@@ -730,10 +730,8 @@ def record_ack(store, handle: str, delivery_id: str, answer: dict) -> dict:
                 or effect["state"] == "rejected"
                 or (effect["state"] == "accepted" and effect.get("nativeEvidenceSha256") != digest)):
             raise NativeEffectIndeterminate("Codex placement ACK digest mismatch")
-        if chosen == "new_turn":
-            opener = receipt_for_turn(handle, turn)
-            if opener and opener.get("deliveryId") != delivery_id and route(opener) != "steer":
-                raise DeliveryReceiptConflict("Codex ACK turn already owned by another delivery")
+        # No opener scan: Codex returned this turn for this delivery's own
+        # client message ID. Readers (receipt_for_turn) still refuse damage.
         return mark_accepted(handle, delivery_id, turn_id=turn, evidence=digest)
 
 

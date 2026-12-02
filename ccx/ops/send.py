@@ -933,6 +933,28 @@ def _send_codex_original(
                 read_parent_notification(notification["eventId"]) or notification,
             ) if notification is not None else None),
         }
+    def finish(accepted):
+        turn_id = accepted["turnId"]
+        if codex_delivery.route(accepted) == "steer":
+            return public(accepted)
+        # A fast app-server can publish turn/completed before the caller
+        # writes acceptance. Its original fsynced notification is enough to
+        # settle without hydrating history or issuing another native turn.
+        from ccx.codex.completion import settle_from_journal
+        try:
+            completed = settle_from_journal(store, handle, turn_id)
+            if completed is not None:
+                accepted = completed
+        except Exception:
+            # Accepted placement remains authoritative. A bad/missing journal
+            # is recoverable later by source-fenced native observation.
+            pass
+        if observe_settlement is not None and not accepted.get("settlement"):
+            accepted = _settle_codex_original(
+                handle, worker_id, native, delivery_id, turn_id,
+                observe_settlement, expected_source=store.codex_source(handle),
+            )
+        return public(accepted)
     if receipt["state"] in ("accepted", "rejected"):
         if receipt["state"] == "rejected" and receipt.get("rejectionCode") == "budget-stopped":
             from ccx.errors import BudgetStopped
@@ -973,6 +995,12 @@ def _send_codex_original(
             handle, native["threadId"], text, delivery_id, budget,
         ),
     )
+    if answer.get("ok") is False and answer.get("transport") is not None:
+        # The daemon reply was late or lost, not a refusal. The receipt is
+        # the daemon's ACK journal, and every Codex delivery ends by its
+        # deadline: wait for that outcome instead of guessing.
+        outcome = _await_codex_outcome(store, handle, delivery_id)
+        return finish(outcome) if outcome["state"] == "accepted" else public(outcome)
     # Auto/steer freeze the native route and kind-correct client id in codexd.
     # Read its original receipt afresh; never compare ACK to pre-route None.
     frozen = codex_delivery.read_receipt(handle, delivery_id)
@@ -1041,26 +1069,26 @@ def _send_codex_original(
         intent, state="accepted",
         native_evidence_sha256=answer["nativeEvidenceSha256"],
     )
-    if frozen_route != "steer":
-        # A fast app-server can publish turn/completed before the caller
-        # writes acceptance. Its original fsynced notification is enough to
-        # settle without hydrating history or issuing another native turn.
-        from ccx.codex.completion import settle_from_journal
+    return finish(accepted)
+
+
+def _await_codex_outcome(store, handle: str, delivery_id: str) -> dict[str, Any]:
+    """Wait for the daemon-recorded result of one dispatched Codex delivery."""
+    from ccx.codex import delivery as codex_delivery
+    from ccx.codex.delivery_recovery import recover
+    from ccx.store.root import GenerationBusy, NativeEffectIndeterminate
+    while True:
         try:
-            completed = settle_from_journal(store, handle, answer["turnId"])
-            if completed is not None:
-                accepted = completed
-        except Exception:
-            # Accepted placement remains authoritative. A bad/missing journal
-            # is recoverable later by source-fenced native observation.
-            pass
-    if (observe_settlement is not None and frozen_route != "steer"
-            and not accepted.get("settlement")):
-        accepted = _settle_codex_original(
-            handle, worker_id, native, delivery_id, answer["turnId"],
-            observe_settlement, expected_source=store.codex_source(handle),
-        )
-    return public(accepted)
+            row = recover(store, handle, delivery_id)
+        except GenerationBusy:
+            row = None
+        row = row or codex_delivery.read_receipt(handle, delivery_id)
+        if row["state"] in ("accepted", "rejected"):
+            return row
+        if time.time() * 1000 > codex_delivery.deadline_at_ms(row) + 5_000:
+            raise NativeEffectIndeterminate(
+                "Codex delivery result unknown after its deadline; reconcile it")
+        time.sleep(.1)
 
 
 def _settle_codex_original(
