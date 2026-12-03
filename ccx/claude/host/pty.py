@@ -316,6 +316,27 @@ def paste_image(fd: int, path: str, *, write, on_read, output,
             return False
 
 
+TRUST_PROMPT_MARK = "quicksafetycheck"
+TRUST_PROMPT_YES = "yes,itrustthisfolder"
+
+
+def trust_prompt_selection(buf: bytes | bytearray) -> str | None:
+    """Where the folder-trust prompt's selection marker is: "yes", "no" or None.
+
+    Ink draws spaces as cursor moves, so the text is compared without
+    whitespace. Only the newest prompt and its newest marker count; None
+    means no prompt, or a marker we can't place, and nothing should be pressed.
+    """
+    text = "".join(_ANSI_RE.sub(b"", bytes(buf)).decode("utf-8", "replace").split()).lower()
+    start = text.rfind(TRUST_PROMPT_MARK)
+    pointer = text.rfind("❯")
+    if start < 0 or pointer < start:
+        return None
+    if text.startswith(TRUST_PROMPT_YES, pointer + 1):
+        return "yes"
+    return "no" if text.startswith("no,exit", pointer + 1) else None
+
+
 def pty_tail_reason(buf: bytes | bytearray, *, max_chars: int = 300) -> str | None:
     """Distill a dead worker's last PTY output into a one-line failure reason.
 

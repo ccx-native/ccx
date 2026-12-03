@@ -29,13 +29,16 @@ All notable changes to ccx are documented here. The format follows
   delivery deadline passes while the Codex service is not running.
 - Sending to a Claude worker with a time limit longer than 10 minutes no
   longer fails with `invalid_request`.
-- Starting several Claude workers at once no longer loses a folder's trust,
-  which left a worker stuck at Claude's trust prompt until its start timed
-  out. CCX now marks a folder trusted while holding the lock Claude itself
-  uses to save `.claude.json`, so a Claude saving at the same moment no
-  longer overwrites the change. If Claude holds that lock past the
-  request's time limit, nothing is written and the request can be retried;
-  a worker being created can be retried with the same ID.
+- Starting several Claude workers at once no longer leaves a worker stuck at
+  Claude's folder trust prompt until its start times out. Another Claude
+  saving `.claude.json` at the same moment could drop the trust that CCX had
+  just written. CCX now writes it while holding the lock Claude uses for
+  that file, which makes this rare. Claude still saves without the lock when
+  the lock is busy, so if the prompt appears anyway for a folder CCX trusted,
+  CCX selects "Yes, I trust this folder" and the worker starts. CCX never
+  answers the prompt for a folder it did not trust. If Claude holds the lock
+  past the request's time limit, nothing is written and the request can be
+  retried; a worker being created can be retried with the same ID.
 - Retrying the creation of a Claude worker whose first start failed now
   starts it again. Before, every retry failed with "Claude startup is not
   confirmed". This happened when Claude stopped at a prompt before starting

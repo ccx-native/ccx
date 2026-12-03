@@ -14,3 +14,8 @@ text must degrade visibly rather than disappear.
 
 Codex `contextCompaction` remains intentionally opaque. Fixtures/tests must not
 invent readable summary semantics for encrypted or undocumented provider data.
+
+`claude_trust_prompt_2.1.335.bin` is the raw PTY output of Claude Code 2.1.335
+showing its folder-trust prompt in an untrusted scratch repo (160x50): bytes
+0-1435 are the opened prompt ("No, exit" selected), 1435-1548 follow one Down
+key ("Yes, I trust this folder" selected), 1548-1649 follow one Up key.

@@ -125,7 +125,7 @@ from ccx.claude.usage import _merge_caps, cap_tripped, fetch_usage, read_usage_c
 from ccx.claude.host.events import _count_lines, _elicitation_request, _hook_tool_use_id, _oldest_native_gate, _open_event_journal, _permission_preview, _rotate_events_file, _stamp_event, _subagent_finished_event, _tool_finished_event, _tool_started_event
 from ccx.claude.host.hooks import _read_interrupt_marker, _read_new_api_error
 from ccx.prompt_images import split_prompt_images
-from ccx.claude.host.pty import claude_paste_text, first_paste_due, paste_image, clear_input_bytes, drain_bytes, get_winsize_rows, inline_paste_newline_cap, paste_bytes, paste_chunks, prompt_paste, pty_tail_reason, set_winsize, unstick_bytes, write_all
+from ccx.claude.host.pty import claude_paste_text, first_paste_due, trust_prompt_selection, paste_image, clear_input_bytes, drain_bytes, get_winsize_rows, inline_paste_newline_cap, paste_bytes, paste_chunks, prompt_paste, pty_tail_reason, set_winsize, unstick_bytes, write_all
 from ccx.claude.host.subagents import _hook_subagent_id, _native_hook_descendant, _subagent_tool_finished_event, _subagent_tool_started_event, clear_subagent_taint, hook_fired_ms, note_subagent_taint, notification_elicitation_dialog, notification_elicitation_settled, notification_sets_waiting, subagent_boundary_reply
 from ccx.claude.host.successor import compact_displaced_by_prompt, compact_settle_fence, guarded_hook_is_late_while_tainted, hook_prompt_id, input_ready_pty_read, input_surface_write_blocked, interrupt_native_idle_after_escape, post_compact_hold_may_release, queued_steer_needs_successor_hold, settling_grace_elapsed, successor_attribution, successor_hold_quiescence_is_fresh, successor_hold_should_release
 
@@ -2163,6 +2163,42 @@ def _run_host(args):
                 del state["pty_buf"][:len(state["pty_buf"]) - 65536]
             state["last_pty_read"] = time.time()
         return True
+
+    trust_prompt = {"seen_at": None, "last_key_at": 0.0, "downs": 0, "enters": 0, "ours": None}
+
+    def answer_trust_prompt() -> None:
+        """Answer Claude's folder-trust prompt for a folder ccx trusted.
+
+        ccx writes the trust entry before launch, but a concurrent unlocked
+        save by another Claude can drop it. Then this boot stops at the
+        prompt, whose default is "No, exit". Pick "Yes" only for ccx's own
+        trust, after the prompt has settled, and press Enter only once the
+        screen shows "Yes" selected. Anything unexpected leaves it alone for
+        the boot watchdog, as before.
+        """
+        selection = trust_prompt_selection(state["pty_buf"])
+        # A few presses at most: Enter can land on the new session's prompt
+        # before SessionStart, where an empty Enter does nothing.
+        key = "enters" if selection == "yes" else "downs"
+        if selection is None or trust_prompt[key] >= (2 if key == "enters" else 3):
+            return
+        now = time.monotonic()
+        if trust_prompt["seen_at"] is None:
+            trust_prompt["seen_at"] = now
+        if trust_prompt["ours"] is None:
+            from ccx.claude.settings import _requested_trust_path, trusted_by_ccx
+            try:
+                trust_prompt["ours"] = _requested_trust_path(cwd) in trusted_by_ccx()
+            except Exception:
+                trust_prompt["ours"] = False
+            broadcast({"type": "trust_prompt", "answering": trust_prompt["ours"]})
+        # Claude ignores keys pressed just after the prompt opens.
+        if (not trust_prompt["ours"] or now - trust_prompt["seen_at"] < 1.5
+                or now - trust_prompt["last_key_at"] < 1.5):
+            return
+        trust_prompt["last_key_at"] = now
+        trust_prompt[key] += 1
+        write_pty(b"\r" if key == "enters" else b"\x1b[B")
 
     def write_pty(payload: bytes, *, timeout_s: float = PTY_WRITE_TIMEOUT_S,
                   absolute_timeout_s: float | None = None) -> bool:
@@ -4479,6 +4515,8 @@ def _run_host(args):
             # stalled boot into the existing terminal CRASHED state so ccx list / the
             # dashboard need no new label; the boot-stall reason surfaces via the
             # pending_last_error → lifecycle.lastError plumbing on shutdown.
+            if state["current"] == S.BOOTING:
+                answer_trust_prompt()
             _boot_fail = should_fail_boot(state, time.time(), BOOT_TIMEOUT_S)
             if _boot_fail:
                 set_state(S.CRASHED, reason=_boot_fail)
