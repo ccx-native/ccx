@@ -1431,6 +1431,7 @@ class CodexDaemon:
                     raise ValueError("Codex daemon request must be JSON object")
                 return parsed
 
+            request, handshaken = None, False
             try:
                 first = read_one()
                 store.revalidate()
@@ -1444,6 +1445,7 @@ class CodexDaemon:
                 connection.sendall((json.dumps({
                     "ok": True, "identity": expected,
                 }) + "\n").encode())
+                handshaken = True
                 request = read_one()
                 store.revalidate()
                 if request.get("op") == "handshake":
@@ -1455,6 +1457,14 @@ class CodexDaemon:
                     reply = self.dispatch(request)
             except Exception as error:
                 reply = {"ok": False, "error": str(error)}
+                # The caller may have given up on this socket already, and
+                # then this answer is lost; keep the cause in codexd.log.
+                # Only after a handshake: presence probes just connect.
+                about = request if isinstance(request, dict) else {}
+                if handshaken:
+                    print(f"ccx codexd: {about.get('op', 'request')} failed "
+                          f"(delivery {about.get('deliveryId')}): "
+                          f"{type(error).__name__}: {error}", file=sys.stderr, flush=True)
             reply.setdefault("rpcGeneration", CODEXD_RPC_GENERATION)
             try:
                 connection.settimeout(None)
