@@ -25,10 +25,10 @@ from urllib.parse import quote
 
 HISTORY_DB_NAME = "thread_history_1.sqlite"
 
-# The schema this reader was checked against (2026-11, Codex `_sqlx_migrations`
-# version 8). A newer version is still read when the required columns exist;
+# The schema this reader was checked against (2026-12, Codex 0.173 `_sqlx_migrations`
+# version 9). A newer version is still read when the required columns exist;
 # the document then says so in a warning.
-VERIFIED_SCHEMA_VERSION = 8
+VERIFIED_SCHEMA_VERSION = 9
 
 _REQUIRED = {
     "thread_turns": {"thread_id", "turn_id", "rollout_ordinal", "status",

@@ -398,7 +398,7 @@ CREATE TABLE thread_items (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, item_
 TID = "th-1"
 
 
-def make_db(path: Path, *, version=8, schema=SCHEMA, turns=None, items=None) -> Path:
+def make_db(path: Path, *, version=9, schema=SCHEMA, turns=None, items=None) -> Path:
     conn = sqlite3.connect(path)
     conn.executescript(schema)
     conn.execute("INSERT INTO _sqlx_migrations VALUES (?, 'x', CURRENT_TIMESTAMP, 1, x'00', 0)",
@@ -440,7 +440,7 @@ def test_history_db_rebuilds_the_thread_read_shape(tmp_path):
     assert [t["id"] for t in thread["turns"]] == ["t1", "t2", "t3"]
     assert [i["id"] for i in thread["turns"][0]["items"]] == ["i1", "i2", "r1", "c1"]
     assert thread["turns"][1]["items"] == []
-    assert thread["historySource"] == "codex-history-db" and thread["historyDbVersion"] == 8
+    assert thread["historySource"] == "codex-history-db" and thread["historyDbVersion"] == 9
     doc = build_codex(thread)
     assert [t["sequence"] for t in doc["turns"]] == [1, 2, 3]
     h = hist.project(doc)
@@ -480,12 +480,12 @@ def test_history_db_path_honours_codex_home(monkeypatch, tmp_path):
 
 
 def test_running_turn_and_unverified_schema_are_noted(tmp_path):
-    thread = history_store.read_thread_db(TID, path=make_db(tmp_path / "h.sqlite", version=9))
+    thread = history_store.read_thread_db(TID, path=make_db(tmp_path / "h.sqlite", version=10))
     doc = build_codex(thread)
     _note_history_db(doc, thread)
     complete = doc["completeness"]
     assert complete["status"] == "source-limited" and complete["sourceLimited"] is True
-    assert any("schema version 9" in w for w in complete["warnings"])
+    assert any("schema version 10" in w for w in complete["warnings"])
     assert any("still running" in w for w in complete["warnings"])
     assert hist.project(doc).notes                      # shown under the header
 
