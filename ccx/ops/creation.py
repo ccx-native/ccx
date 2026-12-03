@@ -391,6 +391,26 @@ def _require_claude_fork_ready(store, original, record: dict) -> dict:
     return record
 
 
+def _claude_start_never_ran(store, original) -> bool:
+    """Whether the host of a submitted launch ended before Claude started.
+
+    No start proof, no live host or Claude process, and no conversation file:
+    Claude never started the session, so nothing ran.
+    """
+    from ccx.claude.managed_turns import HOST_ENDED_STATES
+    from ccx.store.liveness import owned_pid_alive
+    record = store.record(original.worker)
+    lifecycle = record.get("lifecycle") or {}
+    transcript = record.get("transcript")
+    return (lifecycle.get("state") in HOST_ENDED_STATES
+            and not lifecycle.get("nativeStartProof")
+            and not any(owned_pid_alive(lifecycle.get(pid), lifecycle.get(start))
+                        for pid, start in (("hostPid", "hostStart"),
+                                           ("workerPid", "workerStart")))
+            and isinstance(transcript, str) and bool(transcript)
+            and not os.path.exists(transcript))
+
+
 def _complete_claude_create(store, original, *, start_timeout, deadline):
     """Admit only the original Claude host, then verify its exact SessionStart."""
     from ccx.claude.spawn import submit_original_claude_start, verified_original_claude_start
@@ -403,7 +423,11 @@ def _complete_claude_create(store, original, *, start_timeout, deadline):
             store, original, store.bind_confirmed_native(original.worker))
     if activation["state"] not in {"unprepared", "prepared", "submitted-unknown"}:
         raise NativeEffectIndeterminate("Claude is not ready to start; check worker status")
-    if activation["state"] != "submitted-unknown":
+    # A launch whose host ended before Claude started a session (a boot
+    # stall at a trust prompt, for example) ran nothing: launch it again.
+    relaunch = (activation["state"] == "submitted-unknown"
+                and _claude_start_never_ran(store, original))
+    if activation["state"] != "submitted-unknown" or relaunch:
         if original.record.get("origin") == "ccx-import":
             from ccx.claude.external import exact_import_candidate, import_eligibility
             from ccx.store.paths import transcript_path_for
@@ -437,48 +461,58 @@ def _complete_claude_create(store, original, *, start_timeout, deadline):
         except OSError as exc:
             raise SpawnFailed(f"Claude trust settings could not be written: {exc}", short=original.worker_id[:8],
                               phase="settings-io", detail=str(exc)) from exc
-        try:
-            accepted = activate_prepared_worker(
-                store, original,
-                bounded_native_submit=lambda budget: submit_original_claude_start(
-                    store, original, budget, deadline=deadline),
-                dispatch_budget_s=min(2., rem),
-            )
-        except NativeEffectIndeterminate:
-            # Original submitted-unknown may already have produced an
-            # authentic host SessionStart after its short admission budget.
-            # Observe that same submission below, never dispatch again.
-            if store.native_activation(original.worker)["state"] != "submitted-unknown":
-                raise
-        except CreationIndeterminate as contention:
-            if str(contention) not in {
-                "native activation already submitted or claimed by another caller",
-                "native activation already submitted/settled/ambiguous",
-            }:
-                raise
-            binding = {"sessionId": original.record["native"]["sessionId"]}
-            advanced = store.reserve_creation(
-                original.worker_id, engine="claude",
-                fingerprint=original.record["createSha256"], native_binding=binding,
-                fork_anchor=original.record.get("forkAnchor"),
-                provenance=("ccx-import" if original.record.get("origin") == "ccx-import"
-                            else "ccx-new"),
-                imported_from=original.record.get("importedFrom"),
-            )
-            claim = store.native_activation(original.worker)
-            if (advanced.activation_state not in {"submitted-unknown", "confirmed"}
-                    or advanced.submission_id != claim.get("submissionId")
-                    or claim.get("source") != original.native_source
-                    or not isinstance(advanced.submission_id, str)
-                    or not advanced.submission_id):
-                raise contention
+        if relaunch:
+            try:
+                proof = submit_original_claude_start(store, original, min(2., rem),
+                                                     deadline=deadline)
+            except NativeEffectIndeterminate:
+                pass  # Observed below, like a first launch.
+            else:
+                return _require_claude_fork_ready(store, original, reconcile_submitted_native(
+                    store, original, original_receipt=proof).record)
         else:
-            if accepted.activation_state == "confirmed":
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise NativeEffectIndeterminate(
-                        "original Claude SessionStart confirmed after request deadline; no replay"
-                    )
-                return _require_claude_fork_ready(store, original, accepted.record)
+            try:
+                accepted = activate_prepared_worker(
+                    store, original,
+                    bounded_native_submit=lambda budget: submit_original_claude_start(
+                        store, original, budget, deadline=deadline),
+                    dispatch_budget_s=min(2., rem),
+                )
+            except NativeEffectIndeterminate:
+                # Original submitted-unknown may already have produced an
+                # authentic host SessionStart after its short admission budget.
+                # Observe that same submission below, never dispatch again.
+                if store.native_activation(original.worker)["state"] != "submitted-unknown":
+                    raise
+            except CreationIndeterminate as contention:
+                if str(contention) not in {
+                    "native activation already submitted or claimed by another caller",
+                    "native activation already submitted/settled/ambiguous",
+                }:
+                    raise
+                binding = {"sessionId": original.record["native"]["sessionId"]}
+                advanced = store.reserve_creation(
+                    original.worker_id, engine="claude",
+                    fingerprint=original.record["createSha256"], native_binding=binding,
+                    fork_anchor=original.record.get("forkAnchor"),
+                    provenance=("ccx-import" if original.record.get("origin") == "ccx-import"
+                                else "ccx-new"),
+                    imported_from=original.record.get("importedFrom"),
+                )
+                claim = store.native_activation(original.worker)
+                if (advanced.activation_state not in {"submitted-unknown", "confirmed"}
+                        or advanced.submission_id != claim.get("submissionId")
+                        or claim.get("source") != original.native_source
+                        or not isinstance(advanced.submission_id, str)
+                        or not advanced.submission_id):
+                    raise contention
+            else:
+                if accepted.activation_state == "confirmed":
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise NativeEffectIndeterminate(
+                            "original Claude SessionStart confirmed after request deadline; no replay"
+                        )
+                    return _require_claude_fork_ready(store, original, accepted.record)
 
     observe_until = min(time.monotonic() + start_timeout,
                         deadline if deadline is not None else float('inf'))

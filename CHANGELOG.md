@@ -29,6 +29,12 @@ All notable changes to ccx are documented here. The format follows
   delivery deadline passes while the Codex service is not running.
 - Sending to a Claude worker with a time limit longer than 10 minutes no
   longer fails with `invalid_request`.
+- Retrying the creation of a Claude worker whose startup stalled now starts
+  it again. Before, every retry failed with "Claude startup is not
+  confirmed". This happened when Claude stopped at a prompt before starting
+  its session, for example the folder trust prompt after two workers started
+  at the same moment. CCX starts it again only when Claude never started the
+  session, and trusts the folder again first.
 - A Codex message sent in `auto` mode is no longer refused when a turn
   starts while it is being sent; it joins that turn. It is also delivered
   when the Codex service stopped during a turn: CCX starts the service
