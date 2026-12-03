@@ -507,3 +507,92 @@ def test_codex_compaction_turn_report_is_a_definitive_refusal(
         error = _error_from_exception("r1", refused.value)["error"]
         assert error["code"] == "invalid_request"
         assert error["details"]["reason"] == "compaction_turn"
+
+
+def test_claude_steer_placed_in_receiptless_turn_does_not_own_its_report(
+    owners, tmp_path, monkeypatch,
+):
+    """A turn opened without a receipt is reported from its native history,
+    even when a steer joined it or a steer aimed at it landed in a later turn."""
+    from ccx.claude import delivery as claude_delivery
+    from ccx.rpc import local_rpc
+
+    _root, store = owners
+    source = _claude_sources(store, monkeypatch, tmp_path)
+    target = "claude:" + A
+    r1 = "ccx-turn:claude:v1:receipt-backed-r1"
+    r2 = "ccx-turn:claude:v1:notify-led-r2"
+    r3 = "ccx-turn:claude:v1:notify-led-r3"
+    r4 = "ccx-turn:claude:v1:steer-opened-r4"
+
+    _claude_hook_events(store, {"type": "turn_start", "turn_ref": r1, "turn": 1,
+                                "report_start_offset": 0})
+    _claude_line(source, {"type": "user", "message": {"content": "first prompt"}})
+    _claude_line(source, {"type": "assistant", "message": {
+        "content": [{"type": "text", "text": "R1 answer"}]}})
+    claude_delivery.prepare(target, "d1", "first prompt", mode="new_turn_only")
+    claude_delivery.mark_owned(target, "d1", route="new_turn")
+    claude_delivery.mark_accepted(target, "d1", placement="new_turn", turn_ref=r1)
+    claude_delivery.mark_settled(target, "d1", turn_ref=r1, original_positive_completion={
+        "workerId": A, "turnRef": r1, "status": "completed", "text": "R1 answer",
+        "nativeEvidenceSha256": "a" * 64,
+    })
+
+    # R2 is opened by a notification (no receipt); a steer joins it.
+    offset_r2 = source.stat().st_size
+    _claude_hook_events(store, {"type": "turn_complete", "turn_ref": r1, "turn": 1},
+                        {"type": "turn_start", "turn_ref": r2, "turn": 2,
+                         "report_start_offset": offset_r2})
+    _claude_line(source, {"type": "user", "message": {"content": "notification"}})
+    claude_delivery.prepare(target, "joined", "steer into R2", mode="steer_only")
+    claude_delivery.mark_owned(target, "joined", route="steer", target_turn_ref=r2)
+    claude_delivery.mark_accepted(target, "joined", placement="current_turn", turn_ref=r2)
+    _claude_line(source, {"type": "assistant", "message": {
+        "content": [{"type": "text", "text": "R2 exact answer"}]}})
+
+    # R3 is also notify-led; a steer aimed at it arrives after its Stop and
+    # opens R4 instead.
+    offset_r3 = source.stat().st_size
+    _claude_hook_events(store, {"type": "turn_complete", "turn_ref": r2, "turn": 2},
+                        {"type": "turn_start", "turn_ref": r3, "turn": 3,
+                         "report_start_offset": offset_r3})
+    _claude_line(source, {"type": "user", "message": {"content": "second notification"}})
+    _claude_line(source, {"type": "assistant", "message": {
+        "content": [{"type": "text", "text": "R3 exact answer"}]}})
+    claude_delivery.prepare(target, "late", "steer aimed at R3", mode="steer_only")
+    claude_delivery.mark_owned(target, "late", route="steer", target_turn_ref=r3)
+    offset_r4 = source.stat().st_size
+    _claude_hook_events(store, {"type": "turn_complete", "turn_ref": r3, "turn": 3},
+                        {"type": "turn_start", "turn_ref": r4, "turn": 4,
+                         "report_start_offset": offset_r4})
+    claude_delivery.mark_accepted(target, "late", placement="new_turn", turn_ref=r4)
+
+    for ref, text in ((r2, "R2 exact answer"), (r3, "R3 exact answer")):
+        report = ops_report.report_worker(target, turn_ref=ref)
+        assert report["turn_ref"] == ref and report["text"] == text
+        assert report["status"] == "completed"
+        assert report["source"] == "original-native-exact-turn"
+        assert report["delivery_id"] is None
+
+    monkeypatch.setattr(local_rpc, "wait_worker", lambda *_a, **_k: {
+        "last_settled_turn": {"turn_ref": r2, "outcome": "completed"}})
+    waited = local_rpc._op_worker_wait({"target": target, "include_report": True}, 10)
+    assert waited["report_error"] is None
+    assert waited["report"]["turn_ref"] == r2
+    assert waited["report"]["text"] == "R2 exact answer"
+
+    # The steers stay placement-only, and R1 still reports from its receipt.
+    joined = claude_delivery.read_receipt(target, "joined")
+    assert joined["placement"] == "current_turn" and joined.get("settlement") is None
+    monkeypatch.setattr(ops_wait, "reconcile_turn",
+                        lambda *_a, **_k: {"status": "settled"})
+    first = ops_report.report_worker(target, turn_ref=r1)
+    assert first["delivery_id"] == "d1" and first["text"] == "R1 answer"
+    assert first["source"] == "original-native-completion-receipt"
+
+    # An unplaced steer aimed at R2 could still open a new turn: it stays
+    # authoritative and the exact report waits for it.
+    claude_delivery.prepare(target, "unplaced", "steer still in flight", mode="steer_only")
+    claude_delivery.mark_owned(target, "unplaced", route="steer", target_turn_ref=r2)
+    with pytest.raises(SessionUnavailable, match="No verified completed reply"):
+        ops_report.report_worker(target, turn_ref=r2)

@@ -14,6 +14,11 @@ All notable changes to ccx are documented here. The format follows
   while it waits. It rereads a notification only when the worker's files
   change, or every 10 seconds. It also removes old delivered notifications
   every hour, not only when it starts.
+- Asking for the reply of one Claude turn (`worker.report` with `turn_ref`,
+  or `worker.wait` with `include_report`) no longer fails with "No verified
+  completed reply" when the turn was started without `ccx send`, for example
+  by a notification, and a steer joined it or arrived just after it ended.
+  The reply is now read from the conversation.
 
 ## [0.4.1] - 2026-12-02
 
