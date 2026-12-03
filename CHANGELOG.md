@@ -33,7 +33,9 @@ All notable changes to ccx are documented here. The format follows
   which left a worker stuck at Claude's trust prompt until its start timed
   out. CCX now marks a folder trusted while holding the lock Claude itself
   uses to save `.claude.json`, so a Claude saving at the same moment no
-  longer overwrites the change.
+  longer overwrites the change. If Claude holds that lock past the
+  request's time limit, nothing is written and the request can be retried;
+  a worker being created can be retried with the same ID.
 - Retrying the creation of a Claude worker whose first start failed now
   starts it again. Before, every retry failed with "Claude startup is not
   confirmed". This happened when Claude stopped at a prompt before starting

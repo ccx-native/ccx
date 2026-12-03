@@ -644,7 +644,7 @@ def test_claude_trust_settings_io_failure_is_typed_and_never_submits(
     fake_bin.write_text("#!/bin/sh\nexit 99\n")
     fake_bin.chmod(0o700)
     monkeypatch.setattr(constants, "CLAUDE_BIN", str(fake_bin))
-    monkeypatch.setattr(settings, "ensure_trusted_paths", lambda _: (_ for _ in ()).throw(
+    monkeypatch.setattr(settings, "ensure_trusted_paths", lambda *_a, **_k: (_ for _ in ()).throw(
         OSError("private fake profile cannot be written")))
     monkeypatch.setattr(spawn, "submit_original_claude_start", lambda *_a, **_k:
                         pytest.fail("no native launch after settings I/O failure"))

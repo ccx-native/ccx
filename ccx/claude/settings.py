@@ -43,13 +43,15 @@ def ensure_trusted(cwd: str) -> bool:
     return ensure_trusted_paths([cwd])
 
 
-def ensure_trusted_paths(paths: list[str]) -> bool:
+def ensure_trusted_paths(paths: list[str], *, deadline: float | None = None) -> bool:
     """Trust the cwd and added directories in one native-profile rewrite.
 
     Each directory needs its own exact-path entry: ancestor trust does not
     override a child's explicit false value. Missing trust can block Claude
     before SessionStart, leaving the host waiting for the boot watchdog.
     Return whether a change was written; unreadable configs remain untouched.
+    Raises ClaudeConfigBusy, with nothing written, if Claude holds its config
+    lock past ``deadline`` (monotonic; default a 30 s wait).
     """
     abs_paths = []
     seen = set()
@@ -86,7 +88,7 @@ def ensure_trusted_paths(paths: list[str]) -> bool:
         return changes or None
 
     with _trust_lock():
-        changes = _update_claude_config(trust)
+        changes = _update_claude_config(trust, deadline)
         if not changes:
             return False
         # Record only what this write changed, so `ccx untrust` can undo
@@ -117,21 +119,27 @@ def _trust_lock():
 # Claude saves .claude.json holding a lock directory beside it, refreshed
 # while held and treated as abandoned after 10 s without a refresh.
 CLAUDE_CONFIG_LOCK_STALE_S = 10
-CLAUDE_CONFIG_LOCK_WAIT_S = 5
+CLAUDE_CONFIG_LOCK_WAIT_S = 30  # When the caller gives no deadline.
+
+
+class ClaudeConfigBusy(TimeoutError):
+    """Claude held its config lock past the caller's deadline; nothing was written."""
 
 
 @contextlib.contextmanager
-def _claude_config_lock():
+def _claude_config_lock(deadline: float | None = None):
     """Hold Claude's own .claude.json lock, so Claude can't save over our change.
 
-    Claude re-reads the file under this lock before each save. If the lock
-    stays busy, proceed without it rather than block a worker's start.
+    Claude re-reads the file under this lock before each save and holds it
+    for milliseconds. Wait for it until ``deadline`` (monotonic), then raise
+    ClaudeConfigBusy: the caller retries, and nothing was written.
     """
     path = CLAUDE_DOTFILE.with_name(CLAUDE_DOTFILE.name + ".lock")
     CLAUDE_DOTFILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    deadline = time.monotonic() + CLAUDE_CONFIG_LOCK_WAIT_S
+    if deadline is None:
+        deadline = time.monotonic() + CLAUDE_CONFIG_LOCK_WAIT_S
     held = False
-    while not held and time.monotonic() < deadline:
+    while not held:
         try:
             os.mkdir(path, 0o700)
             held = True
@@ -140,9 +148,12 @@ def _claude_config_lock():
                 if time.time() - path.stat().st_mtime > CLAUDE_CONFIG_LOCK_STALE_S:
                     os.rmdir(path)  # Abandoned by a process that died.
                     continue
+            if time.monotonic() >= deadline:
+                raise ClaudeConfigBusy(
+                    "Claude's profile is busy (its config is being saved); retry") from None
             time.sleep(.02)
         except OSError:
-            break
+            break  # No usable lock here (a read-only folder, say): write as before.
     try:
         yield
     finally:
@@ -151,7 +162,7 @@ def _claude_config_lock():
                 os.rmdir(path)
 
 
-def _update_claude_config(mutate):
+def _update_claude_config(mutate, deadline: float | None = None):
     """Read-modify-write the native .claude.json under Claude's own lock.
 
     Claude rewrites this file itself, re-reading it under the same lock. The
@@ -160,7 +171,7 @@ def _update_claude_config(mutate):
     when it changed something; that result is returned. Fails open (None) on
     an unreadable or unparseable config, or if the file keeps changing.
     """
-    with _claude_config_lock():
+    with _claude_config_lock(deadline):
         return _update_claude_config_locked(mutate)
 
 
@@ -291,9 +302,12 @@ def untrust_paths(paths: list[str] | None = None, *, dry_run: bool = False) -> l
             # A no-op result still has rows to report and ledger rows to drop.
             return rows if changed and not dry_run else None
 
-        written = bool(wanted) and _update_claude_config(undo) is not None
+        try:
+            written = bool(wanted) and _update_claude_config(undo) is not None
+        except ClaudeConfigBusy:
+            written = False
         if not dry_run and not written:
-            # The config kept changing under us (or became unreadable): keep
+            # The config kept changing or stayed locked (or became unreadable): keep
             # those ledger rows so a retry can still undo them.
             rows[:] = [row if row["action"] in ("changed-since", "not-recorded")
                        else {"path": row["path"], "action": "retry"} for row in rows]

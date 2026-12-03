@@ -456,16 +456,24 @@ def _complete_claude_create(store, original, *, start_timeout, deadline):
         # deliberately enter a >.15s launcher on a .15s protocol deadline.
         if rem < .3:
             raise NativeEffectIndeterminate("Claude could not start before timeout; retry with more time")
-        from ccx.claude.settings import ensure_trusted_paths
+        from ccx.claude.settings import ClaudeConfigBusy, ensure_trusted_paths
         from ccx.errors import SpawnFailed
         try:
             ensure_trusted_paths([
                 original.record["cwd"],
                 *((original.record.get("createArgs") or {}).get("add_dir") or []),
-            ])
+            ], deadline=None if deadline is None else deadline - .3)
+        except ClaudeConfigBusy as exc:
+            # Nothing launched or recorded: a retry of this worker starts it.
+            raise NativeEffectIndeterminate(f"{exc}; retry with more time") from exc
         except OSError as exc:
             raise SpawnFailed(f"Claude trust settings could not be written: {exc}", short=original.worker_id[:8],
                               phase="settings-io", detail=str(exc)) from exc
+        # Waiting for Claude's config lock may have used the time: stop before
+        # recording a launch, so a retry of this worker still starts it.
+        rem = float('inf') if deadline is None else deadline - time.monotonic()
+        if rem < .3:
+            raise NativeEffectIndeterminate("Claude could not start before timeout; retry with more time")
         if relaunch:
             # Clear the dead launch's start proof so the new host records its
             # own, unless another retry already launched again.

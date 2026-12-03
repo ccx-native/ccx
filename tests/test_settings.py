@@ -651,10 +651,24 @@ def test_trust_write_takes_over_an_abandoned_claude_lock(trust_env, tmp_path):
     assert not lock.exists()
 
 
-def test_trust_write_proceeds_when_claudes_lock_stays_busy(trust_env, tmp_path, monkeypatch):
+def test_trust_write_leaves_everything_untouched_when_claudes_lock_stays_busy(
+        trust_env, tmp_path):
     cfg, _ = trust_env
+    cfg.write_text(json.dumps({"projects": {}}))
     lock = cfg.with_name(cfg.name + ".lock")
     lock.mkdir()
-    monkeypatch.setattr(S, "CLAUDE_CONFIG_LOCK_WAIT_S", .1)
-    assert S.ensure_trusted_paths([str(tmp_path / "w")]) is True
+    with pytest.raises(S.ClaudeConfigBusy):
+        S.ensure_trusted_paths([str(tmp_path / "w")], deadline=time.monotonic() + .1)
+    assert _projects(cfg) == {} and S.trusted_by_ccx() == {}
     assert lock.is_dir()    # someone else's lock is left alone
+
+
+def test_untrust_asks_for_a_retry_while_claudes_lock_stays_busy(trust_env, tmp_path, monkeypatch):
+    cfg, _ = trust_env
+    work = str(tmp_path / "w")
+    S.ensure_trusted_paths([work])
+    cfg.with_name(cfg.name + ".lock").mkdir()
+    monkeypatch.setattr(S, "CLAUDE_CONFIG_LOCK_WAIT_S", .1)
+    assert S.untrust_paths() == [{"path": work, "action": "retry"}]
+    assert _projects(cfg)[work]["hasTrustDialogAccepted"] is True
+    assert work in S.trusted_by_ccx()   # still recorded, so a retry can undo it

@@ -94,7 +94,7 @@ def test_a_slower_retry_leaves_the_relaunched_worker_alone(short_root, tmp_path,
     paused, release = threading.Event(), threading.Event()
     trust = settings.ensure_trusted_paths
 
-    def slow_trust(paths):  # The slower retry stops after deciding to relaunch.
+    def slow_trust(paths, **kwargs):  # The slower retry stops after deciding to relaunch.
         if threading.current_thread().name.startswith("slow"):
             paused.set()
             release.wait(25)
@@ -118,4 +118,26 @@ def test_a_slower_retry_leaves_the_relaunched_worker_alone(short_root, tmp_path,
         assert sent["result"]["delivery"]["status"] == "delivered", sent
     finally:
         release.set()
+        _stop_disposable_original(short_root)
+
+
+def test_create_that_runs_out_of_time_waiting_for_claudes_lock_stays_retryable(
+        short_root, tmp_path, monkeypatch):  # noqa: F811
+    from ccx.claude import settings
+    _first_launch(tmp_path, monkeypatch, short_root, ":", 30)
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / "claude-home" / ".claude.json"
+    monkeypatch.setattr(settings, "CLAUDE_DOTFILE", config)
+    lock = config.with_name(".claude.json.lock")
+    lock.mkdir(parents=True)  # Claude is saving its config
+    try:
+        with pytest.raises(CreatePartialFailure):
+            creation.create(engine="claude", cwd=str(tmp_path), worker_id=A,
+                            permissions="full", deadline=time.monotonic() + .8)
+        store = require_ccx_active(short_root)
+        assert store.native_activation(A)["state"] in {"unprepared", "prepared"}
+        lock.rmdir()
+        _create(8)
+        assert store.native_activation(A)["state"] == "confirmed"
+    finally:
         _stop_disposable_original(short_root)
