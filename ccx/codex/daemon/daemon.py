@@ -212,6 +212,9 @@ class CodexDaemon:
         self._recovery_done: set[tuple[str, str]] = set()
         self._delivery_due: dict[tuple[str, str], int] = {}
         self._delivery_dirs_seen: dict[str, int] = {}
+        # Per worker: receipt file name -> file stamp, for receipts already
+        # resolved (terminal, no unknown native effect). Rescans skip them.
+        self._delivery_files_done: dict[str, dict[str, tuple]] = {}
         self._next_delivery_scan = 0.0
 
     def _start_delivery_recovery(self) -> None:
@@ -234,11 +237,27 @@ class CodexDaemon:
             self._delivery_due[key] = min(self._delivery_due.get(key, deadline_ms), deadline_ms)
         self._start_delivery_recovery()
 
+    def _delivery_file_marks(self, worker_id: str) -> dict[str, tuple]:
+        store = self._uuid_store
+        files: dict[str, tuple] = {}
+        with store.lease():
+            try:
+                with store._gen("semantic-deliveries", "codex", worker_id) as fd, \
+                        os.scandir(fd) as entries:
+                    for entry in entries:
+                        if entry.name.endswith(".json"):
+                            st = entry.stat(follow_symlinks=False)
+                            files[entry.name] = (st.st_ino, st.st_mtime_ns, st.st_size)
+            except FileNotFoundError:
+                pass
+        return files
+
     def _scan_delivery_receipts(self) -> None:
         """Discover crash survivors and pre-daemon IPC gaps from durable state.
 
         Atomic receipt writes change the containing directory's mtime. Scan
-        changed directories only, not the entire history every tick.
+        changed directories only, not the entire history every tick, and in
+        them only receipt files that are new or changed since they resolved.
         """
         from ccx.codex import delivery
         store = self._uuid_store
@@ -254,14 +273,27 @@ class CodexDaemon:
                 continue
             handle = f"codex:{worker_id}"
             try:
-                for receipt in delivery.iter_receipts(handle):
+                files = self._delivery_file_marks(worker_id)
+                done = {name: mark for name, mark in
+                        self._delivery_files_done.get(worker_id, {}).items()
+                        if files.get(name) == mark}
+                changed = {name for name, mark in files.items() if done.get(name) != mark}
+                for receipt in (delivery.iter_receipts(handle, only=changed)
+                                if changed else ()):
                     token = receipt["deliveryId"]
                     if receipt["state"] not in delivery.TERMINAL_STATES:
                         self.track_delivery(worker_id, token, delivery.deadline_at_ms(receipt))
-                    elif receipt.get("nativeEvidenceSha256"):
+                        continue
+                    if receipt.get("nativeEvidenceSha256"):
                         effect = store.read_receipt(handle, "codex-send", token)
                         if effect and effect.get("state") == "submitted-unknown":
                             self.track_delivery(worker_id, token, now_ms())
+                            continue
+                    name = delivery.receipt_file_name(token)
+                    if name in files:
+                        # A rewrite after the stat changes the stamp: reread then.
+                        done[name] = files[name]
+                self._delivery_files_done[worker_id] = done
                 self._delivery_dirs_seen[worker_id] = stamp
             except Exception as error:
                 print(f"ccx codexd: delivery scan deferred {worker_id}: {error}",

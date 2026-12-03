@@ -14,7 +14,7 @@ import os
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Collection, Iterator
 
 from ccx.codex.provenance import new_client_message_id
 
@@ -788,7 +788,8 @@ def fail_if_expired(short: str, delivery_id: str) -> dict[str, Any] | None:
         return updated
 
 
-def _receipt_rows(short: str, *, strict: bool) -> Iterator[dict[str, Any]]:
+def _receipt_rows(short: str, *, strict: bool,
+                  only: Collection[str] | None = None) -> Iterator[dict[str, Any]]:
     """Reuse original Codex integrity distinction: status tolerates damage,
     native-turn ownership decisions must see and refuse unrelated corruption.
     """
@@ -801,7 +802,8 @@ def _receipt_rows(short: str, *, strict: bool) -> Iterator[dict[str, Any]]:
                             owner.worker_id) as fd:
                 with os.scandir(fd) as entries:
                     names = sorted(entry.name for entry in entries
-                                   if entry.name.endswith(".json"))
+                                   if entry.name.endswith(".json")
+                                   and (only is None or entry.name in only))
                 if len(names) > 100000:
                     raise DeliveryReceiptError("Too many Codex delivery records; narrow the request")
                 rows = []
@@ -829,9 +831,18 @@ def _receipt_rows(short: str, *, strict: bool) -> Iterator[dict[str, Any]]:
                 raise
 
 
-def iter_receipts(short: str) -> Iterator[dict[str, Any]]:
-    """Original best-effort status listing; no native ownership decisions."""
-    yield from _receipt_rows(short, strict=False)
+def iter_receipts(short: str, *, only: Collection[str] | None = None
+                  ) -> Iterator[dict[str, Any]]:
+    """Original best-effort status listing; no native ownership decisions.
+
+    ``only`` limits the listing to these receipt file names (see
+    :func:`receipt_file_name`).
+    """
+    yield from _receipt_rows(short, strict=False, only=only)
+
+
+def receipt_file_name(delivery_id: str) -> str:
+    return _key(delivery_id) + ".json"
 
 
 def receipt_for_turn(short: str, turn_id: str) -> dict[str, Any] | None:

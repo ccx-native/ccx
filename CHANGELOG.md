@@ -28,6 +28,9 @@ All notable changes to ccx are documented here. The format follows
   checked that message.
 - Sending to a Claude worker with a time limit longer than 10 minutes no
   longer fails with `invalid_request`.
+- Sending to a Codex worker no longer makes the Codex service reread every
+  earlier message to that worker. With a long history this took about a
+  second of CPU per message; it now reads only new or changed messages.
 
 ## [0.4.1] - 2026-12-02
 
