@@ -233,6 +233,7 @@ import fcntl
 import os
 import signal
 import time
+import uuid
 from typing import Any
 from ccx.constants import NOTIFYD_GENERATION
 from ccx.store.liveness import proc_start_token
@@ -240,6 +241,7 @@ from ccx.notify.paths import (
     daemon_generation_path,
     daemon_lock_path,
     ensure_dirs,
+    registration_path,
 )
 from ccx.notify.deliver import DeliveryDeferred, deliver_to_parent, outstanding_for_parent, payload_for_registration
 from ccx.notify.registry import TERMINAL_REGISTRATION_STATES, _current_worker_name, iter_registrations, mutate_registration, now_ms, prune_terminal_registrations
@@ -256,6 +258,63 @@ MAX_BACKOFF_S = 30.0
 
 
 EXTERNAL_PARENT_EXPIRY_MS = 60 * 60 * 1000
+
+
+# An armed send/notify row is re-checked at once when a file its settlement
+# reads changes, and otherwise at this interval. A check costs tens of
+# milliseconds; most ticks have nothing new to see.
+RECHECK_S = 10.0
+
+
+PRUNE_INTERVAL_S = 60 * 60.0
+
+
+def _settlement_inputs(store, reg: dict[str, Any]) -> tuple | None:
+    """Stat signature of what an armed worker row's settlement reads.
+
+    That is the row itself, the worker's sidecars and its receipt folders.
+    ``None`` means check every tick: a row with a frozen payload, a
+    controller run, or orchestration settlement, which follows other rows.
+    """
+    worker = reg.get("worker") if isinstance(reg.get("worker"), dict) else {}
+    engine, worker_id = worker.get("engine"), worker.get("workerId")
+    if (reg.get("payload") is not None or reg.get("settlementMode") is not None
+            or engine not in {"claude", "codex"} or not isinstance(worker_id, str)):
+        return None
+    try:
+        if str(uuid.UUID(worker_id)) != worker_id:
+            return None
+    except ValueError:
+        return None
+    root = store.pointer.generation_root
+    paths = [registration_path(str(reg.get("eventId")))]
+    paths += sorted((root / "receipts").glob(f"*/{engine}/{worker_id}"))
+    signature: list[tuple] = []
+    try:
+        for path in paths:
+            st = path.stat()
+            signature.append((str(path), st.st_ino, st.st_mtime_ns, st.st_size))
+        with os.scandir(root / "workers" / engine / worker_id) as entries:
+            for entry in entries:
+                st = entry.stat(follow_symlinks=False)
+                signature.append((entry.name, st.st_ino, st.st_mtime_ns, st.st_size))
+    except OSError:
+        return None
+    return tuple(sorted(signature))
+
+
+def _due_for_check(store, reg: dict[str, Any], seen: dict[str, tuple],
+                   now: float) -> bool:
+    """Whether to run this row's settlement now; records the check in ``seen``."""
+    event_id = str(reg.get("eventId"))
+    signature = _settlement_inputs(store, reg)
+    if signature is None:
+        return True
+    last = seen.get(event_id)
+    if last is not None and last[0] == signature and now - last[1] < RECHECK_S:
+        return False
+    seen[event_id] = (signature, now)
+    return True
 
 
 def _retry_delay(attempts: int) -> float:
@@ -445,9 +504,17 @@ def run() -> int:
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     empty_since: float | None = None
+    checked: dict[str, tuple] = {}
+    pruned_at = time.monotonic()
     try:
         while not stopping:
             store.revalidate()
+            if time.monotonic() - pruned_at >= PRUNE_INTERVAL_S:
+                pruned_at = time.monotonic()
+                try:
+                    prune_terminal_registrations()
+                except Exception:
+                    pass
             registration_snapshot = iter_registrations(
                 include_terminal=True
             )
@@ -455,9 +522,14 @@ def run() -> int:
                 reg for reg in registration_snapshot
                 if reg.get("state") not in TERMINAL_REGISTRATION_STATES
             ]
+            active_ids = {str(reg.get("eventId")) for reg in registrations}
+            for event_id in [key for key in checked if key not in active_ids]:
+                del checked[event_id]
             if registrations:
                 empty_since = None
                 for reg in registrations:
+                    if not _due_for_check(store, reg, checked, time.monotonic()):
+                        continue
                     store.revalidate()
                     process_registration(
                         reg, registration_snapshot=registration_snapshot

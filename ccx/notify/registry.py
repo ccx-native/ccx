@@ -522,30 +522,54 @@ def public_registration(value: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-_VALID_TERMINAL_ROWS: set[tuple[str, int, int, int]] = set()
+# Parsed rows by path, with the (inode, mtime, size) they were read at and the
+# ACTIVE generation they were validated under. A settled row never changes
+# again and an armed one changes only by atomic replace, so notifyd, which
+# reads every row each 0.35 s tick, re-parses and re-validates only the files
+# that changed. Rows here are shared: read-only.
+_ROW_CACHE: dict[str, tuple[tuple[int, int, int, str], dict[str, Any]]] = {}
 
 
 def iter_registrations(*, include_terminal: bool = False,
                        strict: bool = False) -> list[dict[str, Any]]:
-    """Read current notification rows without hiding damaged inventory."""
+    """Read current notification rows without hiding damaged inventory.
+
+    Returned rows are shared with later calls; treat them as read-only.
+    """
+    global _ROW_CACHE
+    from ccx import constants
     from ccx.notify.select import _original_notification_registration
+    from ccx.store.root import require_ccx_active
     ensure_dirs()
     values: list[dict[str, Any]] = []
-    if strict:
-        from ccx import constants
-        from ccx.store.root import require_ccx_active
+    try:
         generation = require_ccx_active(constants.CCX_ROOT).generation
+    except Exception:
+        if strict:
+            raise
+        generation = ""  # Every row then fails validation, cached or not.
 
     directory = registrations_dir().absolute()  # entry paths, never symlink targets
     invalid: list[str] = []
+    cache: dict[str, tuple[tuple[int, int, int, str], dict[str, Any]]] = {}
     for path in sorted(directory.glob("*.json")):
+        key = str(path)
         try:
             st = path.stat()
-            value = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except OSError:
             invalid.append(f"{path} (unreadable JSON)")
             continue
-        version_key = (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
+        version_key = (st.st_ino, st.st_mtime_ns, st.st_size, generation)
+        cached = _ROW_CACHE.get(key)
+        validated = cached is not None and cached[0] == version_key
+        if validated:
+            value = cached[1]
+        else:
+            try:
+                value = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                invalid.append(f"{path} (unreadable JSON)")
+                continue
         if not isinstance(value, dict):
             invalid.append(f"{path} (invalid row)")
             continue
@@ -556,23 +580,24 @@ def iter_registrations(*, include_terminal: bool = False,
             continue  # Recognizable pre-migration or foreign generation: inert.
         terminal = value.get("state") in TERMINAL_REGISTRATION_STATES
         if terminal and not include_terminal and not strict:
+            if validated:
+                cache[key] = cached  # A cached row is always a validated row.
             continue  # strict callers must still see damaged settled rows
-        # A settled row never changes again, so one successful validation per
-        # file version is enough; notifyd re-reads every row each 0.35 s tick.
-        if not (terminal and version_key in _VALID_TERMINAL_ROWS):
+        # A strict caller re-validates an active row every time: its owner may
+        # have changed. Elsewhere one validation per file version is enough;
+        # notifyd validates again before it acts on a row.
+        if not validated or (strict and not terminal):
             try:
                 _original_notification_registration(value)
             except Exception:
                 # Normal notify supervision remains permissive to legacy rows.
                 invalid.append(f"{path} (invalid active row)")
                 continue
-            if terminal:
-                if len(_VALID_TERMINAL_ROWS) > 4096:
-                    _VALID_TERMINAL_ROWS.clear()
-                _VALID_TERMINAL_ROWS.add(version_key)
+        cache[key] = (version_key, value)
         if terminal and not include_terminal:
             continue
         values.append(value)
+    _ROW_CACHE = cache
     if strict and invalid:
         raise SessionUnavailable(
             "notification inventory incomplete: " + "; ".join(invalid)

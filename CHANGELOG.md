@@ -3,6 +3,18 @@
 All notable changes to ccx are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- When a Claude worker crashes or is killed in the middle of a turn, the
+  calling worker is now notified, with status `unknown` and the reason.
+  Before, that notification waited forever.
+- The notification service no longer keeps a CPU core about 15–25% busy
+  while it waits. It rereads a notification only when the worker's files
+  change, or every 10 seconds. It also removes old delivered notifications
+  every hour, not only when it starts.
+
 ## [0.4.1] - 2026-12-02
 
 ### Fixed
