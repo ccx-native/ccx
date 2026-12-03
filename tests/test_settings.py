@@ -2,6 +2,8 @@ from __future__ import annotations
 import ccx.cli.commands.control as commands_control
 
 import json
+import os
+import time
 import pytest
 
 from ccx.claude import settings as S
@@ -599,3 +601,60 @@ def test_mac_untrust_does_not_migrate_historical_nfd_ledger_entry(
         {"path": nfc, "action": "not-recorded"}]
     assert _projects(cfg) == {nfd: {"hasTrustDialogAccepted": True}}
     assert set(S.trusted_by_ccx()) == {nfd}
+
+
+def _claude_locked_save(cfg, ready, release, change):
+    """Claude's save: take the lock, read, wait, write its change, release."""
+    lock = cfg.with_name(cfg.name + ".lock")
+    while True:
+        try:
+            os.mkdir(lock)
+            break
+        except FileExistsError:
+            time.sleep(.005)
+    doc = json.loads(cfg.read_text())
+    ready.set()
+    release.wait(5)
+    doc.update(change)
+    cfg.write_text(json.dumps(doc))
+    os.rmdir(lock)
+
+
+def test_trust_write_waits_for_claudes_own_config_save(trust_env, tmp_path):
+    import threading
+    cfg, _ = trust_env
+    cfg.write_text(json.dumps({"projects": {}}))
+    ready, release = threading.Event(), threading.Event()
+    claude = threading.Thread(target=_claude_locked_save,
+                              args=(cfg, ready, release, {"numStartups": 2}))
+    claude.start()
+    assert ready.wait(5)
+    trust = threading.Thread(target=S.ensure_trusted_paths, args=([str(tmp_path / "w")],))
+    trust.start()
+    time.sleep(.2)          # ccx is waiting on Claude's lock, not writing
+    release.set()
+    claude.join(5)
+    trust.join(5)
+    doc = json.loads(cfg.read_text())
+    assert doc["numStartups"] == 2
+    assert doc["projects"][str(tmp_path / "w")]["hasTrustDialogAccepted"] is True
+    assert not cfg.with_name(cfg.name + ".lock").exists()
+
+
+def test_trust_write_takes_over_an_abandoned_claude_lock(trust_env, tmp_path):
+    cfg, _ = trust_env
+    lock = cfg.with_name(cfg.name + ".lock")
+    lock.mkdir()
+    old = time.time() - S.CLAUDE_CONFIG_LOCK_STALE_S - 5
+    os.utime(lock, (old, old))
+    assert S.ensure_trusted_paths([str(tmp_path / "w")]) is True
+    assert not lock.exists()
+
+
+def test_trust_write_proceeds_when_claudes_lock_stays_busy(trust_env, tmp_path, monkeypatch):
+    cfg, _ = trust_env
+    lock = cfg.with_name(cfg.name + ".lock")
+    lock.mkdir()
+    monkeypatch.setattr(S, "CLAUDE_CONFIG_LOCK_WAIT_S", .1)
+    assert S.ensure_trusted_paths([str(tmp_path / "w")]) is True
+    assert lock.is_dir()    # someone else's lock is left alone

@@ -114,16 +114,57 @@ def _trust_lock():
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def _update_claude_config(mutate):
-    """Read-modify-write the native .claude.json with compare-and-swap.
+# Claude saves .claude.json holding a lock directory beside it, refreshed
+# while held and treated as abandoned after 10 s without a refresh.
+CLAUDE_CONFIG_LOCK_STALE_S = 10
+CLAUDE_CONFIG_LOCK_WAIT_S = 5
 
-    Claude rewrites this file itself. Re-reading it just before the replace and
-    starting over when its bytes moved keeps our write from erasing a
-    concurrent one; the remaining window is the rename itself. ``mutate``
-    edits the parsed document in place and returns a truthy result when it
-    changed something; that result is returned. Fails open (None) on an
-    unreadable or unparseable config, or if the file keeps changing.
+
+@contextlib.contextmanager
+def _claude_config_lock():
+    """Hold Claude's own .claude.json lock, so Claude can't save over our change.
+
+    Claude re-reads the file under this lock before each save. If the lock
+    stays busy, proceed without it rather than block a worker's start.
     """
+    path = CLAUDE_DOTFILE.with_name(CLAUDE_DOTFILE.name + ".lock")
+    CLAUDE_DOTFILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    deadline = time.monotonic() + CLAUDE_CONFIG_LOCK_WAIT_S
+    held = False
+    while not held and time.monotonic() < deadline:
+        try:
+            os.mkdir(path, 0o700)
+            held = True
+        except FileExistsError:
+            with contextlib.suppress(OSError):
+                if time.time() - path.stat().st_mtime > CLAUDE_CONFIG_LOCK_STALE_S:
+                    os.rmdir(path)  # Abandoned by a process that died.
+                    continue
+            time.sleep(.02)
+        except OSError:
+            break
+    try:
+        yield
+    finally:
+        if held:
+            with contextlib.suppress(OSError):
+                os.rmdir(path)
+
+
+def _update_claude_config(mutate):
+    """Read-modify-write the native .claude.json under Claude's own lock.
+
+    Claude rewrites this file itself, re-reading it under the same lock. The
+    compare-and-swap below still covers a writer that skips the lock.
+    ``mutate`` edits the parsed document in place and returns a truthy result
+    when it changed something; that result is returned. Fails open (None) on
+    an unreadable or unparseable config, or if the file keeps changing.
+    """
+    with _claude_config_lock():
+        return _update_claude_config_locked(mutate)
+
+
+def _update_claude_config_locked(mutate):
     for _ in range(_CAS_ATTEMPTS):
         before = _read_config_bytes()
         if before is False:
