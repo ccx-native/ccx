@@ -391,8 +391,8 @@ def _require_claude_fork_ready(store, original, record: dict) -> dict:
     return record
 
 
-def _claude_start_never_ran(store, original) -> bool:
-    """Whether a submitted launch ended with nothing run in Claude.
+def _claude_launch_that_ran_nothing(store, original) -> dict | None:
+    """The lifecycle of a submitted launch that ended with nothing run, else None.
 
     Its host and Claude process are gone (even when the host died before it
     could record that), and the conversation is still empty. Claude may have
@@ -404,15 +404,16 @@ def _claude_start_never_ran(store, original) -> bool:
     lifecycle = record.get("lifecycle") or {}
     transcript = record.get("transcript")
     if not (isinstance(transcript, str) and transcript):
-        return False
+        return None
     try:
         empty = os.path.getsize(transcript) == 0
     except FileNotFoundError:
         empty = True
     except OSError:
-        return False
-    return (empty and host_gone(lifecycle)
-            and not owned_pid_alive(lifecycle.get("workerPid"), lifecycle.get("workerStart")))
+        return None
+    ran_nothing = (empty and host_gone(lifecycle)
+                   and not owned_pid_alive(lifecycle.get("workerPid"), lifecycle.get("workerStart")))
+    return lifecycle if ran_nothing else None
 
 
 def _complete_claude_create(store, original, *, start_timeout, deadline):
@@ -429,8 +430,8 @@ def _complete_claude_create(store, original, *, start_timeout, deadline):
         raise NativeEffectIndeterminate("Claude is not ready to start; check worker status")
     # A launch whose host ended before Claude started a session (a boot
     # stall at a trust prompt, for example) ran nothing: launch it again.
-    relaunch = (activation["state"] == "submitted-unknown"
-                and _claude_start_never_ran(store, original))
+    relaunch = (_claude_launch_that_ran_nothing(store, original)
+                if activation["state"] == "submitted-unknown" else None)
     if activation["state"] != "submitted-unknown" or relaunch:
         if original.record.get("origin") == "ccx-import":
             from ccx.claude.external import exact_import_candidate, import_eligibility
@@ -466,12 +467,17 @@ def _complete_claude_create(store, original, *, start_timeout, deadline):
             raise SpawnFailed(f"Claude trust settings could not be written: {exc}", short=original.worker_id[:8],
                               phase="settings-io", detail=str(exc)) from exc
         if relaunch:
-            # The earlier launch's start proof never confirmed this create and
-            # its processes are gone; the new host records its own.
-            stale = (store.record(original.worker).get("lifecycle") or {}).get("nativeStartProof")
-            if stale is not None:
-                store.mutate_record(original.worker, patches={"lifecycle.nativeStartProof": None},
-                                    expect={"lifecycle.nativeStartProof": stale})
+            # Clear the dead launch's start proof so the new host records its
+            # own, unless another retry already launched again.
+            from ccx.store.root import RecordConflict
+            try:
+                store.mutate_record(
+                    original.worker, patches={"lifecycle.nativeStartProof": None},
+                    expect={f"lifecycle.{key}": relaunch.get(key)
+                            for key in ("nativeStartProof", "hostPid", "hostStart")})
+            except RecordConflict:
+                relaunch = None
+        if relaunch:
             try:
                 proof = submit_original_claude_start(store, original, min(2., rem),
                                                      deadline=deadline)
@@ -480,7 +486,7 @@ def _complete_claude_create(store, original, *, start_timeout, deadline):
             else:
                 return _require_claude_fork_ready(store, original, reconcile_submitted_native(
                     store, original, original_receipt=proof).record)
-        else:
+        elif activation["state"] != "submitted-unknown":
             try:
                 accepted = activate_prepared_worker(
                     store, original,

@@ -19,8 +19,11 @@ def host_gone(lifecycle: dict) -> bool:
     return lifecycle.get("state") in {"dead", "crashed", "idle-killed", "budget-stopped"}
 
 
-def recorded_turn_ref(handle: str, delivery_id: str, event: dict) -> str | None:
-    """Find the original managed start enclosing this exact native user row."""
+def recorded_turn_ref(handle: str, delivery_id: str | None, event: dict) -> str | None:
+    """Find the original managed start enclosing this exact native user row.
+
+    ``delivery_id=None`` accepts a turn opened by any delivery.
+    """
     boundary = event["boundary"]
     best = None
     try:
@@ -35,7 +38,8 @@ def recorded_turn_ref(handle: str, delivery_id: str, event: dict) -> str | None:
                 offset = row.get("report_start_offset")
                 if (row.get("type") == "turn_start"
                         and row.get("epoch") == boundary.get("hostEpoch")
-                        and row.get("delivery_id") in (None, delivery_id)
+                        and (delivery_id is None
+                             or row.get("delivery_id") in (None, delivery_id))
                         and isinstance(row.get("turn_ref"), str)
                         and row["turn_ref"] != boundary.get("targetTurnRef")
                         and type(offset) is int
@@ -123,11 +127,15 @@ def recover_stopped(store, handle: str, delivery_id: str | None = None, *,
                 if event is not None:
                     boundary = event["boundary"]
                     placement = "current_turn" if event["kind"] == "consumed" else "new_turn"
+                    ref = boundary.get("targetTurnRef")
                     if placement == "current_turn" and _taken_by_later_turn(
-                            owner.worker, transcript, boundary.get("targetTurnRef"), event):
-                        placement = "new_turn"
-                    ref = (boundary.get("targetTurnRef") if placement == "current_turn"
-                           else recorded_turn_ref(owner.worker, token, event) or new_turn_ref())
+                            owner.worker, transcript, ref, event):
+                        # It joined the later turn: take that turn's ref when
+                        # recorded, so its reply stays reachable.
+                        ref = recorded_turn_ref(owner.worker, None, event)
+                        placement = "current_turn" if ref else "new_turn"
+                    if placement == "new_turn":
+                        ref = recorded_turn_ref(owner.worker, token, event) or new_turn_ref()
                     claim = {k: boundary[k] for k in ("sessionId", "device", "inode", "hostEpoch")}
                     claim["promptId"] = event.get("prompt_id")
                     result = delivery.mark_accepted(

@@ -234,3 +234,42 @@ def test_claude_steer_taken_by_a_later_turn_while_the_host_was_stopped(hosted, t
                mode="auto")
     assert sent["result"]["delivery"]["placement"] == "new_turn"
     assert sent["result"]["delivery"]["turn_ref"] != first
+
+
+@pytest.mark.parametrize("opener", ["another-delivery", None])
+def test_recovered_steer_joins_a_recorded_later_turn_and_keeps_its_reply(hosted, tmp_path,  # noqa: F811
+                                                                         opener):
+    from test_claude_simple_restart import kill_fixture
+    from test_notify_receiptless import _claude_hook_events
+    from ccx.store.paths import events_ndjson_path
+    handle, store, native, _ = hosted
+    first = _original_busy(handle)
+    text = "steer consumed in successor"
+    _admit_steer(handle, "recover-steer", text, mode="auto")
+    eventually(native.read_bytes, lambda raw: text.encode() in raw)
+    _release_gate(tmp_path, 1, "consume", "later_turn")
+    eventually(lambda: reconcile_turn(handle, delivery_id="first-turn-R"),
+               lambda view: view["status"] == "settled")
+    record = store.record(A)
+    os.kill(record["lifecycle"]["hostPid"], signal.SIGSTOP)
+    _release_gate(tmp_path, 1, "later")
+    eventually(Path(record["transcript"]).read_bytes, lambda raw: b"Later turn reply" in raw)
+    kill_fixture(store)
+    # The host had recorded the later turn before it stopped.
+    rows = [json.loads(line) for line in events_ndjson_path(A).read_text().splitlines()]
+    ended = next(row for row in rows if row.get("type") == "turn_complete"
+                 and row.get("turn_ref") == first)
+    later, eof = "ccx-turn:claude:v1:later-turn", Path(record["transcript"]).stat().st_size
+    _claude_hook_events(
+        store,
+        {"type": "turn_start", "epoch": ended["epoch"], "turn_ref": later, "turn": 2,
+         "report_start_offset": ended["transcript_offset"], "delivery_id": opener},
+        {"type": "turn_complete", "epoch": ended["epoch"], "turn_ref": later, "turn": 2,
+         "transcript_offset": eof},
+        {"type": "turn_start", "epoch": ended["epoch"], "turn_ref": later + "-next", "turn": 3,
+         "report_start_offset": eof})
+    sent = rpc(store, "turn.deliver", target=handle, text=text, delivery_id="recover-steer",
+               mode="auto")
+    assert sent["result"]["delivery"]["turn_ref"] == later
+    report = rpc(store, "worker.report", target=handle, turn_ref=later)
+    assert report["result"]["text"] == "Later turn reply", report

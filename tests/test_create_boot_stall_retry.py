@@ -81,3 +81,41 @@ def test_create_retry_relaunches_a_claude_that_ran_nothing(short_root, tmp_path,
         assert store.native_activation(A)["state"] == "confirmed"
     finally:
         _stop_disposable_original(short_root)
+
+
+def test_a_slower_retry_leaves_the_relaunched_worker_alone(short_root, tmp_path, monkeypatch):  # noqa: F811
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from ccx.claude import settings
+    from test_turn_deliver import rpc
+    _first_launch(tmp_path, monkeypatch, short_root, "sleep 3", 30)
+    monkeypatch.chdir(tmp_path)
+    store = require_ccx_active(short_root)
+    paused, release = threading.Event(), threading.Event()
+    trust = settings.ensure_trusted_paths
+
+    def slow_trust(paths):  # The slower retry stops after deciding to relaunch.
+        if threading.current_thread().name.startswith("slow"):
+            paused.set()
+            release.wait(25)
+        return trust(paths)
+
+    try:
+        with pytest.raises(CreatePartialFailure):
+            _create(1.5)
+        _eventually(lambda: store.record(A)["lifecycle"].get("nativeStartProof"))
+        _stop_disposable_original(short_root)
+        monkeypatch.setattr(settings, "ensure_trusted_paths", slow_trust)
+        with ThreadPoolExecutor(1, thread_name_prefix="slow") as pool:
+            slower = pool.submit(_create, 15)
+            assert paused.wait(6)
+            _create(8)
+            release.set()
+            slower.result()
+        assert store.record(A)["lifecycle"].get("nativeStartProof")
+        sent = rpc(store, "turn.deliver", target="claude:" + A, text="follow-up",
+                   delivery_id="after-two-retries", mode="auto", timeout_ms=4000)
+        assert sent["result"]["delivery"]["status"] == "delivered", sent
+    finally:
+        release.set()
+        _stop_disposable_original(short_root)
