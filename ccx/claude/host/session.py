@@ -67,6 +67,8 @@ from ccx.ops.context_events import ContextChanges
 from ccx.ops.semantics import KIND_ELICITATION, KIND_PERMISSION, elicitation_response_problem
 from ccx.constants import (
     BOOT_TIMEOUT_S,
+    GATE_CLOSE_GRACE_S,
+    GATE_DECISION_COLLECT_S,
     INTERRUPT_CONFIRM_S,
     INTERRUPT_CONTINUED_ACTIVITY_GRACE_S,
     INTERRUPT_NATIVE_POLL_S,
@@ -689,6 +691,10 @@ def _run_host(args):
         # request id: only the worker terminal (ccx attach) can answer it.
         "observed_input": None,
         "permission_decisions": {},
+        # Decided gates whose relay has not collected the decision yet, and
+        # when the last one was collected: Claude's dialog for that request is
+        # still on screen until then (see gate_release_settling).
+        "gate_release": {"pending": {}, "collected_at": 0.0},
         "permission_counter": 0,
         # Native /compact is a local slash-command, not a normal user prompt.
         # While active, the host watches the transcript for compact_boundary or
@@ -1214,6 +1220,25 @@ def _run_host(args):
         return permission_preview(
             state.get("pending_permission") or state.get("observed_input"))
 
+    def decide_gate(request_id, decision: dict) -> None:
+        """Store a decision for the relay; Claude's dialog stays open until it's collected."""
+        state["permission_decisions"][request_id] = decision
+        state["gate_release"]["pending"][request_id] = time.time()
+
+    def gate_release_settling(now: float) -> bool:
+        """Whether a just-decided dialog may still be on screen.
+
+        Claude draws a permission or question dialog while its
+        PermissionRequest hook waits for ccx. A paste and Enter typed before
+        the relay hands Claude the decision answer that dialog instead (the
+        paste became an AskUserQuestion answer). Hold PTY input until the
+        relay collected the decision and Claude had a moment to close it.
+        """
+        release = state["gate_release"]
+        release["pending"] = {rid: at for rid, at in release["pending"].items()
+                              if now - at < GATE_DECISION_COLLECT_S}
+        return bool(release["pending"]) or now - release["collected_at"] < GATE_CLOSE_GRACE_S
+
     def release_gate_request(req: dict, reason: str, event_type: str | None = None,
                              **extra) -> None:
         """Answer one brokered request with its kind's no-decision default.
@@ -1222,11 +1247,11 @@ def _run_host(args):
         (dismissed, so the MCP server records no decision on the user's
         behalf). The still-blocked relay poller picks the decision up."""
         if req.get("kind") == KIND_ELICITATION:
-            state["permission_decisions"][req["id"]] = {"action": "cancel", "reason": reason}
+            decide_gate(req["id"], {"action": "cancel", "reason": reason})
             event = {"type": event_type or "elicitation_resolved", "request_id": req["id"],
                      "server": req.get("server"), "action": "cancel"}
         else:
-            state["permission_decisions"][req["id"]] = {"decision": "deny", "reason": reason}
+            decide_gate(req["id"], {"decision": "deny", "reason": reason})
             event = {"type": event_type or "permission_rejected", "request_id": req["id"],
                      "tool": req.get("tool_name")}
         event.update(extra)
@@ -2581,7 +2606,7 @@ def _run_host(args):
         active = state.get("active_turn_ref")
         gated = (input_surface_write_blocked(state) or state.get("compacting") is not None
                  or state.get("pending_permission") or state.get("observed_input")
-                 or state.get("permission_queue"))
+                 or state.get("permission_queue") or gate_release_settling(now))
         interrupt = state.get("interrupt_observation") or {}
         stopping = (active is not None and
                     (active == state.get("stop_held_turn_ref")
@@ -3378,7 +3403,7 @@ def _run_host(args):
             resolved = {"action": action, "reason": msg.get("reason") or f"{action} by ccx"}
             if action == "accept" and req.get("mode") != "url":
                 resolved["content"] = content or {}
-            state["permission_decisions"][req["id"]] = resolved
+            decide_gate(req["id"], resolved)
             event = {"type": "elicitation_resolved", "request_id": req["id"],
                      "server": req.get("server"), "action": action}
             response_id = msg.get("response_id")
@@ -3393,6 +3418,9 @@ def _run_host(args):
         elif op == "permission-poll":
             request_id = msg.get("request_id")
             decision = state["permission_decisions"].pop(request_id, None)
+            if state["gate_release"]["pending"].pop(request_id, None) is not None:
+                state["gate_release"]["collected_at"] = time.time()
+                broadcast({"type": "gate_decision_collected", "request_id": request_id})
             reply = {"ok": True, "request_id": request_id, "decision": decision}
             pending = state.get("pending_permission") or {}
             if decision is None and pending.get("id") != request_id and not any(
@@ -3426,7 +3454,7 @@ def _run_host(args):
                 "decision": decision,
                 "reason": msg.get("reason") or ("approved by ccx" if decision == "allow" else "rejected by ccx"),
             }
-            state["permission_decisions"][req["id"]] = resolved
+            decide_gate(req["id"], resolved)
             event = {"type": "permission_approved" if decision == "allow" else "permission_rejected",
                      "request_id": req["id"], "tool": req.get("tool_name")}
             reply = {"ok": True, "request_id": req["id"], "decision": decision}
@@ -3475,7 +3503,7 @@ def _run_host(args):
                 "updatedInput": updated_input,
                 "userModified": True,
             }
-            state["permission_decisions"][req["id"]] = resolved
+            decide_gate(req["id"], resolved)
             answer_event = {
                 "type": "question_answered",
                 "request_id": req["id"],

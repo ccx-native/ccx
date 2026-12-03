@@ -21,7 +21,8 @@ class FakePTY:
         self.count = 7
         self.output = bytearray(b'old [Image #7]')
         self.state = {'pty_buf': self.output, 'current': H.S.IDLE,
-                      'last_pty_read': self.now, 'active_turn_ref': None}
+                      'last_pty_read': self.now, 'active_turn_ref': None,
+                      'gate_release': {'pending': {}, 'collected_at': 0.0}}
         self.clock = SimpleNamespace(monotonic=lambda: self.now, time=lambda: self.now,
                                      sleep=self.advance)
         monkeypatch.setattr(P, 'time', self.clock)
@@ -72,7 +73,7 @@ def host_env(fake, *, native_reconcile=False):
     names = {"stage_paste", "write_paste", "semantic_stage", "semantic_fail",
              "semantic_delivery_pump", "semantic_user_prompt", "semantic_target_completed",
              "semantic_foreign_turn_start", "semantic_cancel_pending", "reclaim_missed_turn",
-             "handle_client_msg", "current_semantic_slot"}
+             "handle_client_msg", "current_semantic_slot", "gate_release_settling"}
     if native_reconcile:
         names.update({"reconcile_semantic_delivery", "semantic_new_turn_ref"})
     bodies = [n for n in runner.body if isinstance(n, ast.FunctionDef) and n.name in names]
@@ -669,3 +670,32 @@ def test_no_paste_ends_in_a_focus_report(text, rows):
     pastes = claude_pastes(payload)
     assert len(pastes) == count and None not in pastes
     assert "".join(pastes) == text
+
+
+def test_no_paste_until_a_decided_dialog_is_collected_and_closed(monkeypatch):
+    """Claude's question/permission dialog stays open until the hook relay
+    collects ccx's decision; a paste and Enter before that answer the dialog."""
+    fake = FakePTY(monkeypatch)
+    env, slot, _, failures, charges = host_env(fake)
+    release = fake.state["gate_release"]
+    release["pending"]["gate"] = fake.now
+    tick(env, fake, count=6)
+    assert not fake.writes and "clear_unstuck_at" not in slot
+    # The relay collected the decision: wait out Claude's close grace.
+    release["pending"].clear()
+    release["collected_at"] = fake.now
+    tick(env, fake, seconds=.2, count=4)
+    assert not fake.writes
+    until(env, fake, lambda: "clear_unstuck_at" in slot)
+    assert fake.writes[0][0] >= release["collected_at"] + H.GATE_CLOSE_GRACE_S
+    assert not failures and not charges
+
+
+def test_an_uncollected_decision_stops_holding_input_after_the_limit(monkeypatch):
+    fake = FakePTY(monkeypatch)
+    env, slot, _, _, _ = host_env(fake)
+    fake.state["gate_release"]["pending"]["gate"] = fake.now
+    tick(env, fake, seconds=1, count=int(H.GATE_DECISION_COLLECT_S) - 1)
+    assert not fake.writes
+    until(env, fake, lambda: "clear_unstuck_at" in slot)
+    assert not fake.state["gate_release"]["pending"]

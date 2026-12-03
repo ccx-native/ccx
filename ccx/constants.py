@@ -166,6 +166,12 @@ SPAWN_LAUNCHER_GRACE_S = 20.0         # headroom over sock-wait for the launcher
 NB_TERMINAL_CONFIRM_S = 30            # confirm a real user turn lands after terminal-bg queuedPrompt+respawn
 PERMISSION_HOOK_TIMEOUT_S = float(os.environ.get("CCX_PERMISSION_HOOK_TIMEOUT_S", 6 * 60 * 60))
 PERMISSION_POLL_INTERVAL_S = 0.25
+# After ccx decides a permission/question, Claude's dialog stays on screen
+# until the hook relay collects the decision (it polls every 0.25 s). No PTY
+# input is typed until then plus a short grace; a relay that never collects
+# (it died) stops holding input after the collect limit.
+GATE_CLOSE_GRACE_S = 1.0
+GATE_DECISION_COLLECT_S = 10.0
 
 # --- generic CCX event stream ----------------------------------------------
 # Every event a host broadcasts (state changes, tool boundaries, subagent

@@ -1199,3 +1199,4 @@ def test_generated_full_uuid_mcp_elicitation_typed_schema_and_cli_response(
     elicited = json.loads(replies[-1]["stdout"])["hookSpecificOutput"]
     assert elicited["action"] == "accept" and elicited["content"] == {"title": "Text"}
     assert not (constants.CCX_ROOT / "sessions").exists()
+

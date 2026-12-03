@@ -7,6 +7,14 @@ All notable changes to ccx are documented here. The format follows
 
 ### Fixed
 
+- A message sent to a Claude worker right after answering its question
+  (`input.answer`, `ccx answer`) could become the answer itself. Claude keeps
+  its question box on screen until it receives ccx's answer, and the message
+  was typed into that box, so the question was answered with the message's
+  text, the real answer was lost, and the message ran a second time later.
+  The same could happen right after approving or rejecting a permission.
+  CCX now waits until Claude has received the answer, plus one second,
+  before it types the next message.
 - When a Claude worker crashes or is killed in the middle of a turn, the
   calling worker is now notified, with status `unknown` and the reason.
   Before, that notification waited forever.
