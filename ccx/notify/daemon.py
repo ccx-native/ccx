@@ -272,7 +272,8 @@ PRUNE_INTERVAL_S = 60 * 60.0
 def _settlement_inputs(store, reg: dict[str, Any]) -> tuple | None:
     """Stat signature of what an armed worker row's settlement reads.
 
-    That is the row itself, the worker's sidecars and its receipt folders.
+    That is the row itself, the worker's sidecars, its receipt folders and
+    its delivery folder (each receipt write is an atomic rename into it).
     ``None`` means check every tick: a row with a frozen payload, a
     controller run, or orchestration settlement, which follows other rows.
     """
@@ -289,6 +290,9 @@ def _settlement_inputs(store, reg: dict[str, Any]) -> tuple | None:
     root = store.pointer.generation_root
     paths = [registration_path(str(reg.get("eventId")))]
     paths += sorted((root / "receipts").glob(f"*/{engine}/{worker_id}"))
+    deliveries = root / "semantic-deliveries" / engine / worker_id
+    if deliveries.is_dir():
+        paths.append(deliveries)
     signature: list[tuple] = []
     try:
         for path in paths:

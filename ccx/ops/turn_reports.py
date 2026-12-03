@@ -208,7 +208,7 @@ def codex_compaction_turn(
 
 
 def _codex_journal_contradicts(
-    child: str, record: dict, thread_id: str, turn_id: str,
+    child: str, record: dict, thread_id: str, turn_id: str, thread: dict | None = None,
 ) -> bool:
     """Does the local journal say anything against R being a completed turn?
 
@@ -219,7 +219,12 @@ def _codex_journal_contradicts(
 
     journal = read_journal(child)
     index = build_index(journal, health=record.get("evidence"))
-    if _compaction_turn(record, turn_id, _journal_item_types(index, turn_id)):
+    # A degraded journal can miss items; the verified native history adds them.
+    types = _journal_item_types(index, turn_id)
+    for turn in (thread or {}).get("turns") or []:
+        if isinstance(turn, dict) and turn.get("id") == turn_id:
+            types |= _turn_item_types(turn)
+    if _compaction_turn(record, turn_id, types):
         return True
     events = [event for event in journal.events if event.get("turnId") == turn_id]
     if any(event.get("threadId") != thread_id for event in events):
@@ -363,7 +368,7 @@ def exact_report(
                 and turn.get("status") == "completed"
                 for turn in thread.get("turns") or [])
             if (thread is None or (started and not native_done)
-                    or _codex_journal_contradicts(child, record, original, turn_id)):
+                    or _codex_journal_contradicts(child, record, original, turn_id, thread)):
                 if started:
                     raise OperationConflict("Codex turn is not complete; wait before reporting")
                 raise SessionUnavailable("Codex completion record is missing; check status")

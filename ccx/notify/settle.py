@@ -460,6 +460,19 @@ def _original_codex_settlement(reg: dict[str, Any]) -> dict[str, Any] | None:
             or receipt.get("callerMetadata") != operation.get("callerMetadata")
             or receipt.get("clientUserMessageId") != operation.get("clientUserMessageId")):
         raise SessionUnavailable("Notification does not match its delivery; inspect the worker")
+    if (receipt["state"] in {"owned", "submitted"}
+            and codex_delivery.now_ms() >= codex_delivery.deadline_at_ms(receipt)):
+        # codexd resolves overdue deliveries, but it may not be running.
+        # Reconcile closes this one (placed, or failed) without it.
+        from ccx.errors import CcxError
+        from ccx.store.root import NativeEffectIndeterminate
+        try:
+            reconcile_turn(child, delivery_id=token, expected_generation=store.generation)
+            receipt = codex_delivery.read_receipt(child, token) or receipt
+        except (CcxError, NativeEffectIndeterminate,
+                codex_delivery.DeliveryReceiptError, OSError):
+            pass  # Retried on the next check.
+        store.revalidate()
     base = {"workerState": (store.record(child).get("lifecycle") or {}).get("state"),
             "turnId": receipt.get("turnId"), "report": None}
     if receipt["state"] == "rejected":

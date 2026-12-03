@@ -17,15 +17,16 @@ All notable changes to ccx are documented here. The format follows
 - Asking for the reply of one Claude turn (`worker.report` with `turn_ref`,
   or `worker.wait` with `include_report`) no longer fails with "No verified
   completed reply" when the turn was started without `ccx send`, for example
-  by a notification, and a steer joined it or arrived just after it ended.
-  The reply is now read from the conversation.
+  by a notification, and a steer joined it, arrived just after it ended, or
+  failed. The reply is now read from the conversation.
 - Asking for the reply of one Codex turn no longer fails with "This is a
   compaction turn" when Codex compacted the context automatically during that
   turn. Only a turn that did nothing but compact has no reply.
 - When a Claude worker stops before it confirms a message, a caller waiting
   for a notification about it is now told the message failed and may have
   run, once its delivery deadline passes. Before, it waited until someone
-  checked that message.
+  checked that message. The same now applies to a Codex message whose
+  delivery deadline passes while the Codex service is not running.
 - Sending to a Claude worker with a time limit longer than 10 minutes no
   longer fails with `invalid_request`.
 - Sending to a Codex worker no longer makes the Codex service reread every
