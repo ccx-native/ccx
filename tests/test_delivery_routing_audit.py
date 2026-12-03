@@ -273,3 +273,43 @@ def test_recovered_steer_joins_a_recorded_later_turn_and_keeps_its_reply(hosted,
     assert sent["result"]["delivery"]["turn_ref"] == later
     report = rpc(store, "worker.report", target=handle, turn_ref=later)
     assert report["result"]["text"] == "Later turn reply", report
+
+
+def test_recovered_steer_is_not_credited_to_a_later_turn_that_had_ended(hosted, tmp_path):  # noqa: F811
+    from test_claude_simple_restart import kill_fixture
+    from test_notify_receiptless import _claude_hook_events
+    from ccx.store.paths import events_ndjson_path
+    handle, store, native, _ = hosted
+    first = _original_busy(handle)
+    text = "steer consumed in successor"
+    _admit_steer(handle, "recover-steer", text, mode="auto")
+    eventually(native.read_bytes, lambda raw: text.encode() in raw)
+    _release_gate(tmp_path, 1, "consume", "later_turn")
+    eventually(lambda: reconcile_turn(handle, delivery_id="first-turn-R"),
+               lambda view: view["status"] == "settled")
+    record = store.record(A)
+    os.kill(record["lifecycle"]["hostPid"], signal.SIGSTOP)
+    _release_gate(tmp_path, 1, "later")
+    eventually(Path(record["transcript"]).read_bytes, lambda raw: b"Later turn reply" in raw)
+    kill_fixture(store)
+    # Turn B opened and ended before the host stopped; C then took the steer.
+    rows = [json.loads(line) for line in events_ndjson_path(A).read_text().splitlines()]
+    ended = next(row for row in rows if row.get("type") == "turn_complete"
+                 and row.get("turn_ref") == first)
+    transcript = Path(record["transcript"])
+    raw, stop = transcript.read_bytes(), ended["transcript_offset"]
+    middle = "".join(json.dumps(row) + "\n" for row in (
+        {"type": "user", "uuid": "b-input", "message": {"content": "turn B input"}},
+        {"type": "assistant", "uuid": "b-reply",
+         "message": {"content": [{"type": "text", "text": "turn B reply"}]}})).encode()
+    transcript.write_bytes(raw[:stop] + middle + raw[stop:])
+    turn_b = "ccx-turn:claude:v1:turn-b"
+    _claude_hook_events(
+        store,
+        {"type": "turn_start", "epoch": ended["epoch"], "turn_ref": turn_b, "turn": 2,
+         "report_start_offset": stop, "delivery_id": "turn-b-input"},
+        {"type": "turn_complete", "epoch": ended["epoch"], "turn_ref": turn_b, "turn": 2,
+         "transcript_offset": stop + len(middle)})
+    sent = rpc(store, "turn.deliver", target=handle, text=text, delivery_id="recover-steer",
+               mode="auto")
+    assert sent["result"]["delivery"]["turn_ref"] not in {first, turn_b}

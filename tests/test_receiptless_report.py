@@ -566,6 +566,10 @@ def test_claude_steer_placed_in_receiptless_turn_does_not_own_its_report(
                         {"type": "turn_start", "turn_ref": r4, "turn": 4,
                          "report_start_offset": offset_r4})
     claude_delivery.mark_accepted(target, "late", placement="new_turn", turn_ref=r4)
+    # A steer aimed at R2 that joined R3 instead, as stopped-host recovery records it.
+    claude_delivery.prepare(target, "moved", "steer aimed at R2", mode="steer_only")
+    claude_delivery.mark_owned(target, "moved", route="steer", target_turn_ref=r2)
+    claude_delivery.mark_accepted(target, "moved", placement="current_turn", turn_ref=r3)
 
     for ref, text in ((r2, "R2 exact answer"), (r3, "R3 exact answer")):
         report = ops_report.report_worker(target, turn_ref=ref)

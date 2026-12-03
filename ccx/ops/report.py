@@ -394,19 +394,17 @@ def _latest_native_report(
 def _claude_not_owner(row: dict[str, Any], turn_ref: str) -> bool:
     """Whether a Claude receipt naming ``turn_ref`` is proven not to own its reply.
 
-    A steer that joined ``turn_ref`` (``current_turn``) never gets that turn's
-    Stop settlement, one that landed in a later turn owns that turn instead,
-    and a receipt that ended rejected, failed or abandoned was never placed
-    and never settles. Receipts still in flight stay authoritative: a
-    requested steer can still land as a new turn.
+    A placed message owns only the turn it opened: one that joined a turn
+    (``current_turn``) never gets its Stop settlement, wherever it landed. A
+    receipt that ended rejected, failed or abandoned was never placed and
+    never settles. Receipts still in flight stay authoritative: a requested
+    steer can still land as a new turn.
     """
     if row.get("state") in {"rejected", "failed", "abandoned"}:
         return True
     if row.get("state") != "accepted":
         return False
-    placement = row.get("placement")
-    return ((placement == "current_turn" and row.get("turnRef") == turn_ref)
-            or (placement == "new_turn" and row.get("turnRef") != turn_ref))
+    return not (row.get("placement") == "new_turn" and row.get("turnRef") == turn_ref)
 
 
 def report_worker(

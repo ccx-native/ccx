@@ -51,14 +51,9 @@ def recorded_turn_ref(handle: str, delivery_id: str | None, event: dict) -> str 
     return best[1] if best else None
 
 
-def _taken_by_later_turn(handle: str, transcript: str, target_ref, event: dict) -> bool:
-    """Whether a later turn opened after the target ended and took this input.
-
-    The same check the live host makes, from the transcript size the host
-    recorded when the target turn ended.
-    """
-    from ccx.claude.transcript import foreign_prompt_since
-    stop_at = None
+def _turn_end_offset(handle: str, turn_ref) -> int | None:
+    """The transcript size the host recorded when this turn ended, if any."""
+    end = None
     try:
         with events_ndjson_path(handle).open("rb") as stream:
             for line in stream:
@@ -66,15 +61,33 @@ def _taken_by_later_turn(handle: str, transcript: str, target_ref, event: dict) 
                     row = json.loads(line)
                 except ValueError:
                     continue
-                if (isinstance(row, dict) and row.get("turn_ref") == target_ref
+                if (isinstance(row, dict) and row.get("turn_ref") == turn_ref
                         and row.get("type") in {"turn_complete", "turn_settled"}
                         and type(row.get("transcript_offset")) is int):
-                    stop_at = row["transcript_offset"]
+                    end = row["transcript_offset"]
     except OSError:
-        return False
+        pass
+    return end
+
+
+def _taken_by_later_turn(handle: str, transcript: str, target_ref, event: dict) -> bool:
+    """Whether a later turn opened after the target ended and took this input.
+
+    The same check the live host makes, from the transcript size the host
+    recorded when the target turn ended.
+    """
+    from ccx.claude.transcript import foreign_prompt_since
+    stop_at = _turn_end_offset(handle, target_ref)
     return (stop_at is not None and event["offset"] >= stop_at
             and foreign_prompt_since(transcript, after_offset=stop_at,
                                      before_offset=event["offset"]))
+
+
+def _enclosing_turn_ref(handle: str, delivery_id: str | None, event: dict) -> str | None:
+    """The recorded turn holding this input, unless it ended before the input."""
+    ref = recorded_turn_ref(handle, delivery_id, event)
+    end = _turn_end_offset(handle, ref) if ref else None
+    return None if end is not None and end <= event["offset"] else ref
 
 
 def recover_stopped(store, handle: str, delivery_id: str | None = None, *,
@@ -132,10 +145,10 @@ def recover_stopped(store, handle: str, delivery_id: str | None = None, *,
                             owner.worker, transcript, ref, event):
                         # It joined the later turn: take that turn's ref when
                         # recorded, so its reply stays reachable.
-                        ref = recorded_turn_ref(owner.worker, None, event)
+                        ref = _enclosing_turn_ref(owner.worker, None, event)
                         placement = "current_turn" if ref else "new_turn"
                     if placement == "new_turn":
-                        ref = recorded_turn_ref(owner.worker, token, event) or new_turn_ref()
+                        ref = _enclosing_turn_ref(owner.worker, token, event) or new_turn_ref()
                     claim = {k: boundary[k] for k in ("sessionId", "device", "inode", "hostEpoch")}
                     claim["promptId"] = event.get("prompt_id")
                     result = delivery.mark_accepted(
