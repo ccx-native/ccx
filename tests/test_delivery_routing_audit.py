@@ -313,3 +313,46 @@ def test_recovered_steer_is_not_credited_to_a_later_turn_that_had_ended(hosted, 
     sent = rpc(store, "turn.deliver", target=handle, text=text, delivery_id="recover-steer",
                mode="auto")
     assert sent["result"]["delivery"]["turn_ref"] not in {first, turn_b}
+
+
+@pytest.mark.parametrize("row_after_steer", [False, True])
+def test_recovered_steer_that_ended_a_recorded_turn_belongs_to_it(owners, monkeypatch,  # noqa: F811
+                                                                  tmp_path, row_after_steer):
+    from test_notify_receiptless import _claude_hook_events, _claude_line
+    _root, store = owners
+    native = _claude_sources(store, monkeypatch, tmp_path)
+    handle, token, text = "claude:" + A, "queued-work", "Please stop after the current item"
+    first, later = "ccx-turn:claude:v1:first", "ccx-turn:claude:v1:second"
+
+    def event(kind, ref, turn, **fields):
+        _claude_hook_events(store, {"type": kind, "epoch": "original-host", "turn_ref": ref,
+                                    "turn": turn, **fields})
+
+    event("turn_start", first, 1, report_start_offset=0)
+    _claude_line(native, {"type": "user", "uuid": "a", "message": {"content": "first request"}})
+    claude_delivery.prepare(handle, token, text, mode="auto", literal_text=True)
+    claude_delivery.mark_owned(handle, token, route="steer", target_turn_ref=first,
+                               managed_turn_ordinal=1)
+    stat = native.stat()
+    claude_delivery.mark_attempt(handle, token, boundary={
+        "transcript": str(native), "sessionId": store.record(A)["native"]["sessionId"],
+        "device": stat.st_dev, "inode": stat.st_ino, "offset": stat.st_size,
+        "hostEpoch": "original-host", "matchText": text, "imageCount": 0,
+        "targetTurnRef": first})
+    _claude_line(native, {"type": "assistant",
+                          "message": {"content": [{"type": "text", "text": "first reply"}]}})
+    event("turn_complete", first, 1, transcript_offset=native.stat().st_size)
+    event("turn_start", later, 2, report_start_offset=native.stat().st_size)
+    _claude_line(native, {"type": "user", "uuid": "b", "message": {"content": "second request"}})
+    _claude_line(native, {"type": "attachment", "uuid": "steer-input",
+                          "attachment": {"type": "queued_command", "prompt": text}})
+    if row_after_steer:
+        _claude_line(native, {"type": "user", "message": {
+            "content": [{"type": "text", "text": "[Request interrupted by user]"}]}})
+    # The later turn is interrupted; the steer may be its last row.
+    event("turn_complete", later, 2, transcript_offset=native.stat().st_size, interrupted=True)
+    store.mutate_record(A, patches={"lifecycle.state": "dead"})
+    sent = rpc(store, "turn.deliver", target=handle, text=text, delivery_id=token, mode="auto",
+               literal_text=True)
+    assert sent["result"]["delivery"]["turn_ref"] == later
+    assert sent["result"]["delivery"]["placement"] == "current_turn"

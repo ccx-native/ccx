@@ -87,7 +87,7 @@ def _enclosing_turn_ref(handle: str, delivery_id: str | None, event: dict) -> st
     """The recorded turn holding this input, unless it ended before the input."""
     ref = recorded_turn_ref(handle, delivery_id, event)
     end = _turn_end_offset(handle, ref) if ref else None
-    return None if end is not None and end <= event["offset"] else ref
+    return None if end is not None and end <= event["start_offset"] else ref
 
 
 def recover_stopped(store, handle: str, delivery_id: str | None = None, *,
