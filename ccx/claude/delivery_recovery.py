@@ -47,6 +47,32 @@ def recorded_turn_ref(handle: str, delivery_id: str, event: dict) -> str | None:
     return best[1] if best else None
 
 
+def _taken_by_later_turn(handle: str, transcript: str, target_ref, event: dict) -> bool:
+    """Whether a later turn opened after the target ended and took this input.
+
+    The same check the live host makes, from the transcript size the host
+    recorded when the target turn ended.
+    """
+    from ccx.claude.transcript import foreign_prompt_since
+    stop_at = None
+    try:
+        with events_ndjson_path(handle).open("rb") as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if (isinstance(row, dict) and row.get("turn_ref") == target_ref
+                        and row.get("type") in {"turn_complete", "turn_settled"}
+                        and type(row.get("transcript_offset")) is int):
+                    stop_at = row["transcript_offset"]
+    except OSError:
+        return False
+    return (stop_at is not None and event["offset"] >= stop_at
+            and foreign_prompt_since(transcript, after_offset=stop_at,
+                                     before_offset=event["offset"]))
+
+
 def recover_stopped(store, handle: str, delivery_id: str | None = None, *,
                     killed: bool = False, lock_held: bool = False) -> dict | None:
     """Observe old placement; close expired/obsolete/explicitly killed inputs.
@@ -97,6 +123,9 @@ def recover_stopped(store, handle: str, delivery_id: str | None = None, *,
                 if event is not None:
                     boundary = event["boundary"]
                     placement = "current_turn" if event["kind"] == "consumed" else "new_turn"
+                    if placement == "current_turn" and _taken_by_later_turn(
+                            owner.worker, transcript, boundary.get("targetTurnRef"), event):
+                        placement = "new_turn"
                     ref = (boundary.get("targetTurnRef") if placement == "current_turn"
                            else recorded_turn_ref(owner.worker, token, event) or new_turn_ref())
                     claim = {k: boundary[k] for k in ("sessionId", "device", "inode", "hostEpoch")}
@@ -104,7 +133,7 @@ def recover_stopped(store, handle: str, delivery_id: str | None = None, *,
                     result = delivery.mark_accepted(
                         owner.worker, token, placement=placement, turn_ref=ref,
                         managed_turn_ordinal=row.get("managedTurnOrdinal"),
-                        evidence="queued-command" if placement == "current_turn" else "user-event",
+                        evidence="queued-command" if event["kind"] == "consumed" else "user-event",
                         evidence_uuid=event["uuid"], evidence_offset=event["offset"],
                         evidence_boundary=claim,
                     )

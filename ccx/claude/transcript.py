@@ -462,21 +462,21 @@ def _delivery_match(text: str, actual: str, *, image_count: int | None,
         if prompt_matches(expected, actual):
             return "exact"
     elif image_count:
-        # The prompt's own text may name an image ("explain [Image #1]").
-        typed = len(_IMAGE_PLACEHOLDER_RE.findall(expected))
+        # The prompt's own text may name an image ("explain [Image #1]");
+        # only the placeholders Claude adds for attached images are dropped.
         placeholders = _IMAGE_PLACEHOLDER_RE.findall(actual)
+        added = len(placeholders) - len(_IMAGE_PLACEHOLDER_RE.findall(expected))
         # Native ordinary user entries carry image blocks or imagePasteIds.
         # A consumed queued-command may instead carry just its placeholders.
-        if (len(placeholders) - typed not in (0, image_count)
-                or (not typed and len(set(placeholders)) != len(placeholders))
+        if (added not in (0, image_count)
+                or len(set(placeholders[:added])) != added
                 or (native_image_ids is not None and len(native_image_ids) != image_count)
                 or (native_images and native_images != image_count)
                 or (not native_images and native_image_ids is None
-                    and (not queued or not placeholders))):
+                    and (not queued or not added))):
             return None
-        remainder = _IMAGE_PLACEHOLDER_RE.sub("", actual).strip()
-        if (prompt_match_key(_IMAGE_PLACEHOLDER_RE.sub("", expected).strip())
-                == prompt_match_key(remainder)):
+        remainder = (_IMAGE_PLACEHOLDER_RE.sub("", actual, count=added) if added else actual).strip()
+        if prompt_match_key(expected) == prompt_match_key(remainder):
             return "exact"
         return None
     elif native_images or native_image_ids:

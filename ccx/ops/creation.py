@@ -392,23 +392,27 @@ def _require_claude_fork_ready(store, original, record: dict) -> dict:
 
 
 def _claude_start_never_ran(store, original) -> bool:
-    """Whether the host of a submitted launch ended before Claude started.
+    """Whether a submitted launch ended with nothing run in Claude.
 
-    No start proof, no live host or Claude process, and no conversation file:
-    Claude never started the session, so nothing ran.
+    Its host and Claude process are gone (even when the host died before it
+    could record that), and the conversation is still empty. Claude may have
+    started the session, but no prompt reached it.
     """
-    from ccx.claude.managed_turns import HOST_ENDED_STATES
+    from ccx.claude.delivery_recovery import host_gone
     from ccx.store.liveness import owned_pid_alive
     record = store.record(original.worker)
     lifecycle = record.get("lifecycle") or {}
     transcript = record.get("transcript")
-    return (lifecycle.get("state") in HOST_ENDED_STATES
-            and not lifecycle.get("nativeStartProof")
-            and not any(owned_pid_alive(lifecycle.get(pid), lifecycle.get(start))
-                        for pid, start in (("hostPid", "hostStart"),
-                                           ("workerPid", "workerStart")))
-            and isinstance(transcript, str) and bool(transcript)
-            and not os.path.exists(transcript))
+    if not (isinstance(transcript, str) and transcript):
+        return False
+    try:
+        empty = os.path.getsize(transcript) == 0
+    except FileNotFoundError:
+        empty = True
+    except OSError:
+        return False
+    return (empty and host_gone(lifecycle)
+            and not owned_pid_alive(lifecycle.get("workerPid"), lifecycle.get("workerStart")))
 
 
 def _complete_claude_create(store, original, *, start_timeout, deadline):
@@ -462,6 +466,12 @@ def _complete_claude_create(store, original, *, start_timeout, deadline):
             raise SpawnFailed(f"Claude trust settings could not be written: {exc}", short=original.worker_id[:8],
                               phase="settings-io", detail=str(exc)) from exc
         if relaunch:
+            # The earlier launch's start proof never confirmed this create and
+            # its processes are gone; the new host records its own.
+            stale = (store.record(original.worker).get("lifecycle") or {}).get("nativeStartProof")
+            if stale is not None:
+                store.mutate_record(original.worker, patches={"lifecycle.nativeStartProof": None},
+                                    expect={"lifecycle.nativeStartProof": stale})
             try:
                 proof = submit_original_claude_start(store, original, min(2., rem),
                                                      deadline=deadline)

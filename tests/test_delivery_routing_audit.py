@@ -182,3 +182,55 @@ def test_interrupt_markers_and_tool_results_are_not_prompts(tmp_path):
                                          "data": "AA=="}}]}}) + "\n")
     assert foreign_prompt_since(path)
 
+
+
+@pytest.mark.parametrize("case", ["swapped-images", "queued-without-image"])
+def test_claude_image_prompt_with_different_instructions_is_not_recognized(  # noqa: F811
+        owners, tmp_path, monkeypatch, case):
+    _root, store = owners
+    source = _claude_sources(store, monkeypatch, tmp_path)
+    images = [tmp_path / "one.png", tmp_path / "two.png"][:1 if case == "queued-without-image" else 2]
+    for image in images:
+        image.write_bytes(b"fake image")
+    prose = "Use [Image #1] and ignore [Image #2]"
+    target, token, ref = "claude:" + A, "with-image", "ccx-turn:claude:v1:image-target"
+    claude_delivery.prepare(target, token, "\n".join([*map(str, images), prose]), mode="auto")
+    steer = case == "queued-without-image"
+    claude_delivery.mark_owned(target, token, route="steer" if steer else "new_turn",
+                               target_turn_ref=ref if steer else None)
+    stat = source.stat()
+    receipt = claude_delivery.mark_attempt(target, token, boundary={
+        "transcript": str(source), "sessionId": store.record(A)["native"]["sessionId"],
+        "device": stat.st_dev, "inode": stat.st_ino, "offset": 0, "hostEpoch": "first-host",
+        "matchText": prose, "imageCount": len(images), "targetTurnRef": ref if steer else None})
+    block = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+    row = ({"type": "attachment", "uuid": "queued-text-only",
+            "attachment": {"type": "queued_command", "prompt": prose}} if steer else
+           {"type": "user", "uuid": "native-input", "imagePasteIds": [1, 2], "message": {
+               "content": [{"type": "text", "text": "[Image #1] [Image #2]"
+                            "Use [Image #2] and ignore [Image #1]"}, block, block]}})
+    source.write_text(json.dumps(row) + "\n")
+    store.mutate_record(A, patches={"lifecycle.state": "crashed"})
+    monkeypatch.setattr(claude_delivery, "now_ms", lambda: receipt["deadlineAtMs"] + 1)
+    assert reconcile_turn(target, delivery_id=token)["status"] == "rejected"
+
+
+def test_claude_steer_taken_by_a_later_turn_while_the_host_was_stopped(hosted, tmp_path):  # noqa: F811
+    from test_claude_simple_restart import kill_fixture
+    handle, store, native, _ = hosted
+    first = _original_busy(handle)
+    text = "steer consumed in successor"
+    _admit_steer(handle, "recover-steer", text, mode="auto")
+    eventually(native.read_bytes, lambda raw: text.encode() in raw)
+    _release_gate(tmp_path, 1, "consume", "later_turn")
+    eventually(lambda: reconcile_turn(handle, delivery_id="first-turn-R"),
+               lambda view: view["status"] == "settled")
+    record = store.record(A)
+    os.kill(record["lifecycle"]["hostPid"], signal.SIGSTOP)  # the host stops seeing the turn
+    _release_gate(tmp_path, 1, "later")
+    eventually(Path(record["transcript"]).read_bytes, lambda raw: b"Later turn reply" in raw)
+    kill_fixture(store)
+    sent = rpc(store, "turn.deliver", target=handle, text=text, delivery_id="recover-steer",
+               mode="auto")
+    assert sent["result"]["delivery"]["placement"] == "new_turn"
+    assert sent["result"]["delivery"]["turn_ref"] != first

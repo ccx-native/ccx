@@ -1536,6 +1536,10 @@ def _run_host(args):
             state["successor_pending"] = None
             set_state(S.IDLE)
         event: dict = {"turn": state["turns"], "turn_ref": turn_ref}
+        try:  # Later rows belong to a later turn; stopped-host recovery reads this.
+            event["transcript_offset"] = os.path.getsize(rec["transcript"])
+        except (OSError, KeyError, TypeError):
+            pass
         if outcome == "unknown":
             event.update({
                 "type": "turn_settled",
