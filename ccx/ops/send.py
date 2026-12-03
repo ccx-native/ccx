@@ -232,7 +232,8 @@ def send_turn(
             lifecycle = rec.get("lifecycle") or {}
             if ((mode == "new_turn_only" and not reattach_admission)
                     or (mode in ("new_turn_only", "auto") and host_gone(lifecycle))):
-                ensure_ready(handle, expected_generation=store.generation, timeout=timeout)
+                ensure_ready(handle, expected_generation=store.generation,
+                             timeout=None if timeout is None else min(timeout, RESUME_TIMEOUT_MAX_S))
             rec = store.record(handle)
             # No real host -> no first semantic/native receipt creation.
             # Same-connection SO_PEERCRED server PID/start/root/owner proof
@@ -461,6 +462,7 @@ def send_turn(
             try:
                 import os
                 from ccx.claude.host.events import _open_event_journal, _stamp_event
+                from ccx.claude.managed_turns import CLIENT_EPOCH_PREFIX
                 preview = json.dumps({
                     "keys": sorted(str(key) for key in response),
                     "error": str(response.get("error") or ""),
@@ -470,7 +472,7 @@ def send_turn(
                     "reply": preview,
                     "receipt_state": observed.get("state") if observed else None,
                 }, short=worker_id, seq=1,
-                    epoch=f"client-{os.getpid()}-{time.time_ns()}", ts=time.time())
+                    epoch=f"{CLIENT_EPOCH_PREFIX}{os.getpid()}-{time.time_ns()}", ts=time.time())
                 with _open_event_journal(store, worker_id) as events:
                     events.write((json.dumps(event) + "\n").encode())
             except Exception:
@@ -725,6 +727,10 @@ def _ensure_original_claude_ready(
                              short=worker_id[:8])
 
 
+# A resume either finishes within this or has failed; longer budgets add nothing.
+RESUME_TIMEOUT_MAX_S = 600
+
+
 def ensure_ready(
     target: str, *, timeout: float | None = 90,
     expected_generation: str | None = None,
@@ -740,7 +746,7 @@ def ensure_ready(
     handle, engine, worker_id = split_target(target)
     if engine == "claude":
         if timeout is not None and (type(timeout) not in (int, float)
-                                    or not 0 < timeout <= 600):
+                                    or not 0 < timeout <= RESUME_TIMEOUT_MAX_S):
             raise InvalidRequest("Claude resume timeout must be positive or None")
         store = require_ccx_active(constants.CCX_ROOT,
                                    expected_generation=expected_generation)
@@ -748,7 +754,7 @@ def ensure_ready(
     from ccx.codex.runtime import ensure_daemon, daemon_rpc, require_served_generation
     from ccx.constants import CODEXD_RPC_GENERATION
     if timeout is not None and (type(timeout) not in (int, float)
-                                or not 0 < timeout <= 600):
+                                or not 0 < timeout <= RESUME_TIMEOUT_MAX_S):
         raise InvalidRequest("Codex resume timeout must be positive and bounded or None")
     store = require_ccx_active(constants.CCX_ROOT,
                                expected_generation=expected_generation)

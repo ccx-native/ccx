@@ -562,6 +562,22 @@ def _original_claude_settlement(reg: dict[str, Any]) -> dict[str, Any] | None:
             or receipt.get("cap") != operation["cap"]
             or receipt.get("callerMetadata") != operation["callerMetadata"]):
         raise SessionUnavailable("Claude notification belongs to another worker; check its ID")
+    if receipt["state"] in {"prepared", "owned"}:
+        # The host died, or the deadline passed, before placement was
+        # recorded. Reconcile places or fails the receipt; for an unattended
+        # worker nothing else would, and the parent would wait forever.
+        from ccx.claude.delivery_recovery import host_gone
+        from ccx.errors import CcxError
+        if (claude_delivery.now_ms() >= receipt.get("deadlineAtMs", float("inf"))
+                or host_gone(store.record(child).get("lifecycle") or {})):
+            try:
+                reconcile_turn(child, delivery_id=token,
+                               expected_generation=store.generation)
+                receipt = claude_delivery.read_receipt(child, token) or receipt
+            except (CcxError, NativeEffectIndeterminate,
+                    claude_delivery.ClaudeDeliveryError, OSError):
+                pass  # Retried on the next check.
+            store.revalidate()
     native = store.record(child).get("native") or {}
     sid = native.get("sessionId")
     if not isinstance(sid, str) or not sid:

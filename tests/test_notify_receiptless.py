@@ -329,9 +329,10 @@ def test_codex_steer_fallback_not_opener_but_independent_native_proof_is_enough(
         "last_settled_turn": {"turn_ref": ref}})
     selected = notify_select.select_current_turn("codex:" + A)
     assert selected["operation"]["nativeProof"] == "original-native-turn"
-    # This exact native turn cannot be rebranded as a model R if the original
-    # worker's compact marker owns it, even after the compact settled.
-    store.mutate_record("codex:" + A, patches={"lastCompact": {"turnId": native_turn}})
+    # This exact native turn cannot be rebranded as a model R if a compact the
+    # original worker requested owns it, even after the compact settled.
+    store.mutate_record("codex:" + A, patches={"lastCompact": {
+        "turnId": native_turn, "operationId": "requested-compact"}})
     assert notify_select.select_current_turn("codex:" + A)["operation"]["selectionMode"] == "status-only"
 
 

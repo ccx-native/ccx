@@ -155,6 +155,8 @@ def settlement_for_turn_ref(
 
 
 HOST_ENDED_STATES = frozenset({"dead", "crashed", "idle-killed", "budget-stopped"})
+# Events a client (not a host) writes to the sidecar carry this epoch prefix.
+CLIENT_EPOCH_PREFIX = "client-"
 
 
 def turn_host_ended(short: str, turn_ref: str) -> str | None:
@@ -180,6 +182,8 @@ def turn_host_ended(short: str, turn_ref: str) -> str | None:
                     continue
                 if not isinstance(value, dict):
                     continue
+                if str(value.get("epoch") or "").startswith(CLIENT_EPOCH_PREFIX):
+                    continue  # A client's diagnostic, not a later host.
                 event_type = value.get("type")
                 if not found:
                     if value.get("turn_ref") == turn_ref and event_type in {

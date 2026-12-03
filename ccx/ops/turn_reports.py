@@ -136,21 +136,48 @@ def last_settled_turn(engine: str, short: str) -> dict[str, Any] | None:
     raise InvalidRequest(f"unknown engine: {engine!r}")
 
 
+_REPLY_ITEM_TYPES = frozenset({"userMessage", "agentMessage"})
+
+
+def _compaction_turn(record: dict, turn_id: str, item_types) -> bool:
+    """Is this turn a compaction with no reply of its own?
+
+    A compaction CCX requested (``ccx compact``) is named by the record. Codex
+    also compacts automatically, in a turn of its own or inside a user turn,
+    and then records ``lastCompact`` without an operation id; a turn with a
+    user message or a reply is a user turn and is reported.
+    """
+    active = record.get("activeCompact") or {}
+    last = record.get("lastCompact") or {}
+    if turn_id == active.get("turnId") or (
+            turn_id == last.get("turnId") and last.get("operationId")):
+        return True
+    types = set(item_types)
+    return (("contextCompaction" in types or turn_id == last.get("turnId"))
+            and not types & _REPLY_ITEM_TYPES)
+
+
+def _turn_item_types(turn: dict) -> set:
+    return {item.get("type") for item in turn.get("items") or [] if isinstance(item, dict)}
+
+
+def _journal_item_types(index: dict, turn_id: str) -> set:
+    return {item.get("itemType") for item in index["items"].get(turn_id, {}).values()}
+
+
 def codex_native_turn_evidence(
     child: str, record: dict, thread_id: str, turn_id: str,
 ) -> dict[str, Any] | None:
     """Existing original-owned Codex journal terminal proof; no native read."""
     from ccx.codex.evidence import build_index, read_journal
 
-    if (not turn_id or (record.get("activeCompact") or {}).get("turnId") == turn_id
-            or (record.get("lastCompact") or {}).get("turnId") == turn_id):
+    if not turn_id:
         return None
     journal = read_journal(child)
     index = build_index(journal, health=record.get("evidence"))
     turn = index["turns"].get(turn_id)
     if (not index["complete"] or not turn or not turn["sawTurnStarted"]
-            or any(item.get("itemType") == "contextCompaction"
-                   for item in index["items"].get(turn_id, {}).values())):
+            or _compaction_turn(record, turn_id, _journal_item_types(index, turn_id))):
         return None
     events = [event for event in journal.events if event.get("turnId") == turn_id]
     if not events or any(event.get("threadId") != thread_id for event in events):
@@ -173,17 +200,11 @@ def codex_compaction_turn(
     """Is R a compaction turn, by the worker record, its journal or Codex history?"""
     from ccx.codex.evidence import build_index, read_journal
 
-    if turn_id in ((record.get("activeCompact") or {}).get("turnId"),
-                   (record.get("lastCompact") or {}).get("turnId")):
-        return True
     for turn in (thread or {}).get("turns") or []:
-        if isinstance(turn, dict) and turn.get("id") == turn_id and any(
-                isinstance(item, dict) and item.get("type") == "contextCompaction"
-                for item in turn.get("items") or []):
-            return True
+        if isinstance(turn, dict) and turn.get("id") == turn_id:
+            return _compaction_turn(record, turn_id, _turn_item_types(turn))
     index = build_index(read_journal(child), health=record.get("evidence"))
-    return any(item.get("itemType") == "contextCompaction"
-               for item in index["items"].get(turn_id, {}).values())
+    return _compaction_turn(record, turn_id, _journal_item_types(index, turn_id))
 
 
 def _codex_journal_contradicts(
@@ -196,13 +217,9 @@ def _codex_journal_contradicts(
     """
     from ccx.codex.evidence import build_index, read_journal
 
-    if ((record.get("activeCompact") or {}).get("turnId") == turn_id
-            or (record.get("lastCompact") or {}).get("turnId") == turn_id):
-        return True
     journal = read_journal(child)
     index = build_index(journal, health=record.get("evidence"))
-    if any(item.get("itemType") == "contextCompaction"
-           for item in index["items"].get(turn_id, {}).values()):
+    if _compaction_turn(record, turn_id, _journal_item_types(index, turn_id)):
         return True
     events = [event for event in journal.events if event.get("turnId") == turn_id]
     if any(event.get("threadId") != thread_id for event in events):
@@ -225,8 +242,7 @@ def codex_source_report(
     turns = [turn for turn in (thread.get("turns") or [])
              if isinstance(turn, dict) and turn.get("id") == turn_id]
     if (len(turns) != 1 or turns[0].get("status") != "completed"
-            or any(isinstance(item, dict) and item.get("type") == "contextCompaction"
-                   for item in turns[0].get("items") or [])):
+            or _compaction_turn({}, turn_id, _turn_item_types(turns[0]))):
         raise SessionUnavailable("Completed Codex turn is unavailable; inspect worker status")
     selected = report_from_turn(turns[0])
     return {
