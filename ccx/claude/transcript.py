@@ -462,18 +462,21 @@ def _delivery_match(text: str, actual: str, *, image_count: int | None,
         if prompt_matches(expected, actual):
             return "exact"
     elif image_count:
+        # The prompt's own text may name an image ("explain [Image #1]").
+        typed = len(_IMAGE_PLACEHOLDER_RE.findall(expected))
         placeholders = _IMAGE_PLACEHOLDER_RE.findall(actual)
         # Native ordinary user entries carry image blocks or imagePasteIds.
         # A consumed queued-command may instead carry just its placeholders.
-        if (len(placeholders) not in (0, image_count)
-                or len(set(placeholders)) != len(placeholders)
+        if (len(placeholders) - typed not in (0, image_count)
+                or (not typed and len(set(placeholders)) != len(placeholders))
                 or (native_image_ids is not None and len(native_image_ids) != image_count)
                 or (native_images and native_images != image_count)
                 or (not native_images and native_image_ids is None
                     and (not queued or not placeholders))):
             return None
         remainder = _IMAGE_PLACEHOLDER_RE.sub("", actual).strip()
-        if prompt_match_key(expected) == prompt_match_key(remainder):
+        if (prompt_match_key(_IMAGE_PLACEHOLDER_RE.sub("", expected).strip())
+                == prompt_match_key(remainder)):
             return "exact"
         return None
     elif native_images or native_image_ids:
@@ -642,6 +645,21 @@ def is_compact_command_text(text) -> bool:
     return _is_compact_command_content(text)
 
 
+def _block_prompt_text(blocks: list) -> str | None:
+    """The text of a prompt stored as blocks (one with an image), else None.
+
+    Tool results and Claude's own interrupt markers also use block lists.
+    """
+    types = {block.get("type") for block in blocks if isinstance(block, dict)}
+    if not types or not types <= {"text", "image"}:
+        return None
+    text = "\n".join(str(block.get("text") or "") for block in blocks
+                     if isinstance(block, dict) and block.get("type") == "text").strip()
+    if text.startswith("[Request interrupted by user"):
+        return None
+    return text or ("[image]" if "image" in types else None)
+
+
 def foreign_prompt_since(
     transcript_path: str | pathlib.Path,
     *,
@@ -651,8 +669,9 @@ def foreign_prompt_since(
     """Return True when a real, non-``/compact`` user prompt follows the fence.
 
     Positive proof that Ink handed its input surface to an ordinary turn.  Only
-    genuine prompts count: tool results are also ``type="user"`` but carry block
-    lists rather than a plain string, and meta/synthetic records are skipped.
+    genuine prompts count, including one with an image: tool results and
+    interrupt markers are also ``type="user"`` and are skipped, as are
+    meta/synthetic records.
 
     This is the transcript-side twin of the ``UserPromptSubmit`` discriminator.
     A host that missed the hook (restart, hook relay failure) can still reach
@@ -673,6 +692,8 @@ def foreign_prompt_since(
         if evt.get("isCompactSummary"):
             continue
         content = (evt.get("message") or {}).get("content")
+        if isinstance(content, list):
+            content = _block_prompt_text(content)
         if not isinstance(content, str) or not content.strip():
             continue
         if _is_compact_command_content(content):

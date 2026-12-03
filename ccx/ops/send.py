@@ -867,15 +867,25 @@ def _send_codex_original(
             settle=settle,
         )
     if original is None or original.get("state") == "prepared":
-        # Native auto picks the route in codexd, not from this stale record.
-        # The idle-only load path is needed for a cold worker, never for an
-        # already busy turn; explicit steer_only never loads/revives.
+        # Native auto picks the route in codexd, not from this possibly stale
+        # record. A cold idle worker is loaded first; a recorded busy turn only
+        # needs a running codexd (that turn may have died with an earlier one).
+        # Explicit steer_only never loads or revives.
+        recorded_busy = (rec.get("lifecycle") or {}).get("state") in ("busy", "waiting")
+        if real_native_transport and mode == "auto" and recorded_busy:
+            from ccx.codex.runtime import ensure_daemon
+            ensure_daemon(deadline=time.monotonic() + 90)
+            recorded_busy = (store.record(handle).get("lifecycle") or {}).get("state") in (
+                "busy", "waiting")
         if real_native_transport and (mode == "new_turn_only" or (
-            mode == "auto" and
-            (rec.get("lifecycle") or {}).get("state") not in ("busy", "waiting")
-        )):
+                mode == "auto" and not recorded_busy)):
             try:
-                ensure_ready(handle, expected_generation=store.generation)
+                try:
+                    ensure_ready(handle, expected_generation=store.generation)
+                except DeliveryRejected:
+                    if mode != "auto":
+                        raise
+                    # A turn started after the record was read: codexd steers it.
             except (DeliveryRejected, SessionUnavailable) as error:
                 # The readiness RPC cannot emit a user input. Persist a
                 # definitive refusal, but do not overwrite a competing send.

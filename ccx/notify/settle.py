@@ -460,7 +460,7 @@ def _original_codex_settlement(reg: dict[str, Any]) -> dict[str, Any] | None:
             or receipt.get("callerMetadata") != operation.get("callerMetadata")
             or receipt.get("clientUserMessageId") != operation.get("clientUserMessageId")):
         raise SessionUnavailable("Notification does not match its delivery; inspect the worker")
-    if (receipt["state"] in {"owned", "submitted"}
+    if (receipt["state"] not in codex_delivery.TERMINAL_STATES
             and codex_delivery.now_ms() >= codex_delivery.deadline_at_ms(receipt)):
         # codexd resolves overdue deliveries, but it may not be running.
         # Reconcile closes this one (placed, or failed) without it.

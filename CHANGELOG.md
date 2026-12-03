@@ -29,6 +29,16 @@ All notable changes to ccx are documented here. The format follows
   delivery deadline passes while the Codex service is not running.
 - Sending to a Claude worker with a time limit longer than 10 minutes no
   longer fails with `invalid_request`.
+- A Codex message sent in `auto` mode is no longer refused when a turn
+  starts while it is being sent; it joins that turn. It is also delivered
+  when the Codex service stopped during a turn: CCX starts the service
+  again instead of refusing.
+- When a new Claude turn takes a queued message, and that turn's prompt
+  includes an image, the message is now reported as part of the new turn.
+  Before, it was reported as part of the turn that had already finished.
+- A Claude message with an image whose text names the image, such as
+  "explain [Image #1]", is no longer reported as not delivered when CCX
+  checks it after the worker stops.
 - Sending to a Codex worker no longer makes the Codex service reread every
   earlier message to that worker. With a long history this took about a
   second of CPU per message; it now reads only new or changed messages.

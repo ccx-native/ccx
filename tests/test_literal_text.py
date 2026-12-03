@@ -108,6 +108,7 @@ def test_old_runtime_refuses_before_receipt(short_root, monkeypatch, engine, wid
 
     monkeypatch.setattr(rpc, '_rpc', probe)
     monkeypatch.setattr(runtime, 'daemon_rpc', probe)
+    monkeypatch.setattr(runtime, 'ensure_daemon', lambda *a, **k: None)
     restart = f'ccx kill {wid[:8]}' if engine == 'claude' else 'ccx shutdown --engine codex'
     with pytest.raises(SessionUnavailable, match=restart):
         send_ops.send_turn(f'{engine}:{wid}', '/fixture/image.png',
