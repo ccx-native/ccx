@@ -96,6 +96,33 @@ def _future_settlement(reg: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _claude_turn_ended(worker_id: str, ref: str, record: dict[str, Any]) -> str | None:
+    """Why an accepted turn with no retained terminal can no longer finish.
+
+    The host that ran it crashed or was killed, or a later host replaced it.
+    Then the notification settles as ``unknown`` instead of waiting forever.
+    """
+    from ccx.claude.managed_turns import HOST_ENDED_STATES, settlement_for_turn_ref, turn_host_ended
+    from ccx.store.liveness import recorded_host_loaded
+
+    reason = turn_host_ended(worker_id, ref)
+    if reason is None:
+        lifecycle = record.get("lifecycle") or {}
+        state = lifecycle.get("state")
+        if state in HOST_ENDED_STATES:
+            reason = lifecycle.get("lastError") or f"the worker is {state}"
+        elif recorded_host_loaded("claude", lifecycle) is False:
+            reason = "the Claude host exited"
+        else:
+            return None
+        # The host records a turn's terminal before its own end, so one read
+        # after the record closes the gap between the two reads.
+        terminal, available = settlement_for_turn_ref(worker_id, ref)
+        if not available or (terminal is not None and terminal.get("turnRef") == ref):
+            return None
+    return f"Claude stopped before this turn finished: {reason}"
+
+
 def _receiptless_codex_report(store, child: str, worker_id: str, thread_id: str,
                               turn_id: str) -> str | None:
     """Only an already-serving original app-server may supply exact final text."""
@@ -157,6 +184,11 @@ def _receiptless_settlement(reg: dict[str, Any]) -> dict[str, Any] | None:
                 result["report"], result["reportTruncated"] = _truncate_report(
                     _receiptless_claude_report(store, child, worker["workerId"], ref, window))
             return result
+        if available and terminal is None:
+            ended = _claude_turn_ended(worker["workerId"], ref, record)
+            if ended is not None:
+                return {**base, "status": "unknown", "turnStatus": "unknown",
+                        "error": ended}
     else:
         turn_id = operation["turnId"]
         base["turnId"] = turn_id
@@ -589,6 +621,12 @@ def _original_claude_settlement(reg: dict[str, Any]) -> dict[str, Any] | None:
             return {**base, "status": status, "turnStatus": status,
                     "turnRef": turn_ref, "report": None,
                     "error": terminal.get("evidence")}
+    if available and terminal is None:
+        ended = _claude_turn_ended(reg["worker"]["workerId"], turn_ref,
+                                   store.record(child))
+        if ended is not None:
+            return {**base, "status": "unknown", "turnStatus": "unknown",
+                    "turnRef": turn_ref, "report": None, "error": ended}
 
     # A currently blocked gate is actionable only on this accepted native
     # turn. An older/successor gate or host-owned pre-start slot cannot wake it.

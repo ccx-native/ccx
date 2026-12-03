@@ -154,6 +154,57 @@ def settlement_for_turn_ref(
     return None, True
 
 
+HOST_ENDED_STATES = frozenset({"dead", "crashed", "idle-killed", "budget-stopped"})
+
+
+def turn_host_ended(short: str, turn_ref: str) -> str | None:
+    """Why the host that ran this turn ended before recording its terminal.
+
+    A host that crashes (an API error, a PTY failure) or is killed mid-turn
+    never records ``turn_complete``/``turn_settled`` for its active turn, and a
+    respawned host does not inherit it. The sidecar is append-only, so a
+    terminal state from the turn's host, or any event from a later host,
+    proves the turn is over. Returns the reason, or ``None`` when the sidecar
+    shows the turn settled, still possibly running, or not at all.
+    """
+    path = events_ndjson_path(short)
+    epoch: Any = None
+    found = ended = False
+    reason: str | None = None
+    try:
+        with path.open(encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    value = json.loads(line)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(value, dict):
+                    continue
+                event_type = value.get("type")
+                if not found:
+                    if value.get("turn_ref") == turn_ref and event_type in {
+                            "turn_start", "turn_identity_recovered", "semantic_accepted"}:
+                        found, epoch = True, value.get("epoch")
+                    continue
+                if value.get("turn_ref") == turn_ref and (
+                        ended or event_type in {"turn_complete", "turn_settled"}):
+                    return None  # Settled, or something later still tracks it.
+                event_epoch = value.get("epoch")
+                if isinstance(epoch, str) and isinstance(event_epoch, str) and event_epoch != epoch:
+                    ended = True  # A later host: the turn's own host is gone.
+                    continue
+                if event_type in {"api_error", "host_error"} or (
+                        event_type == "state" and value.get("to") in HOST_ENDED_STATES):
+                    if reason is None and isinstance(value.get("reason"), str) and value["reason"]:
+                        reason = value["reason"]
+                    ended = ended or event_type == "state"
+    except OSError:
+        return None
+    if not ended:
+        return None
+    return reason or "the Claude host stopped"
+
+
 def report_window_for_turn_ref(
     short: str, turn_ref: str
 ) -> tuple[dict[str, Any] | None, bool]:
