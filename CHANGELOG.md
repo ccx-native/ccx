@@ -7,6 +7,12 @@ All notable changes to ccx are documented here. The format follows
 
 ### Fixed
 
+- A message to a stopped Codex worker could fail with "Codex could not
+  resume to an idle state ... unloaded during resume" when codexd was
+  unloading the worker at that moment, for example a few seconds after
+  a read had touched it. The failed attempt also marked the worker as
+  killed. CCX now waits for the unload to finish and resumes the worker,
+  and only marks a worker killed when it was.
 - A message sent to a Claude worker right after answering its question
   (`input.answer`, `ccx answer`) could become the answer itself. Claude keeps
   its question box on screen until it receives ccx's answer, and the message

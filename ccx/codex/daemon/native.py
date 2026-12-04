@@ -158,6 +158,28 @@ def _release_terminal_send_start(daemon, worker) -> None:
             worker._commit_state("idle", activeTurnId=None)
 
 
+def _adopt_for_load(daemon, handle: str, worker_id: str, budget: float) -> "Worker":
+    """Adopt the worker to resume, waiting out one that is being unloaded.
+
+    A read may have adopted a stopped worker a while ago, and an idle
+    unload or a finished kill can still be taking that Worker out of the
+    registry. Resuming through it would fail, so wait until it is gone and
+    adopt a fresh one. Adopting for a load is activity: it restarts the
+    janitor's grace for a stopped worker.
+    """
+    deadline = time.monotonic() + budget
+    while True:
+        worker = daemon._adopt_original_native_worker(
+            handle, read_timeout=max(1., deadline - time.monotonic()))
+        with daemon.lock:
+            current = daemon.workers.get(worker_id) is worker and not worker.teardown_claimed
+            if current:
+                worker.last_activity = time.monotonic()
+        if current or daemon.stopping or time.monotonic() >= deadline:
+            return worker
+        time.sleep(0.05)
+
+
 def _load_original_native_worker(
     daemon, worker_id: str, timeout: float | None,
 ) -> dict[str, Any]:
@@ -173,7 +195,7 @@ def _load_original_native_worker(
     handle = "codex:" + worker_id
     try:
         daemon._uuid_store.authorize_native_action(handle, "resume")
-        worker = daemon._adopt_original_native_worker(handle, read_timeout=budget)
+        worker = _adopt_for_load(daemon, handle, worker_id, budget)
         original_native = (worker.record.get("native") or {}).get("threadId")
         with worker.operation_lock:
             _release_terminal_send_start(daemon, worker)
@@ -293,7 +315,9 @@ def _load_original_native_worker(
             return {"ok": True, "changed": True, "loaded": True,
                     **worker.public_status()}
     except WorkerKilled as error:
-        if "worker" in locals():
+        # Only a real kill is recorded as one: a worker that an idle unload
+        # took away was never resumed here, so its record stays as it is.
+        if "worker" in locals() and (worker.kill_intent.is_set() or worker.killed.is_set()):
             daemon_release._abandon_killed_load(daemon, worker)
         return {"ok": False, "error": str(error)}
     except Exception as error:
