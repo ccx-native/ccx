@@ -38,6 +38,12 @@ os.environ.pop("CCX_USAGE_CACHE", None)
 # Tests may themselves run inside a Codex sandbox; the CLI guard is tested explicitly.
 os.environ.pop("CODEX_SANDBOX", None)
 os.environ.pop("CODEX_SANDBOX_NETWORK_DISABLED", None)
+# A ccx worker that runs the suite passes its own identity down: tests would
+# act as that worker (a caller, a parent, a spawn scope). Tests set these
+# explicitly where they need them.
+for _name in ("CCX_SELF_WORKER_ID", "CCX_SELF_ENGINE", "CCX_SPAWN_SCOPE",
+              "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
+    os.environ.pop(_name, None)
 # Point the agent binaries at paths that do not exist, so a mis-targeted mock
 # fails fast instead of launching a real claude/codex. The opt-in live parity
 # proof (CCX_REAL_PARITY=1) needs the real binaries, so leave them alone there.
