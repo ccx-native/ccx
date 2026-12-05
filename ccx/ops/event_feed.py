@@ -94,6 +94,7 @@ _CLAUDE_KINDS = {
     "api_error": KIND_ERROR,
     "send_failed": KIND_ERROR,
     "boot_stalled": KIND_ERROR,
+    "hook_rejected": KIND_ERROR,
 }
 
 

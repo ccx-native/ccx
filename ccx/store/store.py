@@ -665,7 +665,7 @@ class GenerationStore:
         """
         if filename not in ("record.json", "settings.json",
                             "statusline.json", "compact.json",
-                            "context-observation.json"):
+                            "context-observation.json", "hook-relay.json"):
             raise StorageIntegrityError("unsupported CCX-owned JSON worker sidecar")
         with self.lease():
             owner, _record = self._owned(target)

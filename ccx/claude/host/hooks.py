@@ -339,6 +339,40 @@ def fast_hooks_relay(argv: list[str]) -> bool:
     return True
 
 
+def hook_relay_failure_doc(event: str, reason: str, session_id) -> dict:
+    """The last-failure note a relay leaves when a hook never reached the host."""
+    return {
+        "schemaVersion": 1,
+        "atMs": int(time.time() * 1000),
+        "event": event,
+        "reason": str(reason)[:500],
+        "sessionId": session_id if isinstance(session_id, str) else None,
+        "pid": os.getpid(),
+    }
+
+
+def _note_relay_failure(short: str, event: str, reason: str, session_id) -> None:
+    """Best effort: keep why this hook was dropped, for a later boot-stall report.
+
+    The relay must never fail Claude, and it swallows every delivery error, so
+    without this a lost SessionStart leaves nothing behind but a boot stall.
+    Diagnostic only: the host quotes it and never acts on it.
+    """
+    try:
+        from ccx import constants
+        from ccx.store.root import _write_json, require_ccx_active
+        store = require_ccx_active(constants.CCX_ROOT)
+        owner = store.resolve(short)
+        if owner.engine != "claude":
+            return
+        doc = hook_relay_failure_doc(event, reason, session_id)
+        with store.lease():
+            with store._gen("workers", "claude", owner.worker_id) as fd:
+                _write_json(fd, "hook-relay.json", doc)
+    except Exception:
+        pass
+
+
 def cmd_hooks_relay(args):
     """Read JSON hook payload from stdin, forward to the host socket as a hook-event op,
     print the hook's response to stdout.
@@ -361,23 +395,36 @@ def cmd_hooks_relay(args):
         data = {}
     # In V2 read_record raises for missing/foreign/short/corrupt workers.
     # Missing proof can never authorize a permission (or a native hook event).
+    record_error = None
     try:
         rec = read_record(args.short)
-    except Exception:
+    except Exception as exc:
         rec = None
+        record_error = f"{type(exc).__name__}: {exc}"
     native = rec.get("native") if isinstance(rec, dict) else None
     native_sid = native.get("sessionId") if isinstance(native, dict) else None
-    original = (
-        isinstance(rec, dict)
-        and rec.get("engine") == "claude"
-        and rec.get("workerId") == args.short
-        and isinstance(native_sid, str) and bool(native_sid)
-        and data.get("session_id") == native_sid
-        and os.environ.get(SELF_WORKER_ID_ENV) == args.short
-        and os.environ.get(SELF_ENGINE_ENV) == "claude"
-        and args.event in HOOKS_WE_CARE_ABOUT
-    )
+    if record_error is not None:
+        refusal = f"worker record unreadable ({record_error})"
+    elif not (isinstance(rec, dict) and rec.get("engine") == "claude"
+              and rec.get("workerId") == args.short):
+        refusal = "worker record is not this Claude worker"
+    elif not (isinstance(native_sid, str) and native_sid):
+        refusal = "worker record has no native session"
+    elif data.get("session_id") != native_sid:
+        refusal = (f"hook session {data.get('session_id')!r} is not "
+                   f"the worker's session {native_sid!r}")
+    elif (os.environ.get(SELF_WORKER_ID_ENV) != args.short
+          or os.environ.get(SELF_ENGINE_ENV) != "claude"):
+        refusal = "hook process does not carry this worker's identity"
+    else:
+        refusal = None
+    # An event ccx doesn't relay loses nothing, so it records no refusal.
+    original = refusal is None and args.event in HOOKS_WE_CARE_ABOUT
     if not original:
+        if refusal is not None and args.event in HOOKS_WE_CARE_ABOUT:
+            _note_relay_failure(args.short, args.event,
+                                "relay refused the hook: " + refusal,
+                                data.get("session_id"))
         if args.event == "PermissionRequest":
             sys.stdout.write(json.dumps(_permission_response(
                 "deny", data.get("tool_input"),
@@ -447,17 +494,26 @@ def cmd_hooks_relay(args):
     data["_ccx_relay_ms"] = int(time.time() * 1000)
     msg = {"op": "hook-event", "event": args.event, "data": data}
     retry_s = hook_relay_retry_s(data)
+    # Hosts started before every event was acknowledged don't answer
+    # Notification or SubagentStart, so those wait only briefly and a missing
+    # answer to them is no failure.
+    brief = args.event in ("Notification", "SubagentStart")
     try:
         # Keep the relay connected until the host has consumed the complete
         # event: Darwin may drop a just-closed relay before the host loop reads
         # it. The bounded acknowledgement is never a reason to replay a hook.
-        # Hosts started before every event was acknowledged don't answer
-        # Notification or SubagentStart, so those wait only briefly.
-        brief = args.event in ("Notification", "SubagentStart")
-        _host_rpc(args.short, msg,
-                  timeout=1.0 if brief else BOUNDARY_SEND_ACK_S + 2.0,
-                  connect_retry_s=retry_s)
-    except Exception:
-        # Hook must not fail Claude. Swallow errors silently.
-        pass
+        reply = _host_rpc(args.short, msg,
+                          timeout=1.0 if brief else BOUNDARY_SEND_ACK_S + 2.0,
+                          connect_retry_s=retry_s)
+        if (not brief and isinstance(reply, dict) and reply.get("ok") is False
+                and isinstance(reply.get("error"), str)):
+            _note_relay_failure(args.short, args.event,
+                                "host refused the hook: " + reply["error"],
+                                data.get("session_id"))
+    except Exception as exc:
+        # Hook must not fail Claude: never raise, but leave the reason behind.
+        if not brief:
+            _note_relay_failure(args.short, args.event,
+                                f"host unreachable ({type(exc).__name__}: {exc})",
+                                data.get("session_id"))
     sys.stdout.write("{}\n")

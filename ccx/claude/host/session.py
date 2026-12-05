@@ -151,9 +151,27 @@ def should_fail_boot(state: dict, now: float, timeout: float) -> str | None:
     if state.get("current") != S.BOOTING:
         return None
     if now - state.get("since", now) > timeout:
-        return (f"boot stalled: no SessionStart within {timeout:.0f}s "
-                f"(trust dialog or onboarding gate?)")
+        return f"boot stalled: no SessionStart within {timeout:.0f}s"
     return None
+
+
+def boot_stall_reason(base: str, *, hook_failure: dict | None,
+                      screen: str | None) -> str:
+    """Say what is known about a stalled boot instead of guessing.
+
+    ``hook_failure`` is the host's own refusal of a hook this boot, or the
+    relay's note that a hook never reached the host. ``screen`` is the last
+    text Claude drew, which shows a dialog or gate the boot is waiting on.
+    """
+    parts = [base]
+    if isinstance(hook_failure, dict) and hook_failure.get("reason"):
+        parts.append(f"{hook_failure.get('event') or 'hook'} was dropped: "
+                     f"{hook_failure['reason']}")
+    if screen:
+        parts.append(f"screen: {screen}")
+    if len(parts) == 1:
+        parts.append("no hook failure was recorded and Claude drew no text")
+    return "; ".join(parts)
 
 
 INHERITED_CLAUDE_IDENTITY_VARS = (
@@ -744,6 +762,8 @@ def _run_host(args):
         # Reason text for terminal-state transitions, propagated to record on
         # shutdown as lifecycle.lastError.
         "pending_last_error": None,
+        # This host's latest refusal of a native hook, quoted by a boot stall.
+        "last_hook_rejection": None,
         # True when shutdown was triggered by an explicit `ccx kill` (op:kill).
         # The shutdown path writes S.DEAD in that case, vs IDLE_KILLED for the
         # idle-timeout path.
@@ -884,6 +904,17 @@ def _run_host(args):
             conn.close()
         except OSError:
             pass
+
+    def relay_failure_since(since_s: float) -> dict | None:
+        """The relay's note of a hook that missed this host, if written since."""
+        try:
+            note = store.read_worker_sidecar(f"claude:{short}", "hook-relay.json")
+        except Exception:
+            return None
+        at_ms = note.get("atMs") if isinstance(note, dict) else None
+        if not isinstance(at_ms, int) or at_ms < since_s * 1000:
+            return None
+        return note
 
     def broadcast(evt):
         state["event_seq"] += 1
@@ -3895,10 +3926,14 @@ def _run_host(args):
                                 )
 
                 except Exception as exc:
+                    error = "native hook owner/source attestation failed: " + str(exc)
+                    # A refused SessionStart otherwise surfaces only as a boot
+                    # stall 90s later; journal why, and keep it for that report.
+                    state["last_hook_rejection"] = {"event": event, "reason": error}
+                    broadcast({"type": "hook_rejected", "event": event,
+                               "reason": error[:500]})
                     client_sock.sendall((json.dumps({
-                        "ok": False,
-                        "error": "native hook owner/source attestation failed: "
-                        + str(exc),
+                        "ok": False, "error": error,
                     }) + "\n").encode())
                     return
             on_hook_event(event, data)
@@ -4547,6 +4582,12 @@ def _run_host(args):
                 answer_trust_prompt()
             _boot_fail = should_fail_boot(state, time.time(), BOOT_TIMEOUT_S)
             if _boot_fail:
+                _boot_fail = boot_stall_reason(
+                    _boot_fail,
+                    hook_failure=(state.get("last_hook_rejection")
+                                  or relay_failure_since(state["since"])),
+                    screen=pty_tail_reason(state["pty_buf"], max_chars=600),
+                )
                 set_state(S.CRASHED, reason=_boot_fail)
                 broadcast({"type": "boot_stalled", "reason": _boot_fail})
                 break
