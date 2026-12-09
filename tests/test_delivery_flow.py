@@ -210,7 +210,7 @@ def test_original_claude_vertical_new_native_send_settlement_report_retry(owners
         assert (handle, original_ref) == (f"claude:{A}", turn_ref)
         # Native completion wait may take an arbitrary time. No activation
         # lock must be held while querying this independent evidence.
-        fd = os.open(root / "identity" / "activation.lock", os.O_RDONLY)
+        fd = os.open(root / "identity" / "activation.lock", os.O_RDWR)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -440,7 +440,7 @@ def test_codex_second_vertical_new_native_turn_settle_report_same_ID_retry(codex
 
     def native_settlement(handle, ref):
         assert (handle, ref) == (f"codex:{B}", native_ref)
-        fd = os.open(root / "identity" / "activation.lock", os.O_RDONLY)
+        fd = os.open(root / "identity" / "activation.lock", os.O_RDWR)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(fd, fcntl.LOCK_UN)

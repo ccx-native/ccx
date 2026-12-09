@@ -7,6 +7,10 @@ All notable changes to ccx are documented here. The format follows
 
 ### Fixed
 
+- ccx now works with its root on Linux NFS, including Amazon EFS. Some
+  store locks failed there with "Bad file descriptor" (codexd could not
+  start, and some sends and settlements failed) because NFS needs a
+  writable file for an exclusive lock.
 - A message to a stopped Codex worker could fail with "Codex could not
   resume to an idle state ... unloaded during resume" when codexd was
   unloading the worker at that moment, for example a few seconds after

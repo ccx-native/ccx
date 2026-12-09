@@ -343,9 +343,12 @@ def _flock_at(fd: int, name: str, *, exclusive: bool, create: bool = False,
               timeout: float = 0.5) -> Iterator[None]:
     if timeout < 0 or timeout > 3:
         raise GenerationError("lock window must be bounded (<= 3 seconds)")
-    flags = (_FILE_FLAGS | (os.O_RDWR | os.O_CREAT if create else 0))
+    # Exclusive locks need a writable descriptor: Linux NFS (EFS included)
+    # emulates flock() with byte-range locks and refuses a write lock on a
+    # read-only one with EBADF. Local filesystems accept either.
+    flags = _FILE_FLAGS & ~os.O_RDONLY | os.O_RDWR if create or exclusive else _FILE_FLAGS
     if create:
-        flags &= ~os.O_RDONLY
+        flags |= os.O_CREAT
     # On Monterey, concurrent openat(O_CREAT|O_NOFOLLOW) against the same
     # pinned directory can transiently return ENOENT while another process
     # creates the very same lock. This was reproduced on the test Mac with

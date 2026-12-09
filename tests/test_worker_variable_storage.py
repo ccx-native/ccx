@@ -428,7 +428,7 @@ def _hold_variable_state_lock(args):
     from pathlib import Path
     path = (Path(root) / "identity" / "generations" / G1
             / "variables" / "states" / f"{state_id}.lock")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         acquired.set()
@@ -470,7 +470,7 @@ def test_full_uuid_vars_shared_state_lock_blocks_fresh_read_without_spawning(tmp
         # The activation lock is released even though a different state
         # lock is contested: no model/provider turn wait can be inferred.
         import fcntl
-        fd = os.open(root / "identity" / "activation.lock", os.O_RDONLY)
+        fd = os.open(root / "identity" / "activation.lock", os.O_RDWR)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(fd, fcntl.LOCK_UN)

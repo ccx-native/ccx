@@ -307,7 +307,9 @@ def test_a2_recursive_strict_inventory_failure_does_not_claim_settled(
     assert {path: path.read_bytes() for path in damaged} == damaged  # untouched
     assert trace.read_text() == before
     assert parent_notify.read_registration(outer["eventId"])["operationSettlement"]["status"] == "idle"
-    for path in damaged:  # The operator's move-aside, outside the registrations dir.
-        path.rename(tmp_path / path.name)
+    aside = directory.parent / "moved-aside"  # same filesystem, outside the registrations dir
+    aside.mkdir()
+    for path in damaged:  # The operator's move-aside.
+        path.rename(aside / path.name)
     final = notify_settle.settlement_for_registration(outer)
     assert final["settlementVerdict"] == "settled" and final["status"] == "idle"

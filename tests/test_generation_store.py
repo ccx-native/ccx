@@ -408,7 +408,7 @@ def test_bounded_activation_lock_conflicts_with_exclusive_runner_lock(tmp_path):
     ctx = require_ccx_active(root)
     import fcntl
     with ctx.lease():
-        fd = os.open(root / "identity" / "activation.lock", os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(root / "identity" / "activation.lock", os.O_RDWR | os.O_NOFOLLOW)
         try:
             with pytest.raises(BlockingIOError):
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -569,7 +569,7 @@ def test_native_submitted_intent_does_not_hold_activation_lease_while_waiting(tm
                                        operation_id="request-id", intent_sha256="a" * 64)
     ctx.dispatch_native_intent_once(attempt, bounded_submit=lambda budget: {"submitted": True})
     import fcntl
-    fd = os.open(root / "identity" / "activation.lock", os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(root / "identity" / "activation.lock", os.O_RDWR | os.O_NOFOLLOW)
     try:
         # A future operator's exclusive lease can start while a native turn is
         # in an unknown terminal-wait state: the receipt, not the lock, fences it.
