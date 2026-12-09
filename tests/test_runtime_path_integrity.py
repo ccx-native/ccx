@@ -216,7 +216,7 @@ def test_host_lifetime_flock_does_not_hold_activation_during_native_turn(short_r
     prepared = _submitted_claude_start(root, tmp_path, A)
     store = require_ccx_active(root)
     with host._host_process_lease(store, A):
-        fd = os.open(root / "identity" / "activation.lock", os.O_RDONLY)
+        fd = os.open(root / "identity" / "activation.lock", os.O_RDWR)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(fd, fcntl.LOCK_UN)

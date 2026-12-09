@@ -299,7 +299,7 @@ def test_s3_stalled_native_dispatch_releases_generation_lease_within_budget(
         # It must become available even if the provider never drains stdin.
         lock_path = short_root / "identity" / "activation.lock"
         acquired_at = None
-        with lock_path.open("rb") as exclusive:
+        with lock_path.open("r+b") as exclusive:
             while time.monotonic() - started < 1.6:
                 try:
                     fcntl.flock(exclusive.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)

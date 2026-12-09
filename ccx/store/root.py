@@ -346,7 +346,7 @@ def _flock_at(fd: int, name: str, *, exclusive: bool, create: bool = False,
     # Exclusive locks need a writable descriptor: Linux NFS (EFS included)
     # emulates flock() with byte-range locks and refuses a write lock on a
     # read-only one with EBADF. Local filesystems accept either.
-    flags = _FILE_FLAGS & ~os.O_RDONLY | os.O_RDWR if create or exclusive else _FILE_FLAGS
+    flags = _FILE_FLAGS | os.O_RDWR if create or exclusive else _FILE_FLAGS  # O_RDONLY is 0
     if create:
         flags |= os.O_CREAT
     # On Monterey, concurrent openat(O_CREAT|O_NOFOLLOW) against the same
@@ -367,6 +367,9 @@ def _flock_at(fd: int, name: str, *, exclusive: bool, create: bool = False,
                     "stable lock creation failed on pinned owner directory"
                 ) from exc
             time.sleep(.005)
+        except IsADirectoryError as exc:  # a writable open refuses this before fstat can
+            raise StorageIntegrityError(
+                "activation/creation lock inode is not private regular file") from exc
     try:
         st = os.fstat(lock_fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:

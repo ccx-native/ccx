@@ -35,6 +35,18 @@ def test_lock_descriptor_mode(tmp_path, monkeypatch, exclusive, create, writable
     finally:
         os.close(fd)
     (flags,) = seen
-    assert (flags & os.O_ACCMODE == os.O_RDWR) is writable
+    assert flags & os.O_ACCMODE == (os.O_RDWR if writable else os.O_RDONLY)
     assert bool(flags & os.O_CREAT) is create
     assert flags & os.O_NOFOLLOW and flags & os.O_CLOEXEC
+
+
+@pytest.mark.parametrize("exclusive", [True, False])
+def test_a_directory_in_place_of_the_lock_is_an_integrity_error(tmp_path, exclusive):
+    (tmp_path / "x.lock").mkdir(mode=0o700)
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(store_root.StorageIntegrityError):
+            with store_root._flock_at(fd, "x.lock", exclusive=exclusive):
+                pass
+    finally:
+        os.close(fd)

@@ -86,7 +86,7 @@ def test_r1_real_daemon_reply_during_activation_lease_contention_recovers(
 
         # External writer/cutover-like lock is deliberately held during the
         # ONLY native response, longer than the callback's .5s lease window.
-        with (short_root / "identity" / "activation.lock").open("rb") as lock:
+        with (short_root / "identity" / "activation.lock").open("r+b") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
                 time.sleep(3.7)
@@ -536,7 +536,7 @@ def test_r1_l1_auto_retry_held_reply_after_lock_release_without_caller_retry(
         assert marker.exists()
         pid = rpc({"op": "daemon-status"}, timeout=.5)["pid"]
         assert trace.read_text().count("RPC thread/start") == 1
-        with (short_root / "identity" / "activation.lock").open("rb") as lock:
+        with (short_root / "identity" / "activation.lock").open("r+b") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
                 # Native reply + callback lease timeout + at least one janitor
