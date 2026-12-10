@@ -29,6 +29,10 @@ def owned_process(pid: int | None, start_token: str | int | None) -> oslayer.Pre
         return "dead"
     if info.presence != "alive" or info.start_token is None:
         return "unprovable"
+    # A process restored from a VM snapshot holds the earlier VM's instance:
+    # it must stop before it judges, let alone signals, any process here.
+    if (changed := oslayer.instance_changed()) is not None:
+        oslayer.exit_for_changed_instance(changed)
     return "alive" if str(info.start_token) == str(start_token) else "dead"
 
 

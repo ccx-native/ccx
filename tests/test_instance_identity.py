@@ -278,3 +278,21 @@ def test_a_stalled_log_write_cannot_hold_the_exit(monkeypatch):
     finally:
         release.set()
         worker.join(5)
+
+
+def test_a_stale_process_stops_before_judging_any_process(instance, monkeypatch):
+    """E.g. an rpc --serve child in flight when the snapshot was taken."""
+    path = instance("vm-A")
+    recorded = L.proc_start_token(os.getpid())
+    assert L.owned_process(os.getpid(), recorded) == "alive"
+
+    class Exited(Exception):
+        pass
+
+    def exit_now(reason, exit_now=None):
+        raise Exited(reason)
+
+    monkeypatch.setattr(oslayer, "exit_for_changed_instance", exit_now)
+    path.write_text("vm-B\n")
+    with pytest.raises(Exited, match="now names instance 'vm-B'"):
+        L.owned_process(os.getpid(), recorded)

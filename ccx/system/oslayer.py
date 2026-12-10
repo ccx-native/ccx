@@ -195,20 +195,22 @@ def watch_instance(*, interval: float = INSTANCE_CHECK_INTERVAL_S,
 def process_started_at(pid: int) -> float | None:
     """Wall-clock time a live Linux process started, from /proc; None if unknown.
 
-    Start ticks count from boot, so the wall time is now minus the time since.
-    Under a VM restored from a snapshot the uptime continues from the snapshot,
-    which keeps the difference right for processes started after the restore.
+    Start ticks count boot time, so the wall time is now minus the time since.
+    Under a VM restored from a snapshot the boot clock continues from the
+    snapshot, which keeps the difference right for processes started after
+    the restore.
     """
     if sys.platform != "linux":
         return None
     try:
         raw = Path(f"/proc/{int(pid)}/stat").read_bytes()
         ticks = int(raw.rsplit(b")", 1)[1].split()[19])
-        uptime = float(Path("/proc/uptime").read_text().split()[0])
         hertz = os.sysconf("SC_CLK_TCK")
     except (OSError, ValueError, IndexError, TypeError):
         return None
-    return time.time() - (uptime - ticks / hertz)
+    # Read both clocks back to back so a pause between them cannot skew this.
+    boot, wall = time.clock_gettime(time.CLOCK_BOOTTIME), time.time()
+    return wall - (boot - ticks / hertz)
 
 
 def kernel_start_part(token: str) -> str:

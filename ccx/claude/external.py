@@ -107,10 +107,8 @@ def exact_import_candidate(session_id: str) -> dict:
             raise SessionUnavailable(
                 "live native Claude original PID/procStart identity unproven"
             )
-        current = claude_record_is_this_start(entry, pid)
-        if current is False:
-            continue  # an earlier VM's record: the process here is another one
-        if current is None:
+        if claude_record_is_this_start(entry, pid) is not True:
+            # Possibly an earlier VM's record; never guess the original stopped.
             raise SessionUnavailable(
                 "live native Claude original: record start time unproven")
         live.append(entry)
