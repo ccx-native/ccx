@@ -589,12 +589,22 @@ def test_public_answers_end_with_text_and_clip_like_it():
     assert _answers(["one"], "", None) == ([], False)
 
 
-def test_stored_earlier_answers_keep_the_newest_within_the_budget():
+def test_earlier_answers_fit_with_the_text_in_the_budget(monkeypatch):
     from ccx.codex.completion import _earlier
-    report = {"text": "last", "answers": ["a" * 600_000, "b" * 600_000, "c" * 10, "last"]}
-    assert reports.earlier_answers(report) == ["a" * 600_000, "b" * 600_000, "c" * 10]
-    assert _earlier(report) == {"earlierAnswers": ["b" * 600_000, "c" * 10]}
+    monkeypatch.setattr(reports, "ANSWERS_MAX_SERIALIZED", 100)
+    live = None
+    for n, text in enumerate(["a" * 40, "b" * 30, "c" * 10, "d" * 20]):
+        live = reports.next_live_report(live, reports.report_from_item(
+            _message(f"f{n}", text), turn_id="turn-1"))
+    # text once (22 bytes as JSON) + the newest earlier answers that fit
+    assert live["text"] == "d" * 20 and "answers" not in live
+    assert live["earlierAnswers"] == ["b" * 30, "c" * 10]
+    assert live["itemIds"] == ["f0", "f1", "f2", "f3"]
+    assert _earlier(live) == {"earlierAnswers": ["b" * 30, "c" * 10]}
     assert _earlier({"text": "only"}) == {}
+    huge = reports.next_live_report(live, reports.report_from_item(
+        _message("f4", "e" * 200), turn_id="turn-1"))
+    assert reports.report_answers(huge) == ["e" * 200]  # text alone is over: none kept
 
 
 def test_rpc_reports_carry_answers():

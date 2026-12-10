@@ -31,9 +31,9 @@ the questions.
 A turn can have several `final_answer` items: if a steer arrives after the
 turn has answered, Codex continues the turn and answers again. Once the turn
 ends, use `worker.report` to get its answer. `text` is the last final answer,
-and `answers` lists all of them in order (one for most turns). A report
-read from a delivery's record keeps at most 1 MiB of earlier answers, leaving
-out the oldest first. Without a final
+and `answers` lists all of them in order (one for most turns). `text` is
+always complete. If the answers total more than about 2 MiB, `answers` leaves
+out the oldest. Without a final
 answer, the report falls back to async or phase-less text. Show the
 `final_answer` items as the reply, not as steps.
 

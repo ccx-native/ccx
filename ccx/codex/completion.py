@@ -11,15 +11,12 @@ from typing import Any
 
 from ccx.codex import delivery as codex_delivery
 from ccx.codex import evidence as codex_evidence
-from ccx.codex.reports import (
-    STORED_EARLIER_ANSWERS_MAX_BYTES, earlier_answers, report_from_turn,
-    select_report_for_turn,
-)
+from ccx.codex.reports import earlier_answers, report_from_turn, select_report_for_turn
 
 
 def _earlier(selected: dict[str, Any] | None) -> dict[str, Any]:
     """The bounded ``earlierAnswers`` a completion record stores, if any."""
-    earlier = earlier_answers(selected, STORED_EARLIER_ANSWERS_MAX_BYTES)
+    earlier = earlier_answers(selected)
     return {"earlierAnswers": earlier} if earlier else {}
 
 

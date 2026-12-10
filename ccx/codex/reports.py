@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import math
 from typing import Any
 
@@ -93,13 +95,18 @@ def report_from_turn(turn: dict[str, Any] | None) -> dict[str, Any] | None:
     return strong or fallback
 
 
+ANSWERS_MAX_SERIALIZED = 2 * 1024 * 1024
+
+
 def add_final_answer(
     earlier: dict[str, Any] | None, later: dict[str, Any],
 ) -> dict[str, Any]:
     """``later`` as the turn's report, remembering the turn's earlier answers.
 
-    ``answers`` and ``itemIds`` list the turn's final answers in order, ending
-    with ``later``; ``text`` stays ``later``'s. An item already listed (a
+    ``text`` stays ``later``'s; ``earlierAnswers`` holds the answers before it
+    and ``itemIds`` every answer's item, in order. Records store ``text`` once,
+    so ``earlierAnswers`` keeps the newest answers that fit, with ``text``, in
+    :data:`ANSWERS_MAX_SERIALIZED` bytes of JSON. An item already listed (a
     repeated completion) changes nothing.
     """
     if not (is_final_answer(earlier) and earlier.get("turnId") == later.get("turnId")):
@@ -107,40 +114,32 @@ def add_final_answer(
     item_ids = earlier.get("itemIds") or [earlier.get("itemId")]
     if later.get("itemId") in item_ids:
         return earlier
-    answers = earlier.get("answers") or [earlier["text"]]
-    return {**later, "answers": [*answers, later["text"]],
+    budget = ANSWERS_MAX_SERIALIZED - len(json.dumps(later["text"]))
+    kept: list[str] = []
+    for answer in reversed(report_answers(earlier)):
+        budget -= len(json.dumps(answer)) + 1
+        if budget < 0:
+            break
+        kept.insert(0, answer)
+    return {**later, "earlierAnswers": kept,
             "itemIds": [*item_ids, later.get("itemId")]}
 
 
-def report_answers(report: dict[str, Any] | None) -> list[str]:
-    """A selected report's answers in order; the last is its ``text``."""
+def earlier_answers(report: dict[str, Any] | None) -> list[str]:
+    """The answers a report keeps before its ``text``, oldest first."""
     if not isinstance(report, dict) or not report.get("text"):
         return []
-    answers = report.get("answers")
-    return list(answers) if isinstance(answers, list) and answers else [report["text"]]
+    earlier = report.get("earlierAnswers")
+    if not isinstance(earlier, list) or not all(isinstance(a, str) for a in earlier):
+        return []
+    return list(earlier)
 
 
-STORED_EARLIER_ANSWERS_MAX_BYTES = 1024 * 1024
-
-
-def earlier_answers(report: dict[str, Any] | None,
-                    max_bytes: int | None = None) -> list[str]:
-    """The answers before a report's ``text``, newest kept within ``max_bytes``.
-
-    A record stores these next to ``text``; over the budget, the oldest whole
-    answers are left out.
-    """
-    earlier = report_answers(report)[:-1]
-    if max_bytes is None:
-        return earlier
-    kept: list[str] = []
-    used = 0
-    for answer in reversed(earlier):
-        used += len(answer.encode("utf-8"))
-        if used > max_bytes:
-            break
-        kept.insert(0, answer)
-    return kept
+def report_answers(report: dict[str, Any] | None) -> list[str]:
+    """A report's answers in order; the last is its ``text``."""
+    if not isinstance(report, dict) or not report.get("text"):
+        return []
+    return [*earlier_answers(report), report["text"]]
 
 
 def next_live_report(
@@ -247,7 +246,7 @@ __all__ = [
     "add_final_answer",
     "report_answers",
     "earlier_answers",
-    "STORED_EARLIER_ANSWERS_MAX_BYTES",
+    "ANSWERS_MAX_SERIALIZED",
     "next_live_report",
     "report_from_item",
     "native_timestamp_ms",
