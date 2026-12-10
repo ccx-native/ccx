@@ -478,6 +478,7 @@ def run() -> int:
     # offline pointer switch must end this notifier, never let it process a
     # new generation's registrations with an old process identity.
     store = require_ccx_active(constants.CCX_ROOT)
+    oslayer.watch_instance()
     ensure_dirs()
     lock = open(daemon_lock_path(), "a+")
     try:

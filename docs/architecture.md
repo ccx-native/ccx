@@ -116,5 +116,13 @@ writes outside its root.
   the one ccx expects.
 - **Local and single-user.** Workers run on this machine under your user; there
   is no remote mode. Linux and macOS are supported; on Windows use WSL.
+- **One machine per store.** A store can sit on a shared file system such as
+  NFS or Amazon EFS, but only one machine may use it at a time. ccx tells its
+  processes apart by PID and start time, and VMs restored from one snapshot
+  repeat both. On such hosts (Linux), set `CCX_INSTANCE_FILE` to a file that
+  holds an ID unique to each VM start: 1 to 128 printable ASCII characters,
+  no spaces. Write it before the first ccx command and don't change it while
+  ccx runs. ccx refuses to run while the file is missing, and its
+  long-running processes exit if the ID changes.
 - **One store at a time.** A process works in one store; workers of different
   stores can't share variables, notifications or controllers.

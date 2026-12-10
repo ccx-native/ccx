@@ -51,6 +51,100 @@ if sys.platform not in ("linux", "darwin"):
 UNIX_SUN_PATH_BYTES = 108 if sys.platform == "linux" else 104
 
 
+# --- host instance identity (opt-in, Linux) ---------------------------------
+# VMs restored from one snapshot share boot id, hostname, PIDs and boot-relative
+# start ticks, so a PID/start pair recorded by an earlier VM on a shared file
+# system can match an unrelated process in the next one. A host that runs such
+# VMs names a file holding an ID unique to this VM start; ccx then appends that
+# ID to every process start token it records and compares. Unset: no change.
+INSTANCE_FILE_ENV = "CCX_INSTANCE_FILE"
+INSTANCE_ID_MAX_BYTES = 128
+INSTANCE_CHECK_INTERVAL_S = 2.0
+INSTANCE_CHANGED_EXIT = 75
+_INSTANCE_ID_RE = re.compile(r"[\x21-\x7e]{1,%d}" % INSTANCE_ID_MAX_BYTES, re.ASCII)
+
+
+class InstanceIdentityError(RuntimeError):
+    """CCX_INSTANCE_FILE is set but holds no usable instance ID."""
+
+
+def read_instance_id() -> str | None:
+    """This VM start's ID from the file CCX_INSTANCE_FILE names, read now."""
+    path = os.environ.get(INSTANCE_FILE_ENV) if sys.platform == "linux" else None
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as stream:
+            raw = stream.read(INSTANCE_ID_MAX_BYTES + 2)
+    except OSError as exc:
+        raise InstanceIdentityError(
+            f"{INSTANCE_FILE_ENV} is set but {path} cannot be read ({exc.strerror or exc}); "
+            "the host must write this VM's instance ID before running ccx") from None
+    text = raw.removesuffix(b"\n").decode("ascii", "replace")
+    if not _INSTANCE_ID_RE.fullmatch(text):
+        raise InstanceIdentityError(
+            f"{INSTANCE_FILE_ENV} file {path} must hold one instance ID: 1-"
+            f"{INSTANCE_ID_MAX_BYTES} printable ASCII characters, no spaces")
+    return text
+
+
+_instance_cache: list[str | None] = []
+
+
+def instance_id() -> str | None:
+    """The instance ID this process loaded first; it never changes afterwards."""
+    if not _instance_cache:
+        _instance_cache.append(read_instance_id())
+    return _instance_cache[0]
+
+
+def _instance_watch(loaded: str, interval: float, exit_now) -> None:
+    pause = threading.Event()  # never set: a sleep no caller's patch can reach
+    mismatches = 0
+    while True:
+        pause.wait(interval)
+        try:
+            current = read_instance_id()
+        except InstanceIdentityError as exc:
+            current, reason = None, str(exc)
+        else:
+            reason = f"{INSTANCE_FILE_ENV} now names instance {current!r}"
+        # Two reads in a row, so a rewrite caught half-written is not a change.
+        mismatches = mismatches + 1 if current != loaded else 0
+        if mismatches >= 2:
+            try:
+                sys.stderr.write(
+                    f"ccx: exiting without further writes: this process started as "
+                    f"instance {loaded!r}, but {reason}\n")
+                sys.stderr.flush()
+            finally:
+                exit_now(INSTANCE_CHANGED_EXIT)
+            return
+
+
+def watch_instance(*, interval: float = INSTANCE_CHECK_INTERVAL_S,
+                   exit_now=os._exit) -> threading.Thread | None:
+    """In a long-lived ccx process, exit if the instance ID changes.
+
+    A process captured in a VM snapshot, or a file rewritten while ccx runs,
+    would otherwise keep acting under another VM's identity. Not exiting
+    through Python cleanup means it writes nothing more.
+    """
+    loaded = instance_id()
+    if loaded is None:
+        return None
+    watcher = threading.Thread(target=_instance_watch,
+                               args=(loaded, interval, exit_now),
+                               daemon=True, name="ccx-instance-watch")
+    watcher.start()
+    return watcher
+
+
+def kernel_start_part(token: str) -> str:
+    """The OS start token without this host's instance suffix."""
+    return token.split("@", 1)[0]
+
+
 def claude_project_cwd_is_nfc() -> bool:
     """Claude normalizes the native project cwd on Darwin, not on Linux."""
     return sys.platform == "darwin"
@@ -186,6 +280,8 @@ def _linux_parse_stat(pid: int, raw: bytes) -> ProcessInfo:
         "dead" if dead else
         "alive" if start is not None else "unprovable"
     )
+    if start is not None and not dead and (instance := instance_id()) is not None:
+        start = f"{start}@{instance}"
     return ProcessInfo(pid, presence, ppid, state, None if dead else start)
 
 
@@ -354,10 +450,11 @@ def provider_start_matches(
                  or provider_domain.split(":", 1)[0] != sys.platform)):
         return False
     if sys.platform == "linux":
+        # Claude records bare ticks; any instance suffix is ccx's own.
         return (type(provider_start) in (str, int)
                 and str(provider_start).isascii()
                 and str(provider_start).isdecimal()
-                and str(provider_start) == kernel_start)
+                and str(provider_start) == kernel_start_part(kernel_start))
     if sys.platform != "darwin" or not isinstance(provider_start, str):
         return False
     match = _DARWIN_LSTART.fullmatch(provider_start)
@@ -381,7 +478,9 @@ def valid_kernel_start_token(token: object) -> bool:
     if not isinstance(token, str) or not token:
         return False
     if sys.platform == "linux":
-        return token.isascii() and token.isdecimal()
+        ticks, suffixed, instance = token.partition("@")
+        return (ticks.isascii() and ticks.isdecimal()
+                and (not suffixed or bool(_INSTANCE_ID_RE.fullmatch(instance))))
     if sys.platform == "darwin":
         match = re.fullmatch(r"darwin:(\d+):(\d{6})", token, re.ASCII)
         return bool(match and int(match[1]) > 0 and int(match[2]) < 1_000_000)

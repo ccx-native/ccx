@@ -72,6 +72,8 @@ def test_read_managed_native_state_accepts_shell_and_missing_status_token(monkey
     reason="Linux /proc field22 parsing; Darwin libproc tested separately",
 )
 def test_proc_start_token_parses_proc_stat(monkeypatch, tmp_path):
+    monkeypatch.delenv(oslayer.INSTANCE_FILE_ENV, raising=False)
+    monkeypatch.setattr(oslayer, "_instance_cache", [])
     class FakePath:
         def __init__(self, value): self.value = value
         def read_bytes(self):

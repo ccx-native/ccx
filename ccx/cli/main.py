@@ -244,6 +244,12 @@ def _main(argv=None):
     if extra:
         _deepest_parser(p, raw_argv).error(f"unrecognized arguments: {' '.join(extra)}")
     _refuse_codex_sandbox(args.cmd)
+    from ccx.system import oslayer
+    try:
+        oslayer.instance_id()
+    except oslayer.InstanceIdentityError as exc:
+        sys.stderr.write(f"ccx unavailable: {exc}\n")
+        raise SystemExit(3) from None
     if args.cmd not in _SANDBOX_EXEMPT:
         # Keep `ccx skills install` copies current after an upgrade; cheap
         # when nothing changed, and never fatal.

@@ -25,21 +25,25 @@ from ccx.errors import DeliveryRejected, OperationConflict
 
 
 def _provider_native_identity(kernel_start):
-    """Claude-shaped (procStart, pidDomain) for a fake native session file.
+    """Claude-shaped (procStart, {pidDomain, startedAt}) for a fake native session file.
 
     Claude's real Darwin session record contains a one-second, C-locale UTC
     lstart string, not the kernel's microsecond token. Retain the exact kernel
     second and provider pidDomain; the production matcher must reject
-    incorrect originals.
+    incorrect originals. On Linux Claude records the bare start ticks, without
+    any ccx instance suffix, and its own wall-clock startedAt.
     """
+    import time
+    started_at = int(time.time() * 1000)
     if kernel_start.startswith('darwin:'):
         from datetime import datetime, timezone
         started_sec = int(kernel_start.split(':')[1])
         provider_start = datetime.fromtimestamp(
             started_sec, timezone.utc).strftime('%a %b %d %H:%M:%S %Y')
-        return provider_start, {'pidDomain': 'darwin'}
-    return kernel_start, {
-        'pidDomain': 'linux:9c1c63c55c164e25b6cab9ecf2d91080:pid:[4026532223]'
+        return provider_start, {'pidDomain': 'darwin', 'startedAt': started_at}
+    return kernel_start.split('@', 1)[0], {
+        'pidDomain': 'linux:9c1c63c55c164e25b6cab9ecf2d91080:pid:[4026532223]',
+        'startedAt': started_at,
     }
 
 

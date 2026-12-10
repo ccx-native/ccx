@@ -90,7 +90,8 @@ if os.environ.get("FAKE_NATIVE_SESSION_METADATA") == "1":
     observed = oslayer.process_info(os.getpid())
     if observed.presence != "alive" or not observed.start_token:
         raise RuntimeError("fake native session lacks its own kernel start")
-    start = observed.start_token
+    # Claude records the bare kernel start, never ccx's instance suffix.
+    start = oslayer.kernel_start_part(observed.start_token)
     if sys.platform == "darwin":
         seconds = int(start.split(":")[1])
         start = datetime.fromtimestamp(
@@ -103,6 +104,7 @@ if os.environ.get("FAKE_NATIVE_SESSION_METADATA") == "1":
         "kind": "interactive",
         "status": "idle",
         "statusUpdatedAt": int(time.time() * 1000),
+        "startedAt": int(time.time() * 1000),
         "procStart": start,
         "pidDomain": fake_pid_domain(),
     }))

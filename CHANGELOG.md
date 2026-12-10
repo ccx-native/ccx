@@ -5,6 +5,15 @@ All notable changes to ccx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `CCX_INSTANCE_FILE` (Linux) for hosts that run ccx in VMs restored from
+  one snapshot, with the store on a shared file system. Such VMs repeat PIDs
+  and process start times, so a new VM could take an earlier VM's process
+  for a live one and signal an unrelated process. The file holds an ID
+  unique to each VM start, and ccx adds it to every process identity it
+  records. Unset, nothing changes.
+
 ### Fixed
 
 - ccx now works with its root on Linux NFS, including Amazon EFS. Some

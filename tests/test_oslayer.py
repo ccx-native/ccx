@@ -28,6 +28,8 @@ def _stat(state="S", start="999", comm="(worker) with ) parens)"):
 
 @_LINUX_ONLY
 def test_stat_goldens_and_unreadable_process(monkeypatch):
+    monkeypatch.delenv(oslayer.INSTANCE_FILE_ENV, raising=False)
+    monkeypatch.setattr(oslayer, "_instance_cache", [])
     # The comm field can contain parentheses, spaces and non-UTF-8 bytes.
     # Kernel start ticks (field 22) remain the original decimal string.
     raw = _stat(start="000987654321").replace(b"(worker)", b"(\xff worker)")

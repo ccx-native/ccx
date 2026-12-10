@@ -1660,4 +1660,9 @@ def main(argv=None) -> None:
     except SessionUnavailable as error:
         parser.exit(error.exit_code, f"ccx: {error}\n")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    from ccx.system.oslayer import InstanceIdentityError, watch_instance
+    try:
+        watch_instance()
+    except InstanceIdentityError as error:
+        parser.exit(3, f"ccx: {error}\n")
     CodexDaemon().run()
