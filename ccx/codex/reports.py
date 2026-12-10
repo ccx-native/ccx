@@ -20,6 +20,18 @@ def native_timestamp_ms(value: Any) -> int | None:
     return None
 
 
+def is_final_answer(candidate: dict[str, Any] | None) -> bool:
+    """A turn's declared answer: ``final_answer`` text not sent mid-turn.
+
+    Codex also marks messages from its async user-message tools (questions,
+    blockers) ``final_answer``, but they arrive while the turn goes on. They
+    rank with phase-less text: used only when the turn has no real answer.
+    """
+    return (isinstance(candidate, dict)
+            and candidate.get("phase") == FINAL_ANSWER_PHASE
+            and candidate.get("delivery") != "async")
+
+
 def report_from_item(
     item: dict[str, Any] | None,
     *,
@@ -47,6 +59,7 @@ def report_from_item(
         "turnId": turn_id,
         "itemId": item.get("id"),
         "phase": phase,
+        **({"delivery": "async"} if item.get("delivery") == "async" else {}),
         "completedAt": completed_at,
     }
 
@@ -54,8 +67,9 @@ def report_from_item(
 def report_from_turn(turn: dict[str, Any] | None) -> dict[str, Any] | None:
     """Select one completed turn's final answer, if it has one.
 
-    A strong ``final_answer`` candidate wins over every phase-less fallback in
-    the turn. Within either class, native item order determines the winner.
+    A real final answer (:func:`is_final_answer`) wins over every phase-less
+    or async fallback in the turn. Within either class, native item order
+    determines the winner.
     """
     if not isinstance(turn, dict):
         return None
@@ -69,7 +83,7 @@ def report_from_turn(turn: dict[str, Any] | None) -> dict[str, Any] | None:
         )
         if not candidate:
             continue
-        if candidate["phase"] == FINAL_ANSWER_PHASE:
+        if is_final_answer(candidate):
             strong = candidate
         else:
             fallback = candidate
@@ -92,8 +106,8 @@ def select_report_for_turn(
             and live_report.get("turnId") == turn_id
             and isinstance(live_report.get("text"), str)
             and (selected is None or (
-                live_report.get("phase") == FINAL_ANSWER_PHASE
-                and selected.get("phase") != FINAL_ANSWER_PHASE))):
+                is_final_answer(live_report)
+                and not is_final_answer(selected)))):
         return live_report
     return selected
 
@@ -118,11 +132,11 @@ def should_replace_live_report(
     """Keep a strong final candidate ahead of a later legacy fallback."""
     if not isinstance(current, dict):
         return True
-    if candidate.get("phase") == FINAL_ANSWER_PHASE:
+    if is_final_answer(candidate):
         return True
     return not (
         current.get("turnId") == candidate.get("turnId")
-        and current.get("phase") == FINAL_ANSWER_PHASE
+        and is_final_answer(current)
     )
 
 
@@ -151,8 +165,8 @@ def merge_report_cache(
     same_explicit_final = (
         existing.get("itemId") is not None
         and candidate.get("itemId") is not None
-        and existing.get("phase") == FINAL_ANSWER_PHASE
-        and candidate.get("phase") == FINAL_ANSWER_PHASE
+        and is_final_answer(existing)
+        and is_final_answer(candidate)
     )
     if (
         same_turn_and_text
@@ -167,6 +181,7 @@ def merge_report_cache(
 __all__ = [
     "COMMENTARY_PHASE",
     "FINAL_ANSWER_PHASE",
+    "is_final_answer",
     "report_from_item",
     "native_timestamp_ms",
     "report_from_thread",

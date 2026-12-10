@@ -208,6 +208,9 @@ class CodexDaemon:
         # receipt and native-intent locks can be held by a dispatching caller
         # waiting on this app-server, so it never runs on the reader thread.
         self._recovery_queue: "queue.Queue[tuple[Worker, str]]" = queue.Queue()
+        # Completed agentMessages wait here until thread/items/list shows them.
+        from ccx.codex.daemon.message_readback import MessageReadback
+        self.message_readback = MessageReadback()
         self._recovery_thread: threading.Thread | None = None
         self._recovery_done: set[tuple[str, str]] = set()
         self._delivery_due: dict[tuple[str, str], int] = {}

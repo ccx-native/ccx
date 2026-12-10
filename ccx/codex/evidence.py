@@ -81,7 +81,12 @@ COMPACT_ENDED_METHOD = "ccx/compact/ended"
 DELIVERY_CHANGED_METHOD = "ccx/delivery/changed"
 BACKGROUND_CHANGED_METHOD = "ccx/background/changed"
 CONTEXT_CHANGED_METHOD = "ccx/context/changed"
+# A content-free wake for one completed agentMessage, journaled only after
+# codexd read the item back through app-server `thread/items/list`, the call
+# `conversation.page` makes. The text stays in the conversation.
+MESSAGE_COMPLETED_METHOD = "ccx/message/completed"
 FEED_METHODS = frozenset({
+    MESSAGE_COMPLETED_METHOD,
     DELIVERY_CHANGED_METHOD,
     BACKGROUND_CHANGED_METHOD,
     CONTEXT_CHANGED_METHOD,

@@ -226,7 +226,9 @@ def _project_item(item: dict, base: dict, cron: dict | None) -> Message | None:
         return Message(**base, role="command",
                        text=f"{item.get('name') or ''}{' ' + args if args else ''}")
     if kind in ("assistant-text", "assistant-plan"):
-        return Message(**base, role="assistant", text=text, kind=item.get("phase"))
+        # Async messages say final_answer but arrive mid-turn; never the answer.
+        kind = "async" if item.get("delivery") == "async" else item.get("phase")
+        return Message(**base, role="assistant", text=text, kind=kind)
     if kind == "tool-result" and item.get("namespace"):
         return Message(**base, role="notify", kind=item["namespace"], text=_injected_output(item))
     if kind in ("tool-call", "tool-result", "file-change", "subagent-action",
@@ -302,7 +304,8 @@ def _label_turn(turn: Turn, engine: str | None) -> None:
     if not texts:
         return
     if engine == "codex" and any(m.kind for m in texts):
-        finals = [m for m in texts if m.kind == "final_answer"]
+        finals = ([m for m in texts if m.kind == "final_answer"]
+                  or [m for m in texts if m.kind == "async"])
         if finals:
             finals[-1].final = "final"
         return

@@ -549,6 +549,10 @@ def _codex_windows(data: dict) -> list[dict]:
     return windows
 
 
+# How far back (pages of 100 items) a question reply looks for its question.
+_QUESTION_SEARCH_PAGES = 5
+
+
 class WorkerClient:
     """One lifecycle for ccx-managed Claude workers and CCX-owned Codex workers.
 
@@ -1689,6 +1693,52 @@ class WorkerClient:
         return observations()
 
     # -- conversation -------------------------------------------------------
+
+    def codex_question_item(
+        self,
+        worker,
+        item_id: str,
+        *,
+        turn_id: str | None = None,
+        timeout: float = 30,
+    ) -> dict:
+        """One message of this Codex worker's thread, as Codex stored it.
+
+        Searches the newest items (or only ``turn_id``'s) through the same
+        verified source as ``conversation_page``. Refuses an id it can't find.
+        """
+        from ccx.codex import runtime as codex_runtime
+        from ccx.codex import telemetry as codex_telemetry
+        from .errors import InvalidRequest, OperationTimeout
+
+        owner = self._uuid_owner(worker)
+        if owner.engine != "codex":
+            raise InvalidRequest("question replies are for Codex workers")
+        store = self._uuid_store
+        rec, thread_id, _journal, _foreign, _evidence = (
+            codex_telemetry._original_source(store, owner)
+        )
+        deadline = time.monotonic() + float(timeout)
+        cursor = None
+        for _page in range(_QUESTION_SEARCH_PAGES):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise OperationTimeout("question lookup deadline expired", short=owner.short)
+            page = codex_runtime.list_thread_items(
+                thread_id, worker_id=owner.worker_id,
+                expected_source=store.codex_source(owner.worker),
+                cwd=rec.get("cwd"), cursor=cursor, limit=100,
+                sort_direction="desc", timeout=remaining, turn_id=turn_id,
+            )
+            for wrapper in (page.get("data") if isinstance(page, dict) else None) or []:
+                item = wrapper.get("item") if isinstance(wrapper, dict) else None
+                if isinstance(item, dict) and item.get("id") == item_id:
+                    return item
+            cursor = page.get("nextCursor") if isinstance(page, dict) else None
+            if not isinstance(cursor, str) or not cursor:
+                break
+        raise InvalidRequest(
+            f"question_reply.item_id {item_id} is not in this worker's recent messages")
 
     def conversation_page(
         self,

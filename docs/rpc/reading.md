@@ -21,6 +21,16 @@ For a forward read from the start, obtain `transcript_locator` from the
 Pass `next_cursor` back as `cursor` while `has_more` is true. `limit` defaults
 to 20. If `source_changed` is true, restart if you need a consistent copy.
 
+Codex messages carry a `phase`: `commentary` for progress while the turn
+works, `final_answer` for the answer. A message the agent sent mid-turn to
+get the person's attention also has `delivery: "async"`; a question adds
+`questions: [{title, options}]` (empty `options` means a free-text answer),
+and its `text` repeats the questions. Async messages are never the turn's
+answer, and a turn can have more than one `final_answer` (for example after a
+steer): take the answer from `worker.report` once the turn ends. A user
+message that answers a question has `questionReply: [{itemId, index,
+question, answer}]`. To answer, see [question replies](operations.md#question-replies).
+
 Both reads accept `max_tool_result_bytes` to bound tool output; defaults are
 16384 for conversation pages and 65536 for transcripts. Inspect `completeness`
 and record truncations instead of assuming each tool result is complete.
@@ -44,7 +54,7 @@ limit; keep `timeout_ms` larger to leave time for the final response.
 Optional `kinds` filters events:
 
 ```json
-["state","turn.started","turn.ended","tool.started","tool.finished","input.requested","input.resolved","compact.started","compact.ended","error","delivery.changed","background.changed","context.changed"]
+["state","turn.started","turn.ended","tool.started","tool.finished","input.requested","input.resolved","compact.started","compact.ended","error","delivery.changed","background.changed","context.changed","message.completed"]
 ```
 
 A nonnull `gap` means some history could not be continued from the cursor.
@@ -54,8 +64,9 @@ may be replayed. Make event processing tolerant of duplicates.
 page or unknown runtime does not prove the worker has stopped. Events can
 trigger a fresh `worker.wait` or `turn.reconcile`; they do not replace those results.
 
-For `background.changed` and `context.changed` fields and how to start a live
-view with `worker.inspect`, see [Following changes](../concepts.md#following-changes).
+For `background.changed`, `context.changed` and `message.completed` fields and
+how to start a live view with `worker.inspect`, see
+[Following changes](../concepts.md#following-changes).
 
 ## Usage
 

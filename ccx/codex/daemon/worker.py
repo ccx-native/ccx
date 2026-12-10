@@ -7,7 +7,7 @@ import time
 import uuid
 from copy import deepcopy
 from typing import Any
-from ccx.codex.evidence import CONTEXT_CHANGED_METHOD, BACKGROUND_CHANGED_METHOD, COMPACTION_CONTEXT_METHOD, COMPACT_STARTED_METHOD, COMPACT_ENDED_METHOD, INPUT_REQUESTED_METHOD, INPUT_RESOLVED_METHOD, JOURNALED_METHODS, LIFECYCLE_METHOD, EvidenceJournal, read_index as read_evidence_index, read_journal as read_compact_journal
+from ccx.codex.evidence import CONTEXT_CHANGED_METHOD, BACKGROUND_CHANGED_METHOD, COMPACTION_CONTEXT_METHOD, COMPACT_STARTED_METHOD, COMPACT_ENDED_METHOD, MESSAGE_COMPLETED_METHOD, INPUT_REQUESTED_METHOD, INPUT_RESOLVED_METHOD, JOURNALED_METHODS, LIFECYCLE_METHOD, EvidenceJournal, read_index as read_evidence_index, read_journal as read_compact_journal
 from ccx.codex.notify_history import notification_delivery_match
 from ccx.ops.background import label as background_label, summary as background_summary, materially_changed
 from ccx.ops.context_events import ContextChanges
@@ -550,6 +550,61 @@ class Worker:
             lifecycle["since"] = now_ms()
             self.last_activity = time.monotonic()
             self._save()
+
+    def _queue_message_readback(self, params: dict[str, Any]) -> None:
+        """Announce a completed agentMessage once conversation.page can read it."""
+        item = params.get("item")
+        turn_id = params.get("turnId")
+        if not isinstance(item, dict) or item.get("type") != "agentMessage":
+            return
+        item_id = item.get("id")
+        if not (isinstance(turn_id, str) and turn_id
+                and isinstance(item_id, str) and item_id):
+            return
+        from ccx.ops.conversation import _codex_questions
+        questions = _codex_questions(item.get("questions")) or []
+        phase = item.get("phase")
+        fields = {
+            "phase": phase if isinstance(phase, str) else None,
+            "delivery": "async" if item.get("delivery") == "async" else None,
+            "questionCount": len(questions),
+        }
+        self.daemon.message_readback.queue(
+            self.worker_id, turn_id, item_id, fields,
+            reader=self._readable_item_ids, emit=self._publish_messages_completed,
+            alive=lambda: not (self.teardown_claimed or self._externally_terminalized),
+        )
+
+    def _readable_item_ids(self, turn_id: str) -> set[str] | None:
+        """The turn's item ids thread/items/list returns now (conversation.page's read)."""
+        thread_id = (self.record.get("native") or {}).get("threadId")
+        client = self.daemon.client
+        if not thread_id or client is None or self.teardown_claimed:
+            return None
+        page = client.request("thread/items/list", {
+            "threadId": thread_id, "turnId": turn_id,
+            "sortDirection": "desc", "limit": 100,
+        }, timeout=5)
+        data = page.get("data") if isinstance(page, dict) else None
+        if not isinstance(data, list):
+            return None
+        return {wrapper["item"]["id"] for wrapper in data
+                if isinstance(wrapper, dict) and isinstance(wrapper.get("item"), dict)
+                and isinstance(wrapper["item"].get("id"), str)}
+
+    def _publish_messages_completed(self, messages) -> None:
+        """Journal one content-free wake per readable message, in order."""
+        with self.lock:
+            if self.teardown_claimed or self._externally_terminalized:
+                return
+            thread_id = (self.record.get("native") or {}).get("threadId")
+            for message in messages:
+                self.evidence.record(
+                    MESSAGE_COMPLETED_METHOD,
+                    {"turnId": message.turn_id, "itemId": message.item_id,
+                     **message.fields},
+                    thread_id=thread_id,
+                )
 
     def _interrupt_turn(self, turn_id: str | None) -> bool:
         """Best-effort native cancellation of one turn. Safe to call twice."""
@@ -1155,6 +1210,7 @@ class Worker:
                         )
         journaled = self._journal(method, params)
         if method == "item/completed":
+            self._queue_message_readback(params)
             # The completed user-message item is native's final statement of
             # that input; by then every copy of it has been journaled.
             from ccx.codex.delivery_recovery import ccx_client_id

@@ -246,6 +246,63 @@ def _is_claude_narration(block: dict) -> bool:
     return b"narration" in head
 
 
+# Bounds for the questions of an async Codex message. Each entry is kept whole
+# or dropped, never cut: the message text always carries the full questions.
+_QUESTIONS_MAX = 10
+_QUESTION_TITLE_MAX_CHARS = 4000
+_QUESTION_OPTIONS_MAX = 20
+_QUESTION_OPTION_MAX_CHARS = 500
+_QUESTIONS_MAX_BYTES = 32 * 1024
+
+
+def _codex_questions(value) -> list[dict] | None:
+    """Codex's ``questions`` on an async message, validated and bounded.
+
+    A question needs a non-empty title. Null options mean free text only and
+    become ``[]``; options that are not non-empty strings are dropped. None
+    when no question is usable.
+    """
+    if not isinstance(value, list):
+        return None
+    questions: list[dict] = []
+    size = 0
+    for entry in value:
+        if len(questions) >= _QUESTIONS_MAX:
+            break
+        if not isinstance(entry, dict):
+            continue
+        title = entry.get("title")
+        options = entry.get("options")
+        if (not isinstance(title, str) or not title.strip()
+                or len(title) > _QUESTION_TITLE_MAX_CHARS
+                or not (options is None or isinstance(options, list))):
+            continue
+        kept = [option for option in options or []
+                if isinstance(option, str) and option.strip()
+                and len(option) <= _QUESTION_OPTION_MAX_CHARS][:_QUESTION_OPTIONS_MAX]
+        question = {"title": title, "options": kept}
+        size += len(json.dumps(question, ensure_ascii=False).encode())
+        if size > _QUESTIONS_MAX_BYTES:
+            break
+        questions.append(question)
+    return questions or None
+
+
+def _codex_async_fields(entry: dict) -> dict:
+    """``delivery`` and ``questions``, only when Codex set them.
+
+    Codex marks messages sent mid-turn by its async user-message tools with
+    ``delivery: "async"``; ``request_user_input_async`` adds ``questions``.
+    """
+    fields: dict = {}
+    if entry.get("delivery") == "async":
+        fields["delivery"] = "async"
+    questions = _codex_questions(entry.get("questions"))
+    if questions is not None:
+        fields["questions"] = questions
+    return fields
+
+
 def _item(kind: str, native_type: str | None, item_id=None, **fields) -> dict:
     return {"kind": kind, "id": item_id, "ordinal": None,
             "nativeType": native_type, **fields}
@@ -1056,11 +1113,19 @@ def _codex_item(entry: dict, counters: _Counters,
         content = entry.get("content")
         client_id = entry.get("clientId")
         client_id = client_id if isinstance(client_id, str) else None
-        return [
+        items = [
             _codex_user_input(part, item_id, client_id, counters)
             for part in (content if isinstance(content, list) else [])
             if isinstance(part, dict)
         ]
+        from ccx.codex.question_reply import parse_reply
+        for item in items:
+            # Codex's own answer to an async question; see codex.question_reply.
+            reply = (parse_reply(item.get("text"))
+                     if item.get("kind") == "user-text" else None)
+            if reply is not None:
+                item["questionReply"] = reply
+        return items
 
     if itype == "hookPrompt":
         fragments = entry.get("fragments")
@@ -1081,7 +1146,8 @@ def _codex_item(entry: dict, counters: _Counters,
         return [_item("assistant-text", itype, item_id,
                       text=entry.get("text") or "", model=observed_model,
                       phase=entry.get("phase"),
-                      memoryCitation=safe_native(entry.get("memoryCitation")))]
+                      memoryCitation=safe_native(entry.get("memoryCitation")),
+                      **_codex_async_fields(entry))]
 
     if itype == "plan":
         return [_item("assistant-plan", itype, item_id,

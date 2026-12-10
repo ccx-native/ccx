@@ -108,8 +108,9 @@ background work prevents idle shutdown on both engines.
 
 ## Following changes
 
-Follow `background.changed` and `context.changed` with `ccx events TARGET --follow`,
-Python `events()` / `follow()`, or RPC `worker.events`:
+Follow `background.changed`, `context.changed` and `message.completed` with
+`ccx events TARGET --follow`, Python `events()` / `follow()`, or RPC
+`worker.events`:
 
 - `background.changed` has `transition` (`started`, `event`, `finished`,
   `failed`, `stopped` or `reopened`), the `item` that changed, and the new
@@ -120,6 +121,13 @@ Python `events()` / `follow()`, or RPC `worker.events`:
   least 5 seconds apart; turn end and compaction publish changes immediately.
   During compaction, `reason` is `compacting`, then `just_compacted`, with
   `tokens_used` null until the next reading.
+- `message.completed` (Codex) says a message of the turn is complete:
+  `turn_id`, `turn_ref`, `item_id`, `phase`, `delivery` and `question_count`,
+  without the text. It is published only once the message can be read, so
+  the next newest conversation page includes it (it can be on an older page
+  if many items followed). Events come in message order and can arrive after
+  `turn.ended`. If a message can't be read within 30 seconds, or codexd
+  restarts first, there is no event; the turn's end still applies.
 
 Replace the displayed summary or context with each event's full value; replaying
 an event is harmless. To start a live view, get an event cursor with `tail=0`,

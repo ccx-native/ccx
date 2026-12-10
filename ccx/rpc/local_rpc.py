@@ -91,7 +91,7 @@ _ALLOWED_PARAMS: dict[str, frozenset[str]] = {
         "caller_metadata",
     }),
     "turn.deliver": frozenset({
-        "target", "text", "delivery_id", "mode", "literal_text",
+        "target", "text", "question_reply", "delivery_id", "mode", "literal_text",
         "notify_parent", "caller_metadata",
     }),
     "turn.reconcile": frozenset({
@@ -841,14 +841,40 @@ def _op_turn_deliver(params: dict[str, Any], timeout: float, *,
     mode = _optional_text(params, "mode", "new_turn_only", allow_null=False)
     if mode not in {"new_turn_only", "auto", "steer_only"}:
         raise InvalidRequest("turn.deliver mode must be new_turn_only, auto or steer_only")
+    target = _required_text(params, "target")
+    delivery_id = _required_text(params, "delivery_id")
+    reply = _optional_object(params, "question_reply")
+    if reply is None:
+        text = _required_text(params, "text")
+        literal_text = _optional_bool(params, "literal_text", False)
+    else:
+        # ccx writes Codex's own answer message; the caller sends no text.
+        if "text" in params or "literal_text" in params:
+            raise InvalidRequest("turn.deliver takes text or question_reply, not both")
+        started = time.monotonic()
+        text = _question_reply_text(target, reply, timeout)
+        timeout = max(1.0, timeout - (time.monotonic() - started))
+        literal_text = True
     return deliver_turn(
-        _required_text(params, "target"), _required_text(params, "text"),
-        delivery_id=_required_text(params, "delivery_id"), mode=mode,
-        literal_text=_optional_bool(params, "literal_text", False),
+        target, text,
+        delivery_id=delivery_id, mode=mode,
+        literal_text=literal_text,
         notify_parent=_optional_bool(params, "notify_parent", False),
         caller_metadata=_optional_object(params, "caller_metadata"),
         timeout=timeout, expected_generation=expected_generation,
     )
+
+
+def _question_reply_text(target: str, reply: dict[str, Any], timeout: float) -> str:
+    from ccx.codex.question_reply import reply_text
+    from ccx.workers import WorkerClient
+    if set(reply) - {"item_id", "turn_id", "answers"}:
+        raise InvalidRequest("question_reply takes item_id, turn_id and answers")
+    item_id = _required_text(reply, "item_id")
+    turn_id = _optional_text(reply, "turn_id")
+    item = WorkerClient().codex_question_item(
+        target, item_id, turn_id=turn_id, timeout=timeout)
+    return reply_text(item, reply.get("answers"))
 
 
 def _op_turn_reconcile(
@@ -1435,7 +1461,8 @@ def _full_uuid_pure_reply(request: Any) -> dict[str, Any] | None:
         if op == "system.info":
             info = {"protocol_version": 2, "ccx_version": ccx_version()}
             if _optional_bool(params, "include_features", False):
-                info["features"] = ["turn.deliver"]
+                info["features"] = [
+                    "turn.deliver", "turn.deliver.question_reply", "message.completed"]
             return _success(request_id, info)
         return None
     except InvalidRequest as error:

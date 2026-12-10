@@ -32,7 +32,8 @@ def test_capability_is_opt_in_and_delivery_is_mutating():
     old = local_rpc.dispatch({**base, "params": {}})
     new = local_rpc.dispatch({**base, "params": {"include_features": True}})
     assert set(old["result"]) == {"protocol_version", "ccx_version"}
-    assert new["result"] == {**old["result"], "features": ["turn.deliver"]}
+    assert new["result"] == {**old["result"], "features": [
+        "turn.deliver", "turn.deliver.question_reply", "message.completed"]}
     assert "turn.deliver" not in READ_ONLY_OPS
 
 

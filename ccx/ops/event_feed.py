@@ -21,6 +21,7 @@ from ccx.codex.evidence import (
     INPUT_REQUESTED_METHOD,
     INPUT_RESOLVED_METHOD,
     LIFECYCLE_METHOD,
+    MESSAGE_COMPLETED_METHOD,
     header_instance_id,
     journal_path as codex_journal_path,
 )
@@ -48,6 +49,7 @@ KIND_ERROR = "error"
 KIND_DELIVERY_CHANGED = "delivery.changed"
 KIND_BACKGROUND_CHANGED = "background.changed"
 KIND_CONTEXT_CHANGED = "context.changed"
+KIND_MESSAGE_COMPLETED = "message.completed"
 KIND_HEARTBEAT = "heartbeat"
 
 KINDS = frozenset({
@@ -64,6 +66,7 @@ KINDS = frozenset({
     KIND_DELIVERY_CHANGED,
     KIND_BACKGROUND_CHANGED,
     KIND_CONTEXT_CHANGED,
+    KIND_MESSAGE_COMPLETED,
 })
 
 ENGINES = ("claude", "codex")
@@ -263,6 +266,21 @@ def _codex_project(obj: dict[str, Any]) -> dict[str, Any] | None:
         event.update(kind=KIND_CONTEXT_CHANGED, context=snapshot(params.get("context")))
         if isinstance(turn_id, str) and turn_id:
             event["turn_ref"] = codex_turn_ref(turn_id)
+        return event
+    if method == MESSAGE_COMPLETED_METHOD:
+        # A wake to read the conversation, never content: the message is
+        # already readable through conversation.page when this is journaled.
+        message_turn = params.get("turnId")
+        event.update(
+            kind=KIND_MESSAGE_COMPLETED,
+            turn_id=message_turn if isinstance(message_turn, str) else None,
+            item_id=params.get("itemId"),
+            phase=params.get("phase"),
+            delivery=params.get("delivery"),
+            question_count=params.get("questionCount"),
+        )
+        if event["turn_id"]:
+            event["turn_ref"] = codex_turn_ref(event["turn_id"])
         return event
     if method == "ccx/background/changed":
         event.update(kind=KIND_BACKGROUND_CHANGED,

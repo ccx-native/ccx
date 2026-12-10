@@ -39,7 +39,7 @@ See [workers and turns](workers.md) for live versus recorded state.
 | Operation | Parameters | Result |
 |---|---|---|
 | `turn.send` | **`target`**, **`text`**, **`delivery_id`**, `mode`, `literal_text`, `notify_parent`, `caller_metadata` | `delivery` and optional `notification`. |
-| `turn.deliver` | **`target`**, **`text`**, **`delivery_id`**, `mode`, `literal_text`, `notify_parent`, `caller_metadata` | Terminal `delivery` result; waits for placement, not completion. |
+| `turn.deliver` | **`target`**, **`text`** or **`question_reply`**, **`delivery_id`**, `mode`, `literal_text`, `notify_parent`, `caller_metadata` | Terminal `delivery` result; waits for placement, not completion. |
 | `turn.reconcile` | **`target`**, `delivery_id`, `turn_id`, `hold_while_pending` | `delivery`; sends no message. Supply exactly one delivery or turn id. |
 | `turn.cancel` | **`target`**, **`cancellation_id`**, **`turn_ref`** | `cancellation` with status and recommended action. |
 | `input.answer` | **`target`**, **`request_id`**, **`response_id`**, **`answers`**, `notify_parent` | `input` and optional `notification`. Claude questions only. |
@@ -88,7 +88,24 @@ rewriting the original receipt or historical hot journal.
 To discover the additive operation, call `system.info` with
 `include_features: true` and check for `"turn.deliver"` in `features`. Older
 binaries may refuse that parameter. The default `system.info` shape is
-unchanged.
+unchanged. `"turn.deliver.question_reply"` and `"message.completed"` name the
+additions below.
+
+### Question replies
+
+A Codex worker can ask the person questions mid-turn (an `assistant-text` with
+`questions`; see [conversation pages](reading.md#conversation-pages)). Answer
+with `question_reply` instead of `text`:
+
+```json
+{"protocol_version":2,"request_id":"answer-1","op":"turn.deliver","params":{"target":"codex:12345678-1234-4abc-8def-123456789abc","delivery_id":"answer-7","mode":"auto","question_reply":{"item_id":"call_abc","turn_id":"<optional turn id>","answers":[{"index":0,"answer":"eu-west-1"}]}}}
+```
+
+`index` is the question's position in `questions`; answer any of them, each
+once. ccx checks that the item is a question of this worker (in its 500 newest
+items, or in `turn_id` if given), writes the answer message Codex's own apps
+send, and delivers it like any message: `auto` adds it to a running turn or
+starts one. Reissue with the same delivery ID and answers to recover.
 
 See [retry identities](protocol.md#retry-identities) and
 [answering input](input.md) for safe recovery and payload examples.
