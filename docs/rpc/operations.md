@@ -102,13 +102,12 @@ To answer a Codex question mid-turn, find the `assistant-text` item with
 ```
 
 Use each question's `index` from the item. You can answer any subset, once
-per question. ccx checks the worker's 500 newest items for the question. If
-you supply `turn_id`, it searches up to 500 items in that turn instead.
+per question. ccx looks for the question in the worker's 500 newest items
+(or in `turn_id`, if you supply it), then in Codex's local history.
 
 ccx sends the same answer message as Codex's apps. With `mode: "auto"`, the
 answer joins a running turn or starts a new one. To retry, reissue with the
-same `delivery_id`; ccx reattaches to the first attempt without looking the
-question up again, so use a new ID for a different answer.
+same `delivery_id` and answers.
 
 See [retry identities](protocol.md#retry-identities) and
 [answering input](input.md) for safe recovery and payload examples.

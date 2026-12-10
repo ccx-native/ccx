@@ -1705,7 +1705,8 @@ class WorkerClient:
         """One message of this Codex worker's thread, as Codex stored it.
 
         Searches the newest items (or only ``turn_id``'s) through the same
-        verified source as ``conversation_page``. Refuses an id it can't find.
+        verified source as ``conversation_page``, then Codex's full local
+        history database. Refuses an id it can't find.
         """
         from ccx.codex import runtime as codex_runtime
         from ccx.codex import telemetry as codex_telemetry
@@ -1737,8 +1738,15 @@ class WorkerClient:
             cursor = page.get("nextCursor") if isinstance(page, dict) else None
             if not isinstance(cursor, str) or not cursor:
                 break
+        from ccx.codex.history_store import read_thread_db
+        for turn in (read_thread_db(thread_id) or {}).get("turns") or []:
+            if turn_id is not None and turn.get("id") != turn_id:
+                continue
+            for item in turn.get("items") or []:
+                if isinstance(item, dict) and item.get("id") == item_id:
+                    return item
         raise InvalidRequest(
-            f"question_reply.item_id {item_id} is not in this worker's recent messages")
+            f"question_reply.item_id {item_id} is not a message of this worker")
 
     def conversation_page(
         self,

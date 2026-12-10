@@ -851,10 +851,14 @@ def _op_turn_deliver(params: dict[str, Any], timeout: float, *,
         # ccx writes Codex's own answer message; the caller sends no text.
         if "text" in params or "literal_text" in params:
             raise InvalidRequest("turn.deliver takes text or question_reply, not both")
+        # A reissue rebuilds the same text, so the usual same-ID check and
+        # resume apply.
         _check_question_reply(reply)
-
-        def text(remaining: float) -> str:
-            return _question_reply_text(target, reply, remaining)
+        started = time.monotonic()
+        text = _question_reply_text(target, reply, timeout)
+        timeout -= time.monotonic() - started
+        if timeout <= 0:
+            raise OperationTimeout("no time left to deliver the question reply")
         literal_text = True
     return deliver_turn(
         target, text,

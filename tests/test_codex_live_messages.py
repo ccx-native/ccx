@@ -443,10 +443,10 @@ def test_turn_deliver_builds_the_native_answer(monkeypatch):
               "question_reply": {"item_id": "call_q1", "turn_id": "t1",
                                  "answers": [{"index": 0, "answer": "eu-west-1"}]}}
     local_rpc._op_turn_deliver(params, 30)
-    assert seen["literal_text"] is True and seen["mode"] == "auto"
-    assert "lookup" not in seen  # built only if the delivery id is new
-    assert qr.parse_reply(seen["text"](30))[0]["answer"] == "eu-west-1"
     assert seen["lookup"] == ("codex:abc", "call_q1", "t1")
+    assert seen["literal_text"] is True and seen["mode"] == "auto"
+    assert 0 < seen["timeout"] <= 30
+    assert qr.parse_reply(seen["text"])[0]["answer"] == "eu-west-1"
     for bad in ({**params, "text": "also text"},
                 {**params, "question_reply": {**params["question_reply"], "x": 1}}):
         with pytest.raises(InvalidRequest):
@@ -473,9 +473,16 @@ def test_question_lookup_pages_back_and_refuses_unknown_ids(monkeypatch):
         return pages[kw["cursor"]]
 
     monkeypatch.setattr(codex_runtime, "list_thread_items", list_items)
+    import ccx.codex.history_store as history_store
+    older = {**_ASKED, "id": "call_old"}
+    monkeypatch.setattr(history_store, "read_thread_db", lambda thread_id: {
+        "turns": [{"id": "t0", "items": [older]}]} if thread_id == "thread-1" else None)
     assert client.codex_question_item("codex:w", "call_q1") is _ASKED
     assert calls == [("thread-1", None, None, "desc"), ("thread-1", "c1", None, "desc")]
-    with pytest.raises(InvalidRequest, match="not in this worker's recent messages"):
+    assert client.codex_question_item("codex:w", "call_old") is older  # full history
+    with pytest.raises(InvalidRequest, match="not a message of this worker"):
+        client.codex_question_item("codex:w", "call_old", turn_id="t9")
+    with pytest.raises(InvalidRequest, match="not a message of this worker"):
         client.codex_question_item("codex:w", "call_missing")
 
 
@@ -501,23 +508,14 @@ def test_history_falls_back_like_the_report():
     assert report["text"] == "phase-less reply"
 
 
-def test_a_reissued_question_reply_reattaches_without_a_lookup(monkeypatch):
-    import ccx.ops.deliver as deliver_ops
-    from ccx.codex import delivery as records
-    from types import SimpleNamespace
-    built = []
-    store = SimpleNamespace(
-        resolve=lambda target: SimpleNamespace(worker="codex:w", engine="codex"),
-        revalidate=lambda: None, generation="g")
-    monkeypatch.setattr("ccx.store.root.require_ccx_active", lambda *a, **k: store)
-    monkeypatch.setattr(records, "read_receipt", lambda handle, token: {"state": "accepted"})
-    monkeypatch.setattr("ccx.codex.delivery_recovery.recover",
-                        lambda store, handle, token: {"state": "accepted"})
-    monkeypatch.setattr(deliver_ops, "terminal_delivery",
-                        lambda engine, row: {"status": "delivered", "delivery_id": "d1"})
-    monkeypatch.setattr(deliver_ops, "send_turn",
-                        lambda *a, **k: pytest.fail("a reissue must not send again"))
-    result = deliver_ops.deliver_turn(
-        "codex:w", lambda remaining: built.append(remaining) or "text",
-        delivery_id="d1", mode="auto", timeout=5)
-    assert result["delivery"]["status"] == "delivered" and built == []
+def test_a_result_arriving_after_the_deadline_is_not_announced(monkeypatch):
+    readback = _manual(monkeypatch, deadline_s=5)
+    emitted: list = []
+
+    def slow_reader(turn, wanted, timeout):
+        readback._clock.now = 6  # the read returns after the deadline
+        return set(wanted)
+
+    _queue_all(readback, "w", [("t1", "a")], slow_reader, emitted)
+    _step(readback, "w")
+    assert emitted == [] and not readback._workers["w"].pending

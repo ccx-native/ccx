@@ -143,10 +143,10 @@ class MessageReadback:
         ready: list[Message] = []
         with self._cond:
             if head is not None and self._workers.get(worker.key) is worker:
+                self._expire(worker, notes)  # a late result never revives one
                 while worker.pending and worker.pending[0].turn_id == head.turn_id \
                         and worker.pending[0].item_id in found:
                     ready.append(worker.pending.popleft())
-                self._expire(worker, notes)
                 if worker.pending and worker.pending[0] is head:
                     head.next_at = self._clock() + head.delay
                     head.delay = min(head.delay * 2, MAX_DELAY_S)
