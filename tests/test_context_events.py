@@ -135,3 +135,55 @@ def test_claude_compact_fence_beats_refreshed_precompact_sidecar():
     verified = {"state": "unknown", "reason": "just_compacted", "tokens_used": None,
                 "as_of_ms": 150, "as_of_turn_ref": None}
     assert current_context(record, engine="claude", live=verified)["reason"] == "just_compacted"
+
+
+def _fenced_claude_record(settled_context):
+    return {"lifecycle": {"state": "idle"},
+            "context": {"state": "unknown", "reason": "just_compacted",
+                        "tokens_used": None, "as_of_ms": 200,
+                        "as_of_turn_ref": None},
+            "lastSettledTurn": {"turn": 9, "turnRef": "ccx-turn:claude:v1:t9",
+                                "outcome": "completed", "settledAtMs": 900,
+                                "context": settled_context}}
+
+
+def test_claude_pending_settlement_does_not_resurrect_released_compact_fence():
+    # Stop fired before Claude flushed the turn's assistant rows, so the
+    # settlement carries no reading. Earlier post-compact turns (and the
+    # exact transcript observation) already proved post-boundary usage.
+    pending = {"state": "pending", "tokens_used": None, "as_of_ms": 900}
+    record = _fenced_claude_record(pending)
+    observed = {"state": "known", "tokens_used": 314, "as_of_ms": 890,
+                "as_of_turn_ref": "stale"}
+    ctx = current_context(record, engine="claude", live=observed, transcript=observed)
+    assert ctx["tokens_used"] == 314 and ctx["as_of_turn_ref"] is None
+    # Without transcript evidence the fence still holds.
+    assert current_context(record, engine="claude", live=observed)["reason"] == "just_compacted"
+
+
+def test_claude_transcript_before_boundary_or_compacting_latch_keeps_fence():
+    record = _fenced_claude_record({"state": "pending", "tokens_used": None, "as_of_ms": 900})
+    before = {"state": "known", "tokens_used": 900, "as_of_ms": 150}
+    assert current_context(record, engine="claude", transcript=before)["reason"] == "just_compacted"
+    record["context"]["reason"] = "compacting"
+    after = {"state": "known", "tokens_used": 900, "as_of_ms": 300}
+    assert current_context(record, engine="claude", transcript=after)["reason"] == "compacting"
+
+
+def test_claude_known_settlement_outranks_transcript_observation():
+    record = _fenced_claude_record({"state": "known", "tokens_used": 500, "as_of_ms": 900})
+    record["lastSettledTurn"]["context"]["as_of_turn_ref"] = None
+    observed = {"state": "known", "tokens_used": 400, "as_of_ms": 800}
+    assert current_context(record, engine="claude", transcript=observed)["tokens_used"] == 500
+
+
+def test_claude_idle_without_settlement_keeps_the_newer_statusline():
+    # The transcript shortcut stands in for a pending settlement only; with
+    # no settlement at all, the newer merged statusline reading still wins.
+    record = {"lifecycle": {"state": "idle"}}
+    observed = {"state": "known", "tokens_used": 1000, "as_of_ms": 100}
+    statusline = {"state": "known", "tokens_used": 5000, "as_of_ms": 900}
+    ctx = current_context(record, engine="claude", live=statusline, transcript=observed)
+    assert ctx["tokens_used"] == 5000
+    assert current_context(record, engine="claude", live=observed,
+                           transcript=observed)["tokens_used"] == 1000

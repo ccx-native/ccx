@@ -191,14 +191,38 @@ def _valid_claude_measurement(block) -> bool:
             and (tokens is not None) == (block["state"] == "known"))
 
 
+def _known_after(block, boundary) -> bool:
+    return (isinstance(block, dict)
+            and block.get("state") == "known"
+            and type(block.get("tokens_used")) is int
+            and type(block.get("as_of_ms")) is int
+            and type(boundary) is int
+            and block["as_of_ms"] > boundary)
+
+
 def current_context(record: dict, *, engine: str,
-                    live: dict | None = None) -> dict | None:
+                    live: dict | None = None,
+                    transcript: dict | None = None) -> dict | None:
     """A settled idle turn outranks a debounced newer *live* sidecar.
 
     On a running turn, the fresh live measurement wins. A newer compaction
     fence always wins; an unknown old record does not invent settlement.
+
+    ``transcript`` is Claude's exact-owner transcript-derived observation and
+    never the statusline. Its anchor is a real assistant usage row, and its
+    scan already reports ``just_compacted`` when a boundary is newer, so a
+    known reading stamped after the fence proves post-compact usage exactly
+    as a settled turn does. It also stands in for a ``pending`` settlement:
+    Claude can fire Stop before flushing the turn's assistant rows, and a turn
+    that settled without a reading does not mean the carried context is gone.
     """
     settled = settled_context(record, engine=engine)
+    if engine != "claude" or not (isinstance(transcript, dict)
+                                  and transcript.get("state") == "known"
+                                  and type(transcript.get("tokens_used")) is int):
+        transcript = None
+    else:
+        transcript = {**transcript, "as_of_turn_ref": None}
     lifecycle = record.get("lifecycle")
     lifecycle = lifecycle if isinstance(lifecycle, dict) else {}
     active = (lifecycle.get("activeTurnId") is not None if engine == "codex"
@@ -212,11 +236,15 @@ def current_context(record: dict, *, engine: str,
         if (isinstance(fence, dict)
                 and fence.get("reason") in _COMPACTION_UNKNOWN_REASONS):
             boundary = fence.get("as_of_ms")
-            fresh = (isinstance(settled, dict)
-                     and type(boundary) is int
-                     and type(settled.get("as_of_ms")) is int
-                     and settled["as_of_ms"] > boundary
-                     and settled.get("tokens_used") is not None)
+            # Release is keyed on the boundary, not on the newest settlement
+            # alone: a later settlement without a reading must not resurrect
+            # a fence that earlier post-compact turns already released.
+            # A "compacting" latch predates the native boundary, so only the
+            # settled path may release it; transcript rows after the latch can
+            # still be pre-compact usage of a turn that is still running.
+            fresh = (_known_after(settled, boundary)
+                     or fence.get("reason") == "just_compacted"
+                     and _known_after(transcript, boundary))
             newer_boundary = (
                 isinstance(live, dict)
                 and live.get("reason") in _COMPACTION_UNKNOWN_REASONS
@@ -264,6 +292,9 @@ def current_context(record: dict, *, engine: str,
         previous = settled.get("as_of_ms") if settled else None
         if settled is None or type(stamp) is int and (type(previous) is not int or stamp > previous):
             return live
+    if (not active and transcript is not None
+            and settled is not None and settled.get("tokens_used") is None):
+        return transcript
     if not active and settled is not None:
         return settled
     if not active:
@@ -307,7 +338,8 @@ def read_claude_observation(store, owner, record) -> dict | None:
     status = store.read_worker_sidecar(owner.worker, "statusline.json")
     if status is None or not isinstance(native, dict):
         chosen = current_context(record, engine="claude",
-                                 live=doc.get("context") if doc else None)
+                                 live=doc.get("context") if doc else None,
+                                 transcript=doc.get("context") if doc else None)
         return {**(doc or {}), "context": chosen}
     now = int(time.time() * 1000)
     written = status.get("writtenAtMs")
@@ -320,7 +352,8 @@ def read_claude_observation(store, owner, record) -> dict | None:
             or written < now - STATUSLINE_CONTEXT_TTL_S * 1000
             or written > now + 5000):
         return {**(doc or {}), "context": current_context(
-            record, engine="claude", live=doc.get("context") if doc else None)}
+            record, engine="claude", live=doc.get("context") if doc else None,
+            transcript=doc.get("context") if doc else None)}
     live = statusline_context_from_sidecar(status, now_ms=now)
     if (live is not None and (not isinstance(cw, dict)
             or type(cw.get("total_input_tokens")) is not int
@@ -332,11 +365,13 @@ def read_claude_observation(store, owner, record) -> dict | None:
         reported = None
     combined = current_context(
         record, engine="claude",
-        live=merge_context_usage(doc.get("context") if doc else None, live))
+        live=merge_context_usage(doc.get("context") if doc else None, live),
+        transcript=doc.get("context") if doc else None)
     model = doc.get("observedModel") if doc else None
     if combined is None and model is None and reported is None:
         return {**(doc or {}), "context": current_context(
-            record, engine="claude", live=doc.get("context") if doc else None)}
+            record, engine="claude", live=doc.get("context") if doc else None,
+            transcript=doc.get("context") if doc else None)}
     return {**(doc or {}), "context": combined,
             "observedModel": model or reported}
 
