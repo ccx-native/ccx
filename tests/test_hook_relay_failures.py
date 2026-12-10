@@ -122,3 +122,16 @@ def test_parent_hook_waits_out_a_booting_host(store, monkeypatch, capsys, event,
     H_hooks.cmd_hooks_relay(SimpleNamespace(short=A, event=event))
     capsys.readouterr()
     assert seen and seen[-1]["timeout"] == timeout
+
+
+def test_receipt_inventory_resolves_the_store_once(store, monkeypatch):
+    # A long-lived worker keeps a month of receipts; resolving the store for
+    # every row made its host start take seconds.
+    import ccx.claude.delivery as D
+    for n in range(5):
+        D.prepare(A, f"d{n}", f"message {n}", mode="steer_only")
+    calls = []
+    real = D._store
+    monkeypatch.setattr(D, "_store", lambda: calls.append(1) or real())
+    assert sorted(r["deliveryId"] for r in D.iter_receipts(A)) == [f"d{n}" for n in range(5)]
+    assert len(calls) == 1

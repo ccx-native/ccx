@@ -954,8 +954,11 @@ def _run_host(args):
     from ccx.ops.forking import inherited_task_filter
 
     def bootstrap_background() -> None:
+        # Only tasks opened by this Claude process can be current, and a
+        # reopened older agent becomes its own task. Earlier history would
+        # cost a full transcript parse on every start and change nothing.
         fold = BackgroundTaskReducer()
-        offset = 0
+        offset = native_start
         try:
             while True:
                 rows, next_offset = read_background_append(rec["transcript"], offset)

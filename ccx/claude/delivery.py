@@ -188,13 +188,15 @@ def _prompt_identity(text: str) -> tuple[str, int]:
     return hashlib.sha256(raw).hexdigest(), len(raw)
 
 
-def _validate(value: Any, *, short: str, delivery_id: str) -> dict[str, Any]:
+def _validate(value: Any, *, short: str, delivery_id: str,
+              store=None, owner=None) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ClaudeDeliveryError("Claude delivery receipt has an invalid shape")
     if value.get("schemaVersion") not in (2, SCHEMA_VERSION):
         raise ClaudeDeliveryError("unsupported Claude delivery receipt version")
-    store = _store()
-    owner = _owner(store, short)
+    if store is None or owner is None:
+        store = _store()
+        owner = _owner(store, short)
     if (value.get("workerId") != owner.worker_id
             or value.get("engine") != "claude"
             or value.get("generation") != store.generation
@@ -778,7 +780,10 @@ def iter_receipts(short: str):
         if not valid_delivery_id(identity):
             continue
         try:
-            yield _validate(value, short=short, delivery_id=identity)
+            # One inventory, one resolved owner: resolving the store again
+            # for every row made a long-lived worker's host start slowly.
+            yield _validate(value, short=short, delivery_id=identity,
+                            store=store, owner=owner)
         except ClaudeDeliveryError:
             continue
 
