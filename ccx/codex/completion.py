@@ -11,7 +11,16 @@ from typing import Any
 
 from ccx.codex import delivery as codex_delivery
 from ccx.codex import evidence as codex_evidence
-from ccx.codex.reports import report_answers, report_from_turn, select_report_for_turn
+from ccx.codex.reports import (
+    STORED_EARLIER_ANSWERS_MAX_BYTES, earlier_answers, report_from_turn,
+    select_report_for_turn,
+)
+
+
+def _earlier(selected: dict[str, Any] | None) -> dict[str, Any]:
+    """The bounded ``earlierAnswers`` a completion record stores, if any."""
+    earlier = earlier_answers(selected, STORED_EARLIER_ANSWERS_MAX_BYTES)
+    return {"earlierAnswers": earlier} if earlier else {}
 
 
 def settle_completed(
@@ -63,7 +72,8 @@ def settle_completed(
         "ok": True, "status": "completed", "workerId": owner.worker_id,
         "engine": "codex", "nativeSource": source, "threadId": thread_id,
         "turnId": turn_id, "deliveryId": receipt["deliveryId"],
-        "text": text, "answers": report_answers(selected),
+        "text": text,
+        **_earlier(selected),
         "nativeEvidenceSha256": _digest({
             "source": source, "threadId": thread_id, "turnId": turn_id,
             "status": "completed", "text": text,

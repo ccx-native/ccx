@@ -13,7 +13,7 @@ from ccx.errors import (
     worker_not_found,
 )
 from ccx.workers import WorkerClient
-from ccx.codex.reports import report_answers
+from ccx.codex.reports import earlier_answers
 from ccx.store.identity import canonical_worker_id
 from ccx.ops.common import _DEFAULT_REPORT_CHARS, _DEFAULT_TRANSCRIPT_PAGE, _DEFAULT_TRANSCRIPT_TOOL_BYTES, _ENGINES, _TRANSCRIPT_CURSOR_PREFIX, _TRANSCRIPT_LOCATOR_PREFIX, _WORKERS, _decode_opaque, _encode_opaque, recorded_inspector, split_target
 
@@ -247,7 +247,7 @@ def _latest_native_report(
                 "completed_at": (selected.get("completedAt") if selected else
                                  native_timestamp_ms(turn.get("completedAt"))),
                 "text": selected["text"] if selected else "",
-                "answers": report_answers(selected),
+                "earlier_answers": earlier_answers(selected),
                 "has_final_message": selected is not None,
             }
     else:
@@ -385,9 +385,7 @@ def _latest_native_report(
                     {"interrupted", "cancelled"} else
                     latest_status if latest_status in {"interrupted", "cancelled"} else None),
         "text": full_text if max_chars is None else full_text[:max_chars],
-        "answers": _answers(latest.get("answers") or [], full_text, max_chars),
-        "truncated": max_chars is not None and any(
-            len(a) > max_chars for a in latest.get("answers") or [full_text]),
+        **_answer_fields(latest.get("earlier_answers"), full_text, max_chars),
         "has_final_message": latest["has_final_message"] and not unfinished,
         "settled_at_ms": latest.get("completed_at"),
         "source": "native-transcript-latest",
@@ -411,17 +409,27 @@ def _claude_not_owner(row: dict[str, Any], turn_ref: str) -> bool:
     return not (row.get("placement") == "new_turn" and row.get("turnRef") == turn_ref)
 
 
-def _answers(answers: list[str], full_text: str, max_chars: int | None) -> list[str]:
-    """The public ``answers``: the turn's answers in order, each clipped like ``text``.
+def _answers(earlier: object, full_text: str,
+             max_chars: int | None) -> tuple[list[str], bool]:
+    """The public ``answers`` (earlier answers, then ``text``) and ``truncated``.
 
-    The last is always ``text``. Records written before answers existed hold
-    only the text, which is then the only answer.
+    Each answer is clipped like ``text``. Records without earlier answers
+    give ``[text]``.
     """
     if not full_text:
-        return []
-    if not answers or answers[-1] != full_text:
-        answers = [full_text]
-    return [a if max_chars is None else a[:max_chars] for a in answers]
+        return [], False
+    if not isinstance(earlier, list) or not all(isinstance(a, str) for a in earlier):
+        earlier = []
+    answers = [*earlier, full_text]
+    if max_chars is None:
+        return answers, False
+    return ([a[:max_chars] for a in answers],
+            any(len(a) > max_chars for a in answers))
+
+
+def _answer_fields(earlier: object, full_text: str, max_chars: int | None) -> dict:
+    answers, truncated = _answers(earlier, full_text, max_chars)
+    return {"answers": answers, "truncated": truncated}
 
 
 def report_worker(
@@ -496,9 +504,8 @@ def report_worker(
             "turn_ref": exact["turn_ref"], "turn_id": exact.get("turn_id"),
             "turn": exact.get("turn"), "item_id": exact.get("item_id"),
             "phase": exact.get("phase"), "status": "completed", "outcome": None,
-            "text": text, "answers": _answers(exact.get("answers") or [], full_text, max_chars),
-            "truncated": max_chars is not None and any(
-                len(a) > max_chars for a in exact.get("answers") or [full_text]),
+            "text": text,
+            **_answer_fields(exact.get("earlier_answers"), full_text, max_chars),
             "has_final_message": exact["has_final_message"],
             "settled_at_ms": exact.get("completed_at"),
             "source": "original-native-exact-turn",
@@ -537,9 +544,8 @@ def report_worker(
             "short": worker_id[:8], "delivery_id": row["deliveryId"],
             "turn_id": row["turnId"], "turn_ref": row["turnRef"],
             "phase": "completed", "status": "completed", "outcome": None,
-            "text": text, "answers": _answers(actual.get("answers") or [], raw, max_chars),
-            "truncated": max_chars is not None and any(
-                len(a) > max_chars for a in actual.get("answers") or [raw]),
+            "text": text,
+            **_answer_fields(actual.get("earlierAnswers"), raw, max_chars),
             "has_final_message": bool(raw),
             "settled_at_ms": row.get("settledAtMs"),
             "native_evidence_sha256": actual.get("nativeEvidenceSha256"),
@@ -579,8 +585,8 @@ def report_worker(
         "short": worker_id[:8], "delivery_id": row["deliveryId"],
         "turn_ref": row["turnRef"],
         "phase": "completed", "status": "completed", "outcome": None,
-        "text": text, "answers": _answers([], full_text, max_chars),
-        "truncated": len(text) != len(full_text),
+        "text": text,
+        **_answer_fields(None, full_text, max_chars),
         "has_final_message": bool(full_text),
         "settled_at_ms": row.get("settledAtMs"),
         "native_evidence_sha256": settlement.get("nativeEvidenceSha256"),

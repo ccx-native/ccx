@@ -582,8 +582,24 @@ def test_live_report_lists_once_and_matches_the_settled_report():
 
 def test_public_answers_end_with_text_and_clip_like_it():
     from ccx.ops.report import _answers
-    assert _answers(["one", "two"], "two", None) == ["one", "two"]
-    assert _answers(["one", "two"], "two", 2) == ["on", "tw"]
-    assert _answers([], "only", None) == ["only"]  # a record from before answers
-    assert _answers(["stale"], "other", None) == ["other"]
-    assert _answers([], "", None) == []
+    assert _answers(["one"], "two", None) == (["one", "two"], False)
+    assert _answers(["one!"], "tw", 2) == (["on", "tw"], True)  # an earlier one clipped
+    assert _answers(None, "only", None) == (["only"], False)  # a record without them
+    assert _answers("junk", "only", None) == (["only"], False)
+    assert _answers(["one"], "", None) == ([], False)
+
+
+def test_stored_earlier_answers_keep_the_newest_within_the_budget():
+    from ccx.codex.completion import _earlier
+    report = {"text": "last", "answers": ["a" * 600_000, "b" * 600_000, "c" * 10, "last"]}
+    assert reports.earlier_answers(report) == ["a" * 600_000, "b" * 600_000, "c" * 10]
+    assert _earlier(report) == {"earlierAnswers": ["b" * 600_000, "c" * 10]}
+    assert _earlier({"text": "only"}) == {}
+
+
+def test_rpc_reports_carry_answers():
+    from ccx.rpc import local_rpc
+    view = local_rpc._report_view("codex:w", {
+        "text": "two", "answers": ["one", "two"], "truncated": False,
+        "has_final_message": True, "status": "completed"})
+    assert view["answers"] == ["one", "two"] and view["text"] == "two"

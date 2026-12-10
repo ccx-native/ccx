@@ -26,7 +26,7 @@ def _history_completion(*, source, thread, turn, text):
     return {
         "ok": True, "status": "completed", "workerId": B,
         "engine": "codex", "nativeSource": source, "threadId": thread,
-        "turnId": turn, "deliveryId": "create:initial", "text": text, "answers": [text],
+        "turnId": turn, "deliveryId": "create:initial", "text": text,
         "nativeEvidenceSha256": _digest({
             "source": source, "threadId": thread, "turnId": turn,
             "status": "completed", "text": text,
@@ -154,6 +154,6 @@ def test_workers_create_codex_wait_initial_proof_race(
     assert sends == ["create:initial"]
     assert observations == ["native-observe"]
     assert {field for field in first if first[field] != competing[field]} == {
-        "text", "answers", "nativeEvidenceSha256"}
+        "text", "nativeEvidenceSha256"}
     receipt = codex_delivery.read_receipt(worker, "create:initial")
     assert receipt["settlement"] == first  # the first final answer is immutable

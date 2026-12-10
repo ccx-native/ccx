@@ -120,6 +120,29 @@ def report_answers(report: dict[str, Any] | None) -> list[str]:
     return list(answers) if isinstance(answers, list) and answers else [report["text"]]
 
 
+STORED_EARLIER_ANSWERS_MAX_BYTES = 1024 * 1024
+
+
+def earlier_answers(report: dict[str, Any] | None,
+                    max_bytes: int | None = None) -> list[str]:
+    """The answers before a report's ``text``, newest kept within ``max_bytes``.
+
+    A record stores these next to ``text``; over the budget, the oldest whole
+    answers are left out.
+    """
+    earlier = report_answers(report)[:-1]
+    if max_bytes is None:
+        return earlier
+    kept: list[str] = []
+    used = 0
+    for answer in reversed(earlier):
+        used += len(answer.encode("utf-8"))
+        if used > max_bytes:
+            break
+        kept.insert(0, answer)
+    return kept
+
+
 def next_live_report(
     current: dict[str, Any] | None, candidate: dict[str, Any],
 ) -> dict[str, Any] | None:
@@ -223,6 +246,8 @@ __all__ = [
     "is_final_answer",
     "add_final_answer",
     "report_answers",
+    "earlier_answers",
+    "STORED_EARLIER_ANSWERS_MAX_BYTES",
     "next_live_report",
     "report_from_item",
     "native_timestamp_ms",
