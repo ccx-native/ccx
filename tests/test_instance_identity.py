@@ -74,12 +74,15 @@ def test_another_instance_record_is_gone_even_for_the_same_pid_and_ticks(instanc
         child.wait()
 
 
-@pytest.mark.parametrize("record_with, read_with", [(None, "vm-A"), ("vm-A", None)])
-def test_mixed_records_never_match(instance, record_with, read_with):
+@pytest.mark.parametrize("record_with, read_with, presence", [
+    (None, "vm-A", "dead"),
+    ("vm-A", None, "unprovable"),  # can't judge a stamp without an ID: keep state
+])
+def test_mixed_records_never_match(instance, record_with, read_with, presence):
     instance(record_with)
     recorded = L.proc_start_token(os.getpid())
     instance(read_with)
-    assert L.owned_process(os.getpid(), recorded) == "dead"
+    assert L.owned_process(os.getpid(), recorded) == presence
 
 
 @pytest.mark.parametrize("raw", [
@@ -363,3 +366,8 @@ def test_claude_workers_inherit_the_instance_file(instance):
     from ccx.claude.host.session import worker_env
     path = str(instance("vm-A"))
     assert worker_env()[oslayer.INSTANCE_FILE_ENV] == path
+
+
+def test_a_stamped_record_with_other_ticks_is_dead_without_the_id(instance):
+    ticks = _bare_ticks(os.getpid())
+    assert L.owned_process(os.getpid(), f"{int(ticks) + 1}@vm-A") == "dead"

@@ -33,7 +33,15 @@ def owned_process(pid: int | None, start_token: str | int | None) -> oslayer.Pre
     # it must stop before it judges, let alone signals, any process here.
     if (changed := oslayer.instance_changed()) is not None:
         oslayer.exit_for_changed_instance(changed)
-    return "alive" if str(info.start_token) == str(start_token) else "dead"
+    if str(info.start_token) == str(start_token):
+        return "alive"
+    # A record stamped with an instance ID, read by a process without one
+    # (a caller that dropped CCX_INSTANCE_FILE): matching kernel ticks can't
+    # be judged here, so keep the live state rather than call it dead.
+    if (oslayer.instance_id() is None and "@" in str(start_token)
+            and oslayer.kernel_start_part(str(start_token)) == str(info.start_token)):
+        return "unprovable"
+    return "dead"
 
 
 def owned_pid_alive(pid: int | None, start_token: str | int | None = None) -> bool:
