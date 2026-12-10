@@ -997,13 +997,18 @@ def codex_thread_config(worker_id: str) -> dict[str, Any]:
         store, owner.worker_id, original_zdotdir=native_env.get("ZDOTDIR"),
         native_env=native_env,
     )
-    return {"shell_environment_policy": {"set": {
+    pinned = {
         "CCX_SELF_WORKER_ID": owner.worker_id,
         "CCX_SELF_ENGINE": "codex",
         "CCX_ROOT": str(constants.CCX_ROOT),
         "BASH_ENV": str(bash_env),
         "ZDOTDIR": str(zdotdir),
-    }}}
+    }
+    # The shared root's processes need the same instance as this one.
+    from ccx.system.oslayer import INSTANCE_FILE_ENV, instance_file
+    if instance_file() is not None:
+        pinned[INSTANCE_FILE_ENV] = instance_file()
+    return {"shell_environment_policy": {"set": pinned}}
 
 
 def mark_claude_bridge(short: str, host_pid: int) -> None:

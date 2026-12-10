@@ -167,6 +167,11 @@ class _Server:
             self.refuse(request_id, "conflict",
                         "a request with this request_id is already in flight")
             return
+        # A server restored from a VM snapshot, or a rewritten instance file:
+        # stop before this request can act under another VM's identity.
+        from ccx.system.oslayer import exit_for_changed_instance, instance_changed
+        if (changed := instance_changed()) is not None:
+            exit_for_changed_instance(changed)
         read_fd, write_fd = os.pipe()
         parent = os.getpid()
         pid = os.fork()

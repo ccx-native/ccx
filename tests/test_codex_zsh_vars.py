@@ -597,3 +597,16 @@ def test_fake_codex_captured_policy_real_zsh_durable_workers_isolated(
         )
         assert workers.variables("codex:" + SECOND, "counter")["value"] == 108
         assert workers.variables("codex:" + B, "counter")["value"] == 15
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="CCX_INSTANCE_FILE is Linux-only")
+def test_codex_shells_are_pinned_to_the_instance_file(worker_root, tmp_path, monkeypatch):
+    from ccx.system import oslayer
+    monkeypatch.setattr(oslayer, "_instance_cache", [])
+    monkeypatch.delenv(oslayer.INSTANCE_FILE_ENV, raising=False)
+    assert oslayer.INSTANCE_FILE_ENV not in _policy()["set"]
+    instance = tmp_path / "instance"
+    instance.write_text("vm-A\n")
+    monkeypatch.setenv(oslayer.INSTANCE_FILE_ENV, str(instance))
+    assert _policy()["set"][oslayer.INSTANCE_FILE_ENV] == str(instance)
+

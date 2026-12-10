@@ -271,6 +271,8 @@ def cmd_internal_host(args) -> None:
             os._exit(143)
 
     signal.signal(signal.SIGTERM, stopped)
+    from ccx.system.oslayer import watch_instance
+    watch_instance()
     raise SystemExit(
         _host_execute(
             run_id=args.run_id, run_dir=run_dir, script=script,

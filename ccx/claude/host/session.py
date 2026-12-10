@@ -381,8 +381,6 @@ def cmd_host(args):
     from ccx import constants
     from ccx.store.root import require_ccx_active
     store = require_ccx_active(constants.CCX_ROOT)
-    from ccx.system.oslayer import watch_instance
-    watch_instance()
     with _host_process_lease(store, args.short):
         return _run_host(args)
 
@@ -620,13 +618,14 @@ def _run_host(args):
     # written after this Claude process starts, not the inherited history.
     native_start = tr.stat().st_size if tr.exists() else 0
     # Fork PTY
-    child_spawned_at = time.time()
     child_pid, master_fd = pty.fork()
     if child_pid == 0:
         try:
             os.execvpe(claude_bin, argv, child_env)
         finally:
             os._exit(127)
+    from ccx.system.oslayer import watch_instance
+    watch_instance()  # after the fork: the PTY child starts without this thread
 
     # A fresh worker owns no prior failure: clear the previous run's API-error
     # diagnosis so a later crash cannot inherit it.
@@ -1460,8 +1459,7 @@ def _run_host(args):
             broadcast_missing_compact_end(stale_operation_id, operation)
 
     def native_snapshot():
-        value = read_managed_claude_native_state(
-            child_pid, session_id, spawned_at=child_spawned_at)
+        value = read_managed_claude_native_state(child_pid, session_id)
         clear_subagent_taint(state["subagent_taint"], value)
         state["native_sample"] = value
         return value

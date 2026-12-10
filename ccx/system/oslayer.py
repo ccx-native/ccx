@@ -68,10 +68,21 @@ class InstanceIdentityError(RuntimeError):
     """CCX_INSTANCE_FILE is set but holds no usable instance ID."""
 
 
-def read_instance_id() -> str | None:
-    """This VM start's ID from the file CCX_INSTANCE_FILE names, read now."""
-    path = os.environ.get(INSTANCE_FILE_ENV) if sys.platform == "linux" else None
-    if not path:
+def instance_file() -> str | None:
+    """The absolute path CCX_INSTANCE_FILE names, or None when unset (or not Linux)."""
+    if sys.platform != "linux" or INSTANCE_FILE_ENV not in os.environ:
+        return None
+    path = os.environ[INSTANCE_FILE_ENV]
+    if not os.path.isabs(path):
+        raise InstanceIdentityError(
+            f"{INSTANCE_FILE_ENV} must be an absolute path, not {path!r}")
+    return path
+
+
+def read_instance_id(path: str | None = None) -> str | None:
+    """This VM start's ID, read now from ``path`` (default: CCX_INSTANCE_FILE)."""
+    path = path or instance_file()
+    if path is None:
         return None
     try:
         with open(path, "rb") as stream:
@@ -88,56 +99,116 @@ def read_instance_id() -> str | None:
     return text
 
 
-_instance_cache: list[str | None] = []
+# (path, ID) as this process first loaded them; neither changes afterwards.
+_instance_cache: list[tuple[str | None, str | None]] = []
 
 
 def instance_id() -> str | None:
     """The instance ID this process loaded first; it never changes afterwards."""
     if not _instance_cache:
-        _instance_cache.append(read_instance_id())
-    return _instance_cache[0]
+        path = instance_file()
+        _instance_cache.append((path, read_instance_id(path)))
+    return _instance_cache[0][1]
 
 
-def _instance_watch(loaded: str, interval: float, exit_now) -> None:
-    pause = threading.Event()  # never set: a sleep no caller's patch can reach
-    mismatches = 0
-    while True:
-        pause.wait(interval)
-        try:
-            current = read_instance_id()
-        except InstanceIdentityError as exc:
-            current, reason = None, str(exc)
-        else:
-            reason = f"{INSTANCE_FILE_ENV} now names instance {current!r}"
-        # Two reads in a row, so a rewrite caught half-written is not a change.
-        mismatches = mismatches + 1 if current != loaded else 0
-        if mismatches >= 2:
-            try:
-                sys.stderr.write(
-                    f"ccx: exiting without further writes: this process started as "
-                    f"instance {loaded!r}, but {reason}\n")
-                sys.stderr.flush()
-            finally:
-                exit_now(INSTANCE_CHANGED_EXIT)
-            return
+def require_instance_or_exit() -> None:
+    """CLI entry check: stop clearly, before any store access, on a bad setting."""
+    try:
+        instance_id()
+    except InstanceIdentityError as exc:
+        sys.stderr.write(f"ccx unavailable: {exc}\n")
+        raise SystemExit(3) from None
 
 
-def watch_instance(*, interval: float = INSTANCE_CHECK_INTERVAL_S,
-                   exit_now=os._exit) -> threading.Thread | None:
-    """In a long-lived ccx process, exit if the instance ID changes.
+def instance_changed() -> str | None:
+    """Why this process's loaded instance no longer holds, or None while it does.
 
-    A process captured in a VM snapshot, or a file rewritten while ccx runs,
-    would otherwise keep acting under another VM's identity. Not exiting
-    through Python cleanup means it writes nothing more.
+    Needs two disagreeing reads in a row, so a rewrite caught half-written is
+    not a change.
     """
     loaded = instance_id()
     if loaded is None:
         return None
-    watcher = threading.Thread(target=_instance_watch,
-                               args=(loaded, interval, exit_now),
+    path = _instance_cache[0][0]
+    reason = None
+    for attempt in range(2):
+        if attempt:
+            threading.Event().wait(0.05)  # unaffected by patches of time.sleep
+        try:
+            current = read_instance_id(path)
+        except InstanceIdentityError as exc:
+            reason = str(exc)
+            continue
+        if current == loaded:
+            return None
+        reason = f"{INSTANCE_FILE_ENV} now names instance {current!r}"
+    return f"this process started as instance {loaded!r}, but {reason}"
+
+
+def exit_for_changed_instance(reason: str, exit_now=None) -> None:
+    """Exit at once, writing nothing more; the note to stderr is best effort.
+
+    stderr may be a log on a hard-mounted network file system, so a stalled
+    write must not hold the exit: a timer exits regardless.
+    """
+    exit_now = exit_now or os._exit
+    timer = threading.Timer(1.0, exit_now, args=(INSTANCE_CHANGED_EXIT,))
+    timer.daemon = True
+    timer.start()
+    try:
+        sys.stderr.write(f"ccx: exiting without further writes: {reason}\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+    finally:
+        timer.cancel()
+        exit_now(INSTANCE_CHANGED_EXIT)
+
+
+def _instance_watch(interval: float, exit_now) -> None:
+    pause = threading.Event()  # never set: unaffected by patches of time.sleep
+    while True:
+        pause.wait(interval)
+        reason = instance_changed()
+        if reason is not None:
+            exit_for_changed_instance(reason, exit_now)
+            return
+
+
+def watch_instance(*, interval: float = INSTANCE_CHECK_INTERVAL_S,
+                   exit_now=None) -> threading.Thread | None:
+    """In a long-lived ccx process, exit if the instance ID changes.
+
+    A process captured in a VM snapshot, or a file rewritten while ccx runs,
+    would otherwise keep acting under another VM's identity. Not exiting
+    through Python cleanup means it writes nothing more. Start it after any
+    fork the process makes without exec.
+    """
+    if instance_id() is None:
+        return None
+    watcher = threading.Thread(target=_instance_watch, args=(interval, exit_now),
                                daemon=True, name="ccx-instance-watch")
     watcher.start()
     return watcher
+
+
+def process_started_at(pid: int) -> float | None:
+    """Wall-clock time a live Linux process started, from /proc; None if unknown.
+
+    Start ticks count from boot, so the wall time is now minus the time since.
+    Under a VM restored from a snapshot the uptime continues from the snapshot,
+    which keeps the difference right for processes started after the restore.
+    """
+    if sys.platform != "linux":
+        return None
+    try:
+        raw = Path(f"/proc/{int(pid)}/stat").read_bytes()
+        ticks = int(raw.rsplit(b")", 1)[1].split()[19])
+        uptime = float(Path("/proc/uptime").read_text().split()[0])
+        hertz = os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+    return time.time() - (uptime - ticks / hertz)
 
 
 def kernel_start_part(token: str) -> str:

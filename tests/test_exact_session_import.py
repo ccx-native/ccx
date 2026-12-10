@@ -15,7 +15,7 @@ from uuid import uuid4
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("executable_engine_stubs")
+pytestmark = pytest.mark.usefixtures("executable_engine_stubs", "no_instance")
 
 from ccx import constants
 from ccx.ops import creation

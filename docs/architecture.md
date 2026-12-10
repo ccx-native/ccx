@@ -119,9 +119,9 @@ writes outside its root.
 - **One machine per store.** A store can sit on a shared file system such as
   NFS or Amazon EFS, but only one machine may use it at a time. ccx tells its
   processes apart by PID and start time, and VMs restored from one snapshot
-  repeat both. On such hosts (Linux), set `CCX_INSTANCE_FILE` to a file that
-  holds an ID unique to each VM start: 1 to 128 printable ASCII characters,
-  no spaces. Write it before the first ccx command and don't change it while
+  repeat both. On such hosts (Linux), set `CCX_INSTANCE_FILE` to the absolute
+  path of a file that holds an ID unique to each VM start: 1 to 128 printable
+  ASCII characters, no spaces. Keep the file on the VM's own disk. Write it before the first ccx command and don't change it while
   ccx runs. ccx refuses to run while the file is missing, and its
   long-running processes exit if the ID changes.
 - **One store at a time.** A process works in one store; workers of different

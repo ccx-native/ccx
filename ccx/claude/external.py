@@ -11,6 +11,7 @@ import os
 import pathlib
 
 from ccx.system import oslayer
+from ccx.store.liveness import claude_record_is_this_start
 from ccx.constants import CLAUDE_HOME
 from ccx.store.paths import transcript_path_for
 from ccx.claude.transcript import pending_ask_user_question
@@ -106,6 +107,12 @@ def exact_import_candidate(session_id: str) -> dict:
             raise SessionUnavailable(
                 "live native Claude original PID/procStart identity unproven"
             )
+        current = claude_record_is_this_start(entry, pid)
+        if current is False:
+            continue  # an earlier VM's record: the process here is another one
+        if current is None:
+            raise SessionUnavailable(
+                "live native Claude original: record start time unproven")
         live.append(entry)
     if len(live) > 1:
         raise SessionUnavailable("more than one live native Claude process names session")

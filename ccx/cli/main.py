@@ -227,6 +227,9 @@ def _main(argv=None):
     if raw_argv in (["--version"], ["-V"]):
         print(f"ccx {ccx_version()}")
         return
+    # Before anything reads the store: a process identity needs the instance.
+    from ccx.system.oslayer import require_instance_or_exit
+    require_instance_or_exit()
     from ccx.errors import SessionUnavailable
     try:
         reject_codex_blocking_call(raw_argv)
@@ -244,12 +247,6 @@ def _main(argv=None):
     if extra:
         _deepest_parser(p, raw_argv).error(f"unrecognized arguments: {' '.join(extra)}")
     _refuse_codex_sandbox(args.cmd)
-    from ccx.system import oslayer
-    try:
-        oslayer.instance_id()
-    except oslayer.InstanceIdentityError as exc:
-        sys.stderr.write(f"ccx unavailable: {exc}\n")
-        raise SystemExit(3) from None
     if args.cmd not in _SANDBOX_EXEMPT:
         # Keep `ccx skills install` copies current after an upgrade; cheap
         # when nothing changed, and never fatal.

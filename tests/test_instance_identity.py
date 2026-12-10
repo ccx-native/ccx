@@ -179,35 +179,102 @@ def _session_file(home, pid, **fields):
     (None, -3600, True),      # unset: unchanged behaviour, even for an old file
     ("vm-B", -3600, False),   # an earlier VM's file for the same PID/ticks
     ("vm-B", None, False),    # no startedAt: cannot be shown to be this start's
-    ("vm-B", 0.5, True),      # written by the Claude this host spawned
-    ("vm-B", -0.5, True),     # within the clock slack
+    ("vm-B", 0.5, True),      # written after this process started
+    ("vm-B", -0.3, True),     # within the /proc rounding slack
 ])
-def test_claude_session_file_from_before_the_spawn_is_ignored_under_an_instance(
-        instance, tmp_path, monkeypatch, instance_value, started_offset, readable):
+def test_claude_session_file_from_before_the_process_start_is_ignored_under_an_instance(
+        instance, tmp_path, instance_value, started_offset, readable):
     instance(instance_value)
     pid = os.getpid()
-    spawned_at = time.time()
+    began = oslayer.process_started_at(pid)
     fields = {"procStart": _bare_ticks(pid)}
     if started_offset is not None:
-        fields["startedAt"] = int((spawned_at + started_offset) * 1000)
+        fields["startedAt"] = int((began + started_offset) * 1000)
     _session_file(tmp_path, pid, **fields)
-    state = L.read_managed_claude_native_state(
-        pid, "session-1234", claude_home=tmp_path, spawned_at=spawned_at)
+    state = L.read_managed_claude_native_state(pid, "session-1234", claude_home=tmp_path)
     assert (state is not None) is readable
 
 
-def test_watch_ignores_one_half_written_read(instance, monkeypatch):
-    instance("vm-A")
-    assert oslayer.instance_id() == "vm-A"  # loaded before the reads below
-    reads = iter([None, "vm-A", "", "vm-A"])
+def test_claude_record_is_this_start_is_three_valued(instance):
+    pid = os.getpid()
+    began = oslayer.process_started_at(pid)
+    assert L.claude_record_is_this_start({}, pid) is True  # unset: trusted as before
+    instance("vm-B")
+    assert L.claude_record_is_this_start({}, pid) is None
+    assert L.claude_record_is_this_start({"startedAt": "1"}, pid) is None
+    assert L.claude_record_is_this_start({"startedAt": int((began - 60) * 1000)}, pid) is False
+    assert L.claude_record_is_this_start({"startedAt": int((began + 1) * 1000)}, pid) is True
 
-    def read():
-        value = next(reads, "vm-A")
+
+def test_process_started_at_matches_a_fresh_process():
+    before = time.time()
+    child = subprocess.Popen(["sleep", "30"])
+    try:
+        began = oslayer.process_started_at(child.pid)
+        assert began is not None and before - 0.5 <= began <= time.time() + 0.5
+    finally:
+        child.kill()
+        child.wait()
+
+
+@pytest.mark.parametrize("value", ["", "relative/instance", "instance"])
+def test_the_file_path_must_be_absolute(instance, monkeypatch, value):
+    monkeypatch.setenv(oslayer.INSTANCE_FILE_ENV, value)
+    with pytest.raises(oslayer.InstanceIdentityError, match="absolute path"):
+        oslayer.instance_id()
+
+
+def test_fast_hook_relay_checks_the_instance_before_the_store(tmp_path):
+    env = {k: v for k, v in os.environ.items() if k != "CCX_ROOT"}
+    env.update({oslayer.INSTANCE_FILE_ENV: str(tmp_path / "absent"),
+                "CCX_ROOT": str(tmp_path / "root")})
+    result = subprocess.run(
+        [sys.executable, "-B", "-m", "ccx", "hooks-relay",
+         "aaaaaaaa-1234-4000-8000-000000000001", "Stop"],
+        env=env, capture_output=True, text=True, timeout=60, input="{}")
+    assert result.returncode == 3
+    assert "ccx unavailable: CCX_INSTANCE_FILE is set" in result.stderr
+    assert not (tmp_path / "root").exists()
+
+
+def test_instance_changed_needs_two_disagreeing_reads(instance, monkeypatch):
+    path = instance("vm-A")
+    assert oslayer.instance_id() == "vm-A"
+    assert oslayer.instance_changed() is None
+    reads = iter(["", "vm-A"])
+
+    def read(_path=None):
+        value = next(reads)
         if value == "":
             raise oslayer.InstanceIdentityError("empty")
         return value
 
+    original = oslayer.read_instance_id
     monkeypatch.setattr(oslayer, "read_instance_id", read)
-    watcher, exited, _ = _watch(None)
-    assert watcher is not None
-    assert not exited.wait(0.3)
+    assert oslayer.instance_changed() is None  # one half-written read
+    monkeypatch.setattr(oslayer, "read_instance_id", original)
+    path.write_text("vm-B\n")
+    assert "now names instance 'vm-B'" in oslayer.instance_changed()
+
+
+def test_a_stalled_log_write_cannot_hold_the_exit(monkeypatch):
+    release = threading.Event()
+    exited = threading.Event()
+
+    class StuckStream:
+        def write(self, _text):
+            release.wait(30)
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(sys, "stderr", StuckStream())
+    worker = threading.Thread(
+        target=oslayer.exit_for_changed_instance,
+        args=("test", lambda code: exited.set()), daemon=True)
+    worker.start()
+    try:
+        assert exited.wait(5)
+    finally:
+        release.set()
+        worker.join(5)

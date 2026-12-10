@@ -23,6 +23,8 @@ if not __package__:
 
 def _run() -> None:
     import sys
+    from ccx.system.oslayer import require_instance_or_exit
+    require_instance_or_exit()
     from ccx.claude.host.hooks import fast_hooks_relay
     if fast_hooks_relay(sys.argv[1:]):
         return

@@ -63,6 +63,15 @@ sanitize_inherited_shell_bridge_env()
 
 
 @pytest.fixture
+def no_instance(monkeypatch):
+    """Pin "no CCX_INSTANCE_FILE" for tests of the default identity behaviour,
+    so the suite can also run with an instance ID set for everything else."""
+    from ccx.system import oslayer
+    monkeypatch.delenv(oslayer.INSTANCE_FILE_ENV, raising=False)
+    monkeypatch.setattr(oslayer, "_instance_cache", [])
+
+
+@pytest.fixture
 def socket_tmp_path():
     """Short throwaway pathname for real AF_UNIX binds on both OS families.
 

@@ -15,6 +15,8 @@ from ccx.errors import SessionUnavailable
 from ccx.ops.creation_steps import prepare_worker
 from ccx.store.root import require_ccx_active
 
+pytestmark = pytest.mark.usefixtures("no_instance")
+
 
 @pytest.fixture
 def managed(tmp_path, monkeypatch):

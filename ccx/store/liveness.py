@@ -130,7 +130,27 @@ def proc_start_token(pid: int | None) -> str | None:
     return oslayer.process_info(pid).start_token
 
 
-_SPAWN_CLOCK_SLACK_S = 1.0
+# Claude stamps startedAt a little after its process starts; this absorbs
+# only /proc tick and uptime rounding. A VM restored later is seconds apart.
+_START_CLOCK_SLACK_S = 0.5
+
+
+def claude_record_is_this_start(value: dict, pid: int) -> bool | None:
+    """Was Claude's pid-keyed session record written by the process now at ``pid``?
+
+    Only asked under a host instance ID: VMs restored from one snapshot repeat
+    PID, start ticks and session, so until Claude rewrites its file it can be
+    an earlier VM's. Claude's startedAt (wall-clock ms) must not predate the
+    process's own start. None when that can't be told; without an instance
+    ID, records are trusted as before.
+    """
+    if oslayer.instance_id() is None:
+        return True
+    started = value.get("startedAt")
+    began = oslayer.process_started_at(pid)
+    if type(started) is not int or began is None:
+        return None
+    return started / 1000 >= began - _START_CLOCK_SLACK_S
 
 
 def read_managed_claude_native_state(
@@ -138,7 +158,6 @@ def read_managed_claude_native_state(
     session_id: str | None,
     *,
     claude_home: pathlib.Path | None = None,
-    spawned_at: float | None = None,
 ) -> NativeClaudeState | None:
     """Read an exact managed Claude process's native session snapshot.
 
@@ -170,14 +189,8 @@ def read_managed_claude_native_state(
     kind = value.get("kind")
     if kind != "interactive":
         return None
-    if spawned_at is not None and oslayer.instance_id() is not None:
-        # Under a host instance ID, the same PID, start ticks and session can
-        # recur in a VM restored from the same snapshot; until Claude rewrites
-        # its file, it is an earlier VM's. Claude stamps startedAt (wall ms).
-        started = value.get("startedAt")
-        if (type(started) is not int
-                or started < int((spawned_at - _SPAWN_CLOCK_SLACK_S) * 1000)):
-            return None
+    if claude_record_is_this_start(value, pid) is not True:
+        return None
     meta_start = value.get("procStart")
     if meta_start is None:
         meta_start = value.get("procStartFt")

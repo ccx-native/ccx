@@ -7,6 +7,8 @@ import pytest
 from ccx.store import liveness as L
 from ccx.system import oslayer
 
+pytestmark = pytest.mark.usefixtures("no_instance")
+
 
 def _meta(root, pid, **patch):
     path = root / "sessions" / f"{pid}.json"
