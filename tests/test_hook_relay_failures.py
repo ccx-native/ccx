@@ -104,3 +104,21 @@ def test_boot_stall_reason_quotes_the_dropped_hook_and_the_screen():
         "screen: Do you trust the files in this folder?")
     assert H.boot_stall_reason(base, hook_failure=None, screen=None) == (
         base + "; no hook failure was recorded and Claude drew no text")
+
+
+@pytest.mark.parametrize("event,data,timeout", [
+    ("SessionStart", {}, constants.HOOK_RELAY_RETRY_S),
+    ("Stop", {"agent_id": "a1"}, constants.BOUNDARY_SEND_ACK_S + 2.0),
+    ("Notification", {}, 1.0),
+])
+def test_parent_hook_waits_out_a_booting_host(store, monkeypatch, capsys, event, data, timeout):
+    # A booting host reads its socket only after startup; a relay that gave up
+    # earlier has exited, and the host refuses a hook from a dead peer.
+    seen = []
+    monkeypatch.setattr(H_hooks, "_host_rpc", lambda *a, **k: seen.append(k) or {"ok": True})
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({
+        "hook_event_name": event, "session_id": store.record(A)["native"]["sessionId"], **data,
+    })))
+    H_hooks.cmd_hooks_relay(SimpleNamespace(short=A, event=event))
+    capsys.readouterr()
+    assert seen and seen[-1]["timeout"] == timeout

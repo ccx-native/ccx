@@ -502,8 +502,11 @@ def cmd_hooks_relay(args):
         # Keep the relay connected until the host has consumed the complete
         # event: Darwin may drop a just-closed relay before the host loop reads
         # it. The bounded acknowledgement is never a reason to replay a hook.
+        # A parent hook waits for the acknowledgement as long as it may wait
+        # to connect: a booting host reads its socket only once startup is
+        # done, and it refuses a hook whose relay has already exited.
         reply = _host_rpc(args.short, msg,
-                          timeout=1.0 if brief else BOUNDARY_SEND_ACK_S + 2.0,
+                          timeout=1.0 if brief else max(BOUNDARY_SEND_ACK_S + 2.0, retry_s),
                           connect_retry_s=retry_s)
         if (not brief and isinstance(reply, dict) and reply.get("ok") is False
                 and isinstance(reply.get("error"), str)):

@@ -1359,8 +1359,18 @@ def _run_host(args):
     # New operations have one receipt. Older in-flight operations cannot
     # safely be replayed with an unknown old attempt budget.
     semantic_claimed: set[tuple] = set()
+
+    def _prune_receipts() -> None:
+        try:
+            prune_semantic_receipts(short)
+        except Exception:
+            pass  # retention only; the next start tries again
+
+    # Pruning reads every receipt; keep it off the boot path so the host
+    # answers Claude's SessionStart hook promptly.
+    threading.Thread(target=_prune_receipts, name="ccx-receipt-prune",
+                     daemon=True).start()
     try:
-        prune_semantic_receipts(short)
         owned_semantic = []
         for value in iter_semantic_receipts(short):
             semantic_claimed.update(semantic_receipt_claims(value))
