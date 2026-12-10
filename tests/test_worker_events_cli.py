@@ -36,7 +36,15 @@ def _environment(root: Path) -> dict[str, str]:
         "PYTHONDONTWRITEBYTECODE": "1",
         "PATH": os.defpath,
         "LC_ALL": "C.UTF-8",
+        **instance_environment(),
     }
+
+
+def instance_environment() -> dict[str, str]:
+    """CCX_INSTANCE_FILE, when set: a store marked by this process refuses
+    children without it."""
+    name = "CCX_INSTANCE_FILE"
+    return {name: os.environ[name]} if name in os.environ else {}
 
 
 def _cli(root: Path, *args: str) -> subprocess.CompletedProcess[str]:

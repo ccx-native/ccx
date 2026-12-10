@@ -69,6 +69,7 @@ def no_instance(monkeypatch):
     from ccx.system import oslayer
     monkeypatch.delenv(oslayer.INSTANCE_FILE_ENV, raising=False)
     monkeypatch.setattr(oslayer, "_instance_cache", [])
+    monkeypatch.setattr(oslayer, "_instance_mode_checked", set())
 
 
 @pytest.fixture

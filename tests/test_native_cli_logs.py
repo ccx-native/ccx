@@ -19,6 +19,7 @@ from test_generation_store import A, B, C
 from test_generation_store import short_root  # noqa: F401 - imported pytest fixture
 from test_native_conversation import _append, _entry
 from test_worker_telemetry import _codex_turn
+from test_worker_events_cli import instance_environment
 from test_worker_telemetry import original_codex, original_sources  # noqa: F401 - pytest fixtures
 
 
@@ -40,6 +41,7 @@ def _environment(store) -> dict[str, str]:
         "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
         "PATH": os.defpath,
         "LC_ALL": "C.UTF-8",
+        **instance_environment(),
     }
 
 

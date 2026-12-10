@@ -124,5 +124,8 @@ writes outside its root.
   final newline is optional. Keep the ID unchanged while ccx runs. ccx
   refuses to start if the file is missing, unreadable or invalid, and
   running ccx processes exit if the ID changes or can no longer be read.
+  The first use marks the store with an `instance-mode` file; from then on,
+  ccx refuses that store to any process without the variable. To stop using
+  it, remove that file while no ccx process is running.
 - **One store at a time.** A process works in one store; workers of different
   stores can't share variables, notifications or controllers.

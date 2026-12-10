@@ -28,6 +28,7 @@ def instance(tmp_path, monkeypatch):
 
     def use(value: str | None, raw: bytes | None = None):
         monkeypatch.setattr(oslayer, "_instance_cache", [])
+        monkeypatch.setattr(oslayer, "_instance_mode_checked", set())
         if value is None and raw is None:
             monkeypatch.delenv(oslayer.INSTANCE_FILE_ENV, raising=False)
             return path
@@ -296,3 +297,56 @@ def test_a_stale_process_stops_before_judging_any_process(instance, monkeypatch)
     path.write_text("vm-B\n")
     with pytest.raises(Exited, match="now names instance 'vm-B'"):
         L.owned_process(os.getpid(), recorded)
+
+
+def test_a_start_time_taken_at_spawn_survives_a_later_clock_step(instance, tmp_path, monkeypatch):
+    instance("vm-B")
+    pid = os.getpid()
+    began = oslayer.process_started_at(pid)
+    _session_file(tmp_path, pid, procStart=_bare_ticks(pid), startedAt=int((began + 0.2) * 1000))
+    # The wall clock is stepped 30 s forward after Claude wrote its record.
+    monkeypatch.setattr(oslayer, "process_started_at", lambda _pid: began + 30)
+    assert L.read_managed_claude_native_state(pid, "session-1234", claude_home=tmp_path) is None
+    assert L.read_managed_claude_native_state(
+        pid, "session-1234", claude_home=tmp_path, began=began) is not None
+
+
+def _initialized_root(tmp_path):
+    from ccx.store.root import initialize_empty_root
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    initialize_empty_root(root)
+    return root
+
+
+def test_a_store_used_with_an_instance_refuses_processes_without_one(instance, tmp_path, monkeypatch):
+    from ccx.store.root import GenerationUnavailable, require_ccx_active
+    root = _initialized_root(tmp_path)
+    require_ccx_active(root)  # unset, unmarked: as before
+    assert not (root / oslayer.INSTANCE_MODE_MARKER).exists()
+    instance("vm-A")
+    require_ccx_active(root)
+    assert (root / oslayer.INSTANCE_MODE_MARKER).is_file()
+    instance(None)
+    with pytest.raises(GenerationUnavailable, match="this store is used with CCX_INSTANCE_FILE"):
+        require_ccx_active(root)
+    (root / oslayer.INSTANCE_MODE_MARKER).unlink()  # switched off by hand
+    require_ccx_active(root)
+
+
+def test_the_cli_without_the_variable_refuses_a_marked_store(tmp_path):
+    root = _initialized_root(tmp_path)
+    (root / oslayer.INSTANCE_MODE_MARKER).write_text("")
+    env = {k: v for k, v in os.environ.items()
+           if k not in {"CCX_ROOT", oslayer.INSTANCE_FILE_ENV}}
+    env["CCX_ROOT"] = str(root)
+    result = subprocess.run([sys.executable, "-B", "-m", "ccx", "list"],
+                            env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode != 0
+    assert "this store is used with CCX_INSTANCE_FILE" in result.stderr
+
+
+def test_claude_workers_inherit_the_instance_file(instance):
+    from ccx.claude.host.session import worker_env
+    path = str(instance("vm-A"))
+    assert worker_env()[oslayer.INSTANCE_FILE_ENV] == path

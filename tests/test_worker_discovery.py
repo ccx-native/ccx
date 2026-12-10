@@ -604,7 +604,10 @@ def test_native_claude_sid_is_not_an_owned_peek_target(tmp_path):
     import subprocess, sys
     root = fixture_root(tmp_path)
     native_sid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
-    env = {**os.environ, "CCX_ROOT": str(root),
+    # No instance: with one, opening the store marks it, and this checks
+    # that a refused peek writes nothing.
+    env = {**{k: v for k, v in os.environ.items() if k != "CCX_INSTANCE_FILE"},
+           "CCX_ROOT": str(root),
            "PYTHONPATH": str(Path(__file__).parent.parent)}
     before = sorted(str(path.relative_to(root)) for path in root.rglob("*"))
     result = subprocess.run(

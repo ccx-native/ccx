@@ -19,6 +19,9 @@ from ccx.ops.creation_steps import prepare_worker
 from ccx.store.root import require_ccx_active
 from test_generation_store import A, B, C, short_root  # noqa: F401
 
+# These children get only the simulated user environment, without the instance file.
+pytestmark = pytest.mark.usefixtures("no_instance")
+
 SECOND = "aaaaaaaa-9876-4000-8000-000000000099"
 CAPTURE_KEYS = (
     "BASH_ENV", "ZDOTDIR", "CLAUDE_ENV_FILE", "CCX_SELF_WORKER_ID",

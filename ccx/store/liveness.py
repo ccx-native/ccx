@@ -139,19 +139,22 @@ def proc_start_token(pid: int | None) -> str | None:
 _START_CLOCK_SLACK_S = 0.5
 
 
-def claude_record_is_this_start(value: dict, pid: int) -> bool | None:
+def claude_record_is_this_start(value: dict, pid: int, began: float | None = None) -> bool | None:
     """Was Claude's pid-keyed session record written by the process now at ``pid``?
 
     Only asked under a host instance ID: VMs restored from one snapshot repeat
     PID, start ticks and session, so until Claude rewrites its file it can be
     an earlier VM's. Claude's startedAt (wall-clock ms) must not predate the
     process's own start. None when that can't be told; without an instance
-    ID, records are trusted as before.
+    ID, records are trusted as before. ``began`` is the process start time if
+    the caller took it earlier; taken now, a wall-clock step since the start
+    shifts it.
     """
     if oslayer.instance_id() is None:
         return True
     started = value.get("startedAt")
-    began = oslayer.process_started_at(pid)
+    if began is None:
+        began = oslayer.process_started_at(pid)
     if type(started) is not int or began is None:
         return None
     return started / 1000 >= began - _START_CLOCK_SLACK_S
@@ -162,6 +165,7 @@ def read_managed_claude_native_state(
     session_id: str | None,
     *,
     claude_home: pathlib.Path | None = None,
+    began: float | None = None,
 ) -> NativeClaudeState | None:
     """Read an exact managed Claude process's native session snapshot.
 
@@ -193,7 +197,7 @@ def read_managed_claude_native_state(
     kind = value.get("kind")
     if kind != "interactive":
         return None
-    if claude_record_is_this_start(value, pid) is not True:
+    if claude_record_is_this_start(value, pid, began) is not True:
         return None
     meta_start = value.get("procStart")
     if meta_start is None:

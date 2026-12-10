@@ -626,6 +626,9 @@ def _run_host(args):
             os._exit(127)
     from ccx.system.oslayer import watch_instance
     watch_instance()  # after the fork: the PTY child starts without this thread
+    # Taken once, now: a wall-clock step later on must not make Claude's
+    # session record look older than its process.
+    child_began = oslayer.process_started_at(child_pid)
 
     # A fresh worker owns no prior failure: clear the previous run's API-error
     # diagnosis so a later crash cannot inherit it.
@@ -1459,7 +1462,7 @@ def _run_host(args):
             broadcast_missing_compact_end(stale_operation_id, operation)
 
     def native_snapshot():
-        value = read_managed_claude_native_state(child_pid, session_id)
+        value = read_managed_claude_native_state(child_pid, session_id, began=child_began)
         clear_subagent_taint(state["subagent_taint"], value)
         state["native_sample"] = value
         return value

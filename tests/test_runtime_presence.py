@@ -30,7 +30,7 @@ from test_generation_store import (  # noqa: F401 (short_root is a fixture)
     A, B, C, G2, add_worker, put, short_root, switch_pointer,
 )
 from test_worker_events import _append, _event, _journal
-from test_worker_events_cli import _environment, _follow_process
+from test_worker_events_cli import _environment, _follow_process, instance_environment
 
 WT = Path(__file__).resolve().parent.parent
 linux_locks = pytest.mark.skipif(
@@ -50,7 +50,8 @@ class FakeRuntimes:
 
     def start(self, script: str, *args: str) -> subprocess.Popen:
         env = {"PATH": os.defpath, "PYTHONPATH": str(WT), "CCX_ROOT": str(self.root),
-               "HOME": str(self.root.parent), "PYTHONDONTWRITEBYTECODE": "1"}
+               "HOME": str(self.root.parent), "PYTHONDONTWRITEBYTECODE": "1",
+               **instance_environment()}
         proc = subprocess.Popen(
             [sys.executable, "-B", "-c", script, str(self.root), *args],
             env=env, stdout=subprocess.PIPE, text=True,

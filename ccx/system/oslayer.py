@@ -120,6 +120,46 @@ def require_instance_or_exit() -> None:
         raise SystemExit(3) from None
 
 
+INSTANCE_MODE_MARKER = "instance-mode"
+# Roots this process has already marked or found unmarked.
+_instance_mode_checked: set[str] = set()
+
+
+def instance_mode_error(root: Path | str) -> str | None:
+    """Why this process may not use ``root``, or None when it may.
+
+    A process with an instance ID marks the store once. A process without
+    one then refuses that store: its plain records would never match the
+    others, so it would see every live worker as gone. Not marking is
+    harmless, so a failed write is retried on the next call.
+    """
+    if sys.platform != "linux" or str(root) in _instance_mode_checked:
+        return None
+    marker = os.path.join(str(root), INSTANCE_MODE_MARKER)
+    if instance_id() is None:
+        if os.path.lexists(marker):
+            return (f"this store is used with {INSTANCE_FILE_ENV}; set it for every "
+                    f"ccx process using {root}, or, to stop using it, remove "
+                    f"{marker} while no ccx process runs")
+    else:
+        try:
+            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                         | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        except FileExistsError:
+            pass
+        except OSError:
+            return None
+        else:
+            try:
+                os.write(fd, f"written by a ccx process with {INSTANCE_FILE_ENV} set\n".encode())
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+    _instance_mode_checked.add(str(root))
+    return None
+
+
 def instance_changed() -> str | None:
     """Why this process's loaded instance no longer holds, or None while it does.
 

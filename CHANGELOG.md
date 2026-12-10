@@ -9,7 +9,8 @@ All notable changes to ccx are documented here. The format follows
 
 - `CCX_INSTANCE_FILE` (Linux): for VMs restored from one snapshot, it lets
   ccx tell VM starts apart, so a new VM never signals an unrelated process
-  that reuses an earlier VM's process ID. Unset, nothing changes.
+  that reuses an earlier VM's process ID. Once a store has been used with it,
+  ccx refuses that store to processes without it. Unset, nothing changes.
 
 ### Fixed
 
