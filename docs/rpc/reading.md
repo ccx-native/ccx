@@ -28,9 +28,12 @@ attention also carry `delivery: "async"`. Async questions include
 `options` means the answer is free text. The message's `text` also contains
 the questions.
 
-A turn can have several `final_answer` items, for example after a steer.
-Once the turn ends, use `worker.report` to get its answer. The report
-prefers a final answer and can fall back to async or phase-less text.
+A turn can have several `final_answer` items: if a steer arrives after the
+turn has answered, Codex continues the turn and answers again. Once the turn
+ends, use `worker.report` to get its answer. `text` is the last final answer,
+and `answers` lists all of them in order (one for most turns). Without a final
+answer, the report falls back to async or phase-less text. Show the
+`final_answer` items as the reply, not as steps.
 
 An answer sent as a user message carries
 `questionReply: [{itemId, index, question, answer}]`. To send one, see

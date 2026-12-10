@@ -12,7 +12,7 @@ from ccx.codex.notify_history import notification_delivery_match
 from ccx.ops.background import label as background_label, summary as background_summary, materially_changed
 from ccx.ops.context_events import ContextChanges
 from ccx.codex.protocol import AppServerClient, ProtocolError, ProtocolNotSent, ProtocolTransportError
-from ccx.codex.reports import native_timestamp_ms, report_from_item, should_replace_live_report
+from ccx.codex.reports import native_timestamp_ms, next_live_report, report_from_item
 from ccx.codex.records import now_ms
 from ccx.codex.daemon.models import _abandon_active_compact, WorkerKilled, _LAUNCH_SETTLE_CAP_S, _TurnLaunch, _bounded, _protocol_failure
 from typing import TYPE_CHECKING
@@ -1321,10 +1321,10 @@ class Worker:
                     turn_id=params.get("turnId"),
                     completed_at=params.get("completedAtMs"),
                 )
-                if report and should_replace_live_report(
-                    self.record.get("lastReport"), report
-                ):
-                    self.record["lastReport"] = report
+                live = (next_live_report(self.record.get("lastReport"), report)
+                        if report else None)
+                if live is not None:
+                    self.record["lastReport"] = live
             elif method == "thread/tokenUsage/updated":
                 changed = True
                 usage = params.get("tokenUsage") or {}

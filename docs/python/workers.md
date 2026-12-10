@@ -87,8 +87,10 @@ it. Results also list the worker's background work as `background_tasks`.
 ### `report(worker, *, max_chars=None, turn_ref=None, timeout=30)`
 
 The final reply of the latest finished turn: `text`, `has_final_message`,
-`truncated`, `turn_ref`, `delivery_id` and `status`. `turn_ref` (from `wait` or
-`send`) reads exactly that turn instead. A turn that ended with tool calls only
+`truncated`, `turn_ref`, `delivery_id` and `status`. `answers` lists the turn's
+answers in order and ends with `text`. A Codex turn has more than one when a
+steer arrived after it had answered. `turn_ref` (from `wait` or `send`) reads
+exactly that turn instead. A turn that ended with tool calls only
 returns `text=""` and `has_final_message=False`. While a newer turn is running,
 waiting for input or has failed, it returns the last confirmed reply with a
 `note` saying so. With no finished turn yet it raises `SessionUnavailable`.

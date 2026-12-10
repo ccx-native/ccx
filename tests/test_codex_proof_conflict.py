@@ -24,7 +24,7 @@ def _history_proof(*, source, thread, turn, token, text):
     return {
         "ok": True, "status": "completed", "workerId": B,
         "engine": "codex", "nativeSource": source, "threadId": thread,
-        "turnId": turn, "deliveryId": token, "text": text,
+        "turnId": turn, "deliveryId": token, "text": text, "answers": [text],
         "nativeEvidenceSha256": _digest({
             "source": source, "threadId": thread, "turnId": turn,
             "status": "completed", "text": text,
@@ -97,7 +97,7 @@ def test_cli_stdin_wait_keeps_first_completed_proof_when_history_differs(
     history = _history_proof(source=source, thread=thread, turn=turn, token=token,
                              text="legacy history fallback")
     assert {key for key in first if first[key] != history[key]} == {
-        "text", "nativeEvidenceSha256"}
+        "text", "answers", "nativeEvidenceSha256"}
     assert out["status"] == "settled" and out["settled"] is True
     assert out["report"]["text"] == "CODEX_STDIN"
     assert out["delivery"]["settlement"] == first

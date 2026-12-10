@@ -67,9 +67,12 @@ def report_from_item(
 def report_from_turn(turn: dict[str, Any] | None) -> dict[str, Any] | None:
     """Select one completed turn's final answer, if it has one.
 
-    A real final answer (:func:`is_final_answer`) wins over every phase-less
-    or async fallback in the turn. Within either class, native item order
-    determines the winner.
+    Real final answers (:func:`is_final_answer`) win over every phase-less or
+    async fallback in the turn, and the last one is the report. A steer that
+    reaches Codex after the turn has answered makes Codex continue the turn
+    and answer again; ``answers`` then lists all of them in order
+    (:func:`add_final_answer`). Otherwise the last fallback in native order is
+    the report.
     """
     if not isinstance(turn, dict):
         return None
@@ -84,10 +87,46 @@ def report_from_turn(turn: dict[str, Any] | None) -> dict[str, Any] | None:
         if not candidate:
             continue
         if is_final_answer(candidate):
-            strong = candidate
+            strong = add_final_answer(strong, candidate)
         else:
             fallback = candidate
     return strong or fallback
+
+
+def add_final_answer(
+    earlier: dict[str, Any] | None, later: dict[str, Any],
+) -> dict[str, Any]:
+    """``later`` as the turn's report, remembering the turn's earlier answers.
+
+    ``answers`` and ``itemIds`` list the turn's final answers in order, ending
+    with ``later``; ``text`` stays ``later``'s. An item already listed (a
+    repeated completion) changes nothing.
+    """
+    if not (is_final_answer(earlier) and earlier.get("turnId") == later.get("turnId")):
+        return later
+    item_ids = earlier.get("itemIds") or [earlier.get("itemId")]
+    if later.get("itemId") in item_ids:
+        return earlier
+    answers = earlier.get("answers") or [earlier["text"]]
+    return {**later, "answers": [*answers, later["text"]],
+            "itemIds": [*item_ids, later.get("itemId")]}
+
+
+def report_answers(report: dict[str, Any] | None) -> list[str]:
+    """A selected report's answers in order; the last is its ``text``."""
+    if not isinstance(report, dict) or not report.get("text"):
+        return []
+    answers = report.get("answers")
+    return list(answers) if isinstance(answers, list) and answers else [report["text"]]
+
+
+def next_live_report(
+    current: dict[str, Any] | None, candidate: dict[str, Any],
+) -> dict[str, Any] | None:
+    """The live report after ``candidate`` completes, or None to keep ``current``."""
+    if is_final_answer(candidate):
+        return add_final_answer(current, candidate)
+    return candidate if should_replace_live_report(current, candidate) else None
 
 
 def select_report_for_turn(
@@ -182,6 +221,9 @@ __all__ = [
     "COMMENTARY_PHASE",
     "FINAL_ANSWER_PHASE",
     "is_final_answer",
+    "add_final_answer",
+    "report_answers",
+    "next_live_report",
     "report_from_item",
     "native_timestamp_ms",
     "report_from_thread",

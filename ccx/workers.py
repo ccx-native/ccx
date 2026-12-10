@@ -855,6 +855,8 @@ class WorkerClient:
 
         ``has_final_message`` says whether the selected turn produced a final
         assistant message, independent of ``max_chars`` clipping of ``text``.
+        ``answers`` lists the turn's answers in order and ends with ``text``;
+        a Codex turn steered after it answered has more than one.
         ``note`` explains when a newer turn is running, an earlier reply was
         selected, native history could not be read, or the worker failed.
         """
@@ -873,7 +875,8 @@ class WorkerClient:
         return {
             "worker":owner.worker,"worker_id":owner.worker_id,
             "engine":owner.engine,"short":owner.short,
-            "text":result["text"],"truncated":result["truncated"],
+            "text":result["text"],"answers":result.get("answers") or [],
+            "truncated":result["truncated"],
             "has_final_message":result["has_final_message"],
             "turn":None,"turn_id":result.get("turn_id"),
             "turn_ref":result.get("turn_ref"),

@@ -10,7 +10,7 @@ from ccx.codex.delivery import (
     route as send_receipt_route,
 )
 from ccx.codex.protocol import AppServerClient, ProtocolError, ProtocolNotSent, ProtocolTransportError
-from ccx.codex.reports import select_report_for_turn
+from ccx.codex.reports import report_answers, select_report_for_turn
 from ccx.codex.records import now_ms
 from ccx.codex.daemon.models import WorkerKilled, _TurnLaunch, _native_history_budget
 import ccx.codex.daemon.worker as daemon_worker
@@ -1279,6 +1279,7 @@ def _original_full_uuid_native(daemon, message: dict[str, Any]) -> dict[str, Any
             "engine":"codex", "nativeSource":source,
             "threadId":thread_id, "turnId":turn_id,
             "deliveryId":delivery_id, "text":text,
+            "answers":report_answers(selected),
             "nativeEvidenceSha256":_digest({
                 "source":source, "threadId":thread_id,
                 "turnId":turn_id,"status":"completed",

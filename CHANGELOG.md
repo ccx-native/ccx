@@ -11,6 +11,10 @@ All notable changes to ccx are documented here. The format follows
   `message.completed` tells you when a completed message is ready to read.
   Use `question_reply` with `turn.deliver` to answer in the same format as
   Codex's apps. A turn's final answer takes precedence over mid-turn messages.
+- Reports have `answers`: the turn's answers in order, ending with `text`.
+  When a steer reaches Codex after the turn has answered, Codex answers again
+  in the same turn; `text` is still the last answer, and `answers` keeps the
+  earlier one too.
 - `CCX_INSTANCE_FILE` (Linux): for VMs restored from one snapshot, it lets
   ccx tell VM starts apart, so a new VM never signals an unrelated process
   that reuses an earlier VM's process ID. Once a store has been used with it,

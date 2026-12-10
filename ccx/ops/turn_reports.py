@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ccx.codex import records as codex_records
-from ccx.codex.reports import native_timestamp_ms, report_from_turn
+from ccx.codex.reports import report_answers, native_timestamp_ms, report_from_turn
 from ccx.errors import InvalidRequest, OperationConflict, SessionNotFound, SessionUnavailable
 from ccx.claude.managed_turns import report_window_for_turn_ref, settlement_for_turn_ref, turn_settlements
 from ccx.store.records import read_record as read_claude_record
@@ -255,6 +255,7 @@ def codex_source_report(
         "turn": None, "item_id": selected.get("itemId") if selected else None,
         "phase": selected.get("phase") if selected else None,
         "text": str(selected["text"]) if selected else "",
+        "answers": report_answers(selected),
         "has_final_message": selected is not None,
         "completed_at": (selected.get("completedAt") if selected
                          else native_timestamp_ms(turns[0].get("completedAt"))),

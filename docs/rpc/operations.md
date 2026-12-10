@@ -117,7 +117,7 @@ See [retry identities](protocol.md#retry-identities) and
 
 | Operation | Parameters | Result |
 |---|---|---|
-| `worker.report` | **`target`**, `max_chars`, `turn_ref` | Report fields directly in `result`, including `text`, `outcome`, `truncated`, `has_final_message`. |
+| `worker.report` | **`target`**, `max_chars`, `turn_ref` | Report fields directly in `result`, including `text`, `answers`, `outcome`, `truncated`, `has_final_message`. |
 | `conversation.page` | **`target`**, `cursor`, `source_record_target`, `max_tool_result_bytes` | `records`, `older_cursor`, `completeness`. |
 | `transcript.read` | **`locator`**, `cursor`, `limit`, `max_tool_result_bytes` | `turns`, `next_cursor`, `has_more`, `source_changed`, `completeness`. |
 | `worker.events` | **`target`**, `after_cursor`, `tail`, `limit`, `kinds`, `wait_ms` | `events`, `next_cursor`, `has_more`, `gap`, `timed_out`, `runtime`. |

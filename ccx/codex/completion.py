@@ -11,7 +11,7 @@ from typing import Any
 
 from ccx.codex import delivery as codex_delivery
 from ccx.codex import evidence as codex_evidence
-from ccx.codex.reports import report_from_turn, select_report_for_turn
+from ccx.codex.reports import report_answers, report_from_turn, select_report_for_turn
 
 
 def settle_completed(
@@ -63,7 +63,8 @@ def settle_completed(
         "ok": True, "status": "completed", "workerId": owner.worker_id,
         "engine": "codex", "nativeSource": source, "threadId": thread_id,
         "turnId": turn_id, "deliveryId": receipt["deliveryId"],
-        "text": text, "nativeEvidenceSha256": _digest({
+        "text": text, "answers": report_answers(selected),
+        "nativeEvidenceSha256": _digest({
             "source": source, "threadId": thread_id, "turnId": turn_id,
             "status": "completed", "text": text,
         }),

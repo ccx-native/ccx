@@ -543,3 +543,47 @@ def test_question_lookup_uses_the_history_db_when_app_server_fails(monkeypatch):
     assert client.codex_question_item("codex:w", "call_q1") is _ASKED
     with pytest.raises(RuntimeError, match="app-server unavailable"):
         client.codex_question_item("codex:w", "call_missing")  # the real cause
+
+
+# ---- a steer after the answer: every final answer in `answers` -----------------
+
+def test_report_lists_the_final_answers_of_a_steered_turn():
+    turn = _turn(_message("f1", "answer to the prompt"),
+                 {"type": "userMessage", "id": "u-steer", "content": []},
+                 _message("c", "working", phase="commentary"),
+                 _message("q", "question?", delivery="async"),
+                 _message("f2", "answer to the steer"))
+    report = reports.report_from_turn(turn)
+    assert report["text"] == "answer to the steer" and report["itemId"] == "f2"
+    assert reports.report_answers(report) == ["answer to the prompt", "answer to the steer"]
+    assert report["itemIds"] == ["f1", "f2"]
+    single = reports.report_from_turn(_turn(_message("f", "only")))
+    assert reports.report_answers(single) == ["only"] and "itemIds" not in single
+    fallback = reports.report_from_turn(_turn(_message("q", "question?", delivery="async")))
+    assert reports.report_answers(fallback) == ["question?"]
+    assert reports.report_answers(None) == []
+
+
+def test_live_report_lists_once_and_matches_the_settled_report():
+    first = reports.report_from_item(_message("f1", "one"), turn_id="turn-1")
+    second = reports.report_from_item(_message("f2", "two"), turn_id="turn-1")
+    live = reports.next_live_report(reports.next_live_report(None, first), second)
+    assert live["text"] == "two" and reports.report_answers(live) == ["one", "two"]
+    assert reports.next_live_report(live, second) == live  # repeated completion
+    question = reports.report_from_item(
+        _message("q", "question?", delivery="async"), turn_id="turn-1")
+    assert reports.next_live_report(live, question) is None
+    other = reports.report_from_item(_message("g", "next turn"), turn_id="turn-2")
+    assert reports.report_answers(reports.next_live_report(live, other)) == ["next turn"]
+    turn = _turn(_message("f1", "one"), _message("f2", "two"))
+    chosen = reports.select_report_for_turn(turn, live_report=live)
+    assert reports.report_answers(chosen) == ["one", "two"]
+
+
+def test_public_answers_end_with_text_and_clip_like_it():
+    from ccx.ops.report import _answers
+    assert _answers(["one", "two"], "two", None) == ["one", "two"]
+    assert _answers(["one", "two"], "two", 2) == ["on", "tw"]
+    assert _answers([], "only", None) == ["only"]  # a record from before answers
+    assert _answers(["stale"], "other", None) == ["other"]
+    assert _answers([], "", None) == []
