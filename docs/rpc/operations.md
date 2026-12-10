@@ -107,7 +107,8 @@ per question. ccx looks for the question in the worker's 500 newest items
 
 ccx sends the same answer message as Codex's apps. With `mode: "auto"`, the
 answer joins a running turn or starts a new one. To retry, reissue with the
-same `delivery_id` and answers.
+same `delivery_id` and answers. If the question can't be read at that moment,
+`turn.reconcile` with the `delivery_id` still reports the outcome.
 
 See [retry identities](protocol.md#retry-identities) and
 [answering input](input.md) for safe recovery and payload examples.

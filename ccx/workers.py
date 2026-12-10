@@ -1721,16 +1721,21 @@ class WorkerClient:
         )
         deadline = time.monotonic() + float(timeout)
         cursor = None
+        unavailable: Exception | None = None
         for _page in range(_QUESTION_SEARCH_PAGES):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise OperationTimeout("question lookup deadline expired", short=owner.short)
-            page = codex_runtime.list_thread_items(
-                thread_id, worker_id=owner.worker_id,
-                expected_source=store.codex_source(owner.worker),
-                cwd=rec.get("cwd"), cursor=cursor, limit=100,
-                sort_direction="desc", timeout=remaining, turn_id=turn_id,
-            )
+            try:
+                page = codex_runtime.list_thread_items(
+                    thread_id, worker_id=owner.worker_id,
+                    expected_source=store.codex_source(owner.worker),
+                    cwd=rec.get("cwd"), cursor=cursor, limit=100,
+                    sort_direction="desc", timeout=remaining, turn_id=turn_id,
+                )
+            except Exception as error:  # app-server unavailable: try the history DB
+                unavailable = error
+                break
             for wrapper in (page.get("data") if isinstance(page, dict) else None) or []:
                 item = wrapper.get("item") if isinstance(wrapper, dict) else None
                 if isinstance(item, dict) and item.get("id") == item_id:
@@ -1745,6 +1750,8 @@ class WorkerClient:
             for item in turn.get("items") or []:
                 if isinstance(item, dict) and item.get("id") == item_id:
                     return item
+        if unavailable is not None:
+            raise unavailable
         raise InvalidRequest(
             f"question_reply.item_id {item_id} is not a message of this worker")
 

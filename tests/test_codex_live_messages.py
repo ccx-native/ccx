@@ -519,3 +519,27 @@ def test_a_result_arriving_after_the_deadline_is_not_announced(monkeypatch):
     _queue_all(readback, "w", [("t1", "a")], slow_reader, emitted)
     _step(readback, "w")
     assert emitted == [] and not readback._workers["w"].pending
+
+
+def test_question_lookup_uses_the_history_db_when_app_server_fails(monkeypatch):
+    from types import SimpleNamespace
+    from ccx.codex import runtime as codex_runtime
+    from ccx.codex import telemetry as codex_telemetry
+    import ccx.codex.history_store as history_store
+    from ccx.workers import WorkerClient
+    client = WorkerClient.__new__(WorkerClient)
+    client._uuid_store = SimpleNamespace(codex_source=lambda w: "src")
+    monkeypatch.setattr(WorkerClient, "_uuid_owner", lambda self, worker: SimpleNamespace(
+        engine="codex", worker_id="w" * 36, short="wwwwwwww", worker="codex:w"))
+    monkeypatch.setattr(codex_telemetry, "_original_source",
+                        lambda store, o: ({"cwd": "/w"}, "thread-1", None, None, {}))
+
+    def broken(*a, **k):
+        raise RuntimeError("app-server unavailable")
+
+    monkeypatch.setattr(codex_runtime, "list_thread_items", broken)
+    monkeypatch.setattr(history_store, "read_thread_db",
+                        lambda thread_id: {"turns": [{"id": "t1", "items": [_ASKED]}]})
+    assert client.codex_question_item("codex:w", "call_q1") is _ASKED
+    with pytest.raises(RuntimeError, match="app-server unavailable"):
+        client.codex_question_item("codex:w", "call_missing")  # the real cause
