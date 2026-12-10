@@ -572,19 +572,10 @@ def inspect_generation(root: Path | str) -> GenerationPointer:
 
 
 def require_ccx_active(root: Path | str, *, expected_generation: str | None = None) -> "GenerationStore":
-    """Validate and pin the active store without incidental writes.
-
-    The one write: a process with an instance ID marks the store once.
-    """
+    """Validate and pin the active store without incidental writes."""
     pointer = inspect_generation(root)
     if expected_generation is not None and pointer.generation != expected_generation:
         raise StaleGeneration("expected generation no longer active")
-    try:
-        refused = oslayer.instance_mode_error(root)
-    except oslayer.InstanceIdentityError as exc:
-        refused = str(exc)
-    if refused is not None:
-        raise GenerationUnavailable(refused)
     # Crucially never ensure_dirs or create activation.lock here. The
     # constructor performs the same check even if called directly.
     from ccx.store.store import GenerationStore

@@ -331,7 +331,20 @@ def test_a_store_used_with_an_instance_refuses_processes_without_one(instance, t
     with pytest.raises(GenerationUnavailable, match="this store is used with CCX_INSTANCE_FILE"):
         require_ccx_active(root)
     (root / oslayer.INSTANCE_MODE_MARKER).unlink()  # switched off by hand
-    require_ccx_active(root)
+    store = require_ccx_active(root)
+    # A store opened before the marker appeared refuses on its next check.
+    (root / oslayer.INSTANCE_MODE_MARKER).write_text("")
+    with pytest.raises(GenerationUnavailable, match="this store is used with"):
+        store.revalidate()
+
+
+def test_the_marker_is_found_through_a_home_relative_root(instance, tmp_path, monkeypatch):
+    from ccx.store.root import GenerationUnavailable, require_ccx_active
+    root = _initialized_root(tmp_path)
+    (root / oslayer.INSTANCE_MODE_MARKER).write_text("")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with pytest.raises(GenerationUnavailable, match="this store is used with"):
+        require_ccx_active("~/root")
 
 
 def test_the_cli_without_the_variable_refuses_a_marked_store(tmp_path):

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Mapping
 from uuid import uuid4, uuid5, NAMESPACE_URL
 from ccx.store.liveness import recorded_host_loaded
+from ccx.system import oslayer
 from ccx.store.worker_state import normalize_native_state
 from ccx.store.identity import (
     ENGINES, EngineMismatch, InvalidTarget, OwnerConflict, UnknownWorker,
@@ -231,6 +232,19 @@ def fingerprint_v2(*, engine: str, cwd: str, create_args: Mapping,
     })
 
 
+def _check_instance_mode(root: Path) -> None:
+    """Refuse a store used with an instance ID to a process without one.
+
+    The one write on open: a process with an instance ID marks the store.
+    """
+    try:
+        refused = oslayer.instance_mode_error(root)
+    except oslayer.InstanceIdentityError as exc:
+        refused = str(exc)
+    if refused is not None:
+        raise GenerationUnavailable(refused)
+
+
 class GenerationStore:
     """ACTIVE backend pinned to one sealed generation; never hot-switches."""
 
@@ -261,6 +275,7 @@ class GenerationStore:
                     os.close(lock_fd)
         except FileNotFoundError as exc:
             raise GenerationUnavailable("activation lock not installed by offline stage") from exc
+        _check_instance_mode(pointer.root)
         self.pointer = pointer
         self.root = pointer.root
         self.generation = pointer.generation
@@ -270,6 +285,7 @@ class GenerationStore:
         current = inspect_generation(self.root)
         if current != self.pointer:
             raise StaleGeneration("generation changed; refuse and restart on a new context")
+        _check_instance_mode(self.root)
 
     @contextmanager
     def lease(self, *, timeout: float = .5) -> Iterator[None]:

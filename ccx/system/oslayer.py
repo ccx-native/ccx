@@ -121,7 +121,7 @@ def require_instance_or_exit() -> None:
 
 
 INSTANCE_MODE_MARKER = "instance-mode"
-# Roots this process has already marked or found unmarked.
+# Roots this process has marked; an unmarked store is checked on every open.
 _instance_mode_checked: set[str] = set()
 
 
@@ -137,10 +137,15 @@ def instance_mode_error(root: Path | str) -> str | None:
         return None
     marker = os.path.join(str(root), INSTANCE_MODE_MARKER)
     if instance_id() is None:
-        if os.path.lexists(marker):
-            return (f"this store is used with {INSTANCE_FILE_ENV}; set it for every "
-                    f"ccx process using {root}, or, to stop using it, remove "
-                    f"{marker} while no ccx process runs")
+        try:
+            os.lstat(marker)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            return f"cannot check {marker}: {exc.strerror or exc}"
+        return (f"this store is used with {INSTANCE_FILE_ENV}; set it for every "
+                f"ccx process using {root}, or, to stop using it, remove "
+                f"{marker} while no ccx process runs")
     else:
         try:
             fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL
