@@ -580,13 +580,40 @@ def test_live_report_lists_once_and_matches_the_settled_report():
     assert reports.report_answers(chosen) == ["one", "two"]
 
 
-def test_public_answers_end_with_text_and_clip_like_it():
+def test_public_earlier_answers_clip_like_text():
     from ccx.ops.report import _answers
-    assert _answers(["one"], "two", None) == (["one", "two"], False)
-    assert _answers(["one!"], "tw", 2) == (["on", "tw"], True)  # an earlier one clipped
-    assert _answers(None, "only", None) == (["only"], False)  # a record without them
-    assert _answers("junk", "only", None) == (["only"], False)
+    assert _answers(["one"], "two", None) == (["one"], False)
+    assert _answers(["one!"], "tw", 2) == (["on"], True)  # an earlier one clipped
+    assert _answers(["on"], "two", 2) == (["on"], True)  # text clipped
+    assert _answers(None, "only", None) == ([], False)  # a record without them
+    assert _answers("junk", "only", None) == ([], False)
     assert _answers(["one"], "", None) == ([], False)
+
+
+def test_a_large_answer_with_earlier_answers_fits_an_rpc_response():
+    import json
+    from ccx.codex.completion import _earlier
+    from ccx.ops.report import _answer_fields
+    from ccx.rpc import local_rpc
+    mib = 1024 * 1024
+    # CJK text is 6 bytes per character as escaped JSON.
+    for sizes in ([int(mib * 0.4 / 6)] * 6, [int(mib * 0.9 / 6), 10, int(mib * 0.95 / 6)],
+                  [10, int(mib * 1.2 / 6)]):
+        live = None
+        for n, size in enumerate(sizes):
+            live = reports.next_live_report(live, reports.report_from_item(
+                _message(f"f{n}", chr(0x4e00) * size), turn_id="turn-1"))
+        settlement = {"text": live["text"], **_earlier(live)}
+        view = local_rpc._report_view("codex:w", {
+            "text": live["text"], "status": "completed", "has_final_message": True,
+            **_answer_fields(settlement.get("earlierAnswers"), live["text"], None),
+            "delivery": {"settlement": settlement}})
+        kept = settlement.get("earlierAnswers", [])
+        assert not kept or len(json.dumps([*kept, live["text"]])) <= mib
+        assert kept or len(json.dumps(live["text"])) > mib - 13  # text alone too big
+        without = {**view, "earlier_answers": [],
+                   "delivery": {"settlement": {"text": live["text"]}}}
+        assert len(json.dumps(view)) - len(json.dumps(without)) <= 2 * mib
 
 
 def test_earlier_answers_fit_with_the_text_in_the_budget(monkeypatch):
@@ -610,6 +637,6 @@ def test_earlier_answers_fit_with_the_text_in_the_budget(monkeypatch):
 def test_rpc_reports_carry_answers():
     from ccx.rpc import local_rpc
     view = local_rpc._report_view("codex:w", {
-        "text": "two", "answers": ["one", "two"], "truncated": False,
+        "text": "two", "earlier_answers": ["one"], "truncated": False,
         "has_final_message": True, "status": "completed"})
-    assert view["answers"] == ["one", "two"] and view["text"] == "two"
+    assert view["earlier_answers"] == ["one"] and view["text"] == "two"

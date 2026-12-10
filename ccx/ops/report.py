@@ -411,25 +411,23 @@ def _claude_not_owner(row: dict[str, Any], turn_ref: str) -> bool:
 
 def _answers(earlier: object, full_text: str,
              max_chars: int | None) -> tuple[list[str], bool]:
-    """The public ``answers`` (earlier answers, then ``text``) and ``truncated``.
+    """The public ``earlier_answers`` and ``truncated``.
 
-    Each answer is clipped like ``text``. Records without earlier answers
-    give ``[text]``.
+    The turn's answers before ``text``, oldest first, each clipped like
+    ``text``; ``truncated`` covers ``text`` and every earlier answer.
     """
-    if not full_text:
-        return [], False
-    if not isinstance(earlier, list) or not all(isinstance(a, str) for a in earlier):
+    if not full_text or not isinstance(earlier, list) or not all(
+            isinstance(a, str) for a in earlier):
         earlier = []
-    answers = [*earlier, full_text]
     if max_chars is None:
-        return answers, False
-    return ([a[:max_chars] for a in answers],
-            any(len(a) > max_chars for a in answers))
+        return list(earlier), False
+    return ([a[:max_chars] for a in earlier],
+            any(len(a) > max_chars for a in [*earlier, full_text]))
 
 
 def _answer_fields(earlier: object, full_text: str, max_chars: int | None) -> dict:
-    answers, truncated = _answers(earlier, full_text, max_chars)
-    return {"answers": answers, "truncated": truncated}
+    earlier_list, truncated = _answers(earlier, full_text, max_chars)
+    return {"earlier_answers": earlier_list, "truncated": truncated}
 
 
 def report_worker(

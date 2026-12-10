@@ -377,7 +377,7 @@ def _rpc_worker(store, source: dict, *, context: bool = True,
 
 REPORT_KEYS = (
     "delivery_id", "turn_ref", "turn_id", "phase", "status", "outcome", "text",
-    "answers", "truncated", "has_final_message", "settled_at_ms", "native_evidence_sha256",
+    "earlier_answers", "truncated", "has_final_message", "settled_at_ms", "native_evidence_sha256",
     "delivery", "source",
 )
 

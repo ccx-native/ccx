@@ -95,7 +95,10 @@ def report_from_turn(turn: dict[str, Any] | None) -> dict[str, Any] | None:
     return strong or fallback
 
 
-ANSWERS_MAX_SERIALIZED = 2 * 1024 * 1024
+# Text plus earlier answers, as JSON. A response can carry the earlier answers
+# twice (the report and its delivery's settlement), so 1 MiB keeps a report
+# with earlier answers well inside the 4 MiB protocol limit.
+ANSWERS_MAX_SERIALIZED = 1024 * 1024
 
 
 def add_final_answer(
