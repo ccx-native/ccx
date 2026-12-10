@@ -851,9 +851,10 @@ def _op_turn_deliver(params: dict[str, Any], timeout: float, *,
         # ccx writes Codex's own answer message; the caller sends no text.
         if "text" in params or "literal_text" in params:
             raise InvalidRequest("turn.deliver takes text or question_reply, not both")
-        started = time.monotonic()
-        text = _question_reply_text(target, reply, timeout)
-        timeout = max(1.0, timeout - (time.monotonic() - started))
+        _check_question_reply(reply)
+
+        def text(remaining: float) -> str:
+            return _question_reply_text(target, reply, remaining)
         literal_text = True
     return deliver_turn(
         target, text,
@@ -865,15 +866,21 @@ def _op_turn_deliver(params: dict[str, Any], timeout: float, *,
     )
 
 
-def _question_reply_text(target: str, reply: dict[str, Any], timeout: float) -> str:
-    from ccx.codex.question_reply import reply_text
-    from ccx.workers import WorkerClient
+def _check_question_reply(reply: dict[str, Any]) -> None:
     if set(reply) - {"item_id", "turn_id", "answers"}:
         raise InvalidRequest("question_reply takes item_id, turn_id and answers")
-    item_id = _required_text(reply, "item_id")
-    turn_id = _optional_text(reply, "turn_id")
+    _required_text(reply, "item_id")
+    _optional_text(reply, "turn_id")
+
+
+def _question_reply_text(target: str, reply: dict[str, Any], timeout: float) -> str:
+    """Codex's answer message for ``reply``, after finding its question."""
+    from ccx.codex.question_reply import reply_text
+    from ccx.workers import WorkerClient
+    if timeout <= 0:
+        raise OperationTimeout("question lookup deadline expired")
     item = WorkerClient().codex_question_item(
-        target, item_id, turn_id=turn_id, timeout=timeout)
+        target, reply["item_id"], turn_id=reply.get("turn_id"), timeout=timeout)
     return reply_text(item, reply.get("answers"))
 
 

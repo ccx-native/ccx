@@ -7,11 +7,10 @@ All notable changes to ccx are documented here. The format follows
 
 ### Added
 
-- Codex async messages: conversation items carry `delivery: "async"` and a
-  question's `questions`, a new `message.completed` event announces each
-  completed Codex message once it can be read, and `turn.deliver` takes
-  `question_reply` to answer a question the way Codex's own apps do. A
-  message sent mid-turn is no longer taken as the turn's answer.
+- Codex conversation items now show async messages and their questions.
+  `message.completed` tells you when a completed message is ready to read.
+  Use `question_reply` with `turn.deliver` to answer in the same format as
+  Codex's apps. A turn's final answer takes precedence over mid-turn messages.
 - `CCX_INSTANCE_FILE` (Linux): for VMs restored from one snapshot, it lets
   ccx tell VM starts apart, so a new VM never signals an unrelated process
   that reuses an earlier VM's process ID. Once a store has been used with it,

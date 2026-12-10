@@ -42,7 +42,7 @@ def terminal_delivery(engine: str, receipt: dict | None) -> dict | None:
 
 
 def deliver_turn(
-    target: str, text: str, *, delivery_id: str, mode: str = "new_turn_only",
+    target: str, text, *, delivery_id: str, mode: str = "new_turn_only",
     literal_text: bool = False, timeout: float = 90,
     notify_parent: bool = False, caller_metadata: dict | None = None,
     expected_generation: str | None = None,
@@ -51,6 +51,10 @@ def deliver_turn(
 
     A caller deadline is a transport observation bound, not a delivery
     verdict. The host/daemon owns the durable retry and terminalization.
+
+    ``text`` may be a function of the remaining seconds that builds the text.
+    It runs only when this delivery id has no operation yet; a reissue then
+    reattaches to the existing one without building the text again.
     """
     from ccx import constants
     from ccx.store.root import require_ccx_active
@@ -70,6 +74,11 @@ def deliver_turn(
             return recover(store, handle, delivery_id)
     deadline = time.monotonic() + timeout
     notification = None
+    if callable(text):
+        if records.read_receipt(handle, delivery_id) is not None:
+            text = None  # reattach: the operation already holds its text
+        else:
+            text = text(deadline - time.monotonic())
 
     def admit():
         nonlocal notification
@@ -109,7 +118,8 @@ def deliver_turn(
             if records.read_receipt(handle, delivery_id) is None:
                 raise
 
-    admission()
+    if text is not None:
+        admission()
 
     resumed = False
     while True:
@@ -126,7 +136,7 @@ def deliver_turn(
                 "delivery result is not yet available; reattach using the same delivery_id")
             error.delivery_id = delivery_id
             raise error
-        if engine == "claude" and row is not None and not resumed:
+        if engine == "claude" and row is not None and not resumed and text is not None:
             from ccx.claude.delivery_recovery import host_gone
             # At most one extra admission/host reattachment in this call.
             # Native attempt counting and placement retry still live solely

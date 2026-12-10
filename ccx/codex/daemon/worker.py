@@ -570,27 +570,42 @@ class Worker:
             "questionCount": len(questions),
         }
         self.daemon.message_readback.queue(
-            self.worker_id, turn_id, item_id, fields,
+            self, turn_id, item_id, fields,
             reader=self._readable_item_ids, emit=self._publish_messages_completed,
             alive=lambda: not (self.teardown_claimed or self._externally_terminalized),
         )
 
-    def _readable_item_ids(self, turn_id: str) -> set[str] | None:
-        """The turn's item ids thread/items/list returns now (conversation.page's read)."""
+    def _readable_item_ids(self, turn_id: str, wanted: set, timeout: float) -> set:
+        """Which ``wanted`` items of the turn thread/items/list returns now.
+
+        This is conversation.page's read, on the same app-server client. Pages
+        newest first through the whole turn, within ``timeout``.
+        """
         thread_id = (self.record.get("native") or {}).get("threadId")
         client = self.daemon.client
         if not thread_id or client is None or self.teardown_claimed:
-            return None
-        page = client.request("thread/items/list", {
-            "threadId": thread_id, "turnId": turn_id,
-            "sortDirection": "desc", "limit": 100,
-        }, timeout=5)
-        data = page.get("data") if isinstance(page, dict) else None
-        if not isinstance(data, list):
-            return None
-        return {wrapper["item"]["id"] for wrapper in data
-                if isinstance(wrapper, dict) and isinstance(wrapper.get("item"), dict)
-                and isinstance(wrapper["item"].get("id"), str)}
+            return set()
+        deadline = time.monotonic() + timeout
+        found: set = set()
+        cursor = None
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return found
+            params = {"threadId": thread_id, "turnId": turn_id,
+                      "sortDirection": "desc", "limit": 100}
+            if cursor is not None:
+                params["cursor"] = cursor
+            page = client.request("thread/items/list", params, timeout=remaining)
+            data = page.get("data") if isinstance(page, dict) else None
+            for wrapper in data if isinstance(data, list) else ():
+                item = wrapper.get("item") if isinstance(wrapper, dict) else None
+                if (isinstance(item, dict) and wrapper.get("turnId") == turn_id
+                        and item.get("id") in wanted):
+                    found.add(item["id"])
+            cursor = page.get("nextCursor") if isinstance(page, dict) else None
+            if found >= wanted or not isinstance(cursor, str) or not cursor:
+                return found
 
     def _publish_messages_completed(self, messages) -> None:
         """Journal one content-free wake per readable message, in order."""

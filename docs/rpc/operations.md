@@ -93,19 +93,22 @@ additions below.
 
 ### Question replies
 
-A Codex worker can ask the person questions mid-turn (an `assistant-text` with
-`questions`; see [conversation pages](reading.md#conversation-pages)). Answer
-with `question_reply` instead of `text`:
+To answer a Codex question mid-turn, find the `assistant-text` item with
+`questions` in [conversation pages](reading.md#conversation-pages). Send
+`question_reply` in `turn.deliver` in place of `text`.
 
 ```json
-{"protocol_version":2,"request_id":"answer-1","op":"turn.deliver","params":{"target":"codex:12345678-1234-4abc-8def-123456789abc","delivery_id":"answer-7","mode":"auto","question_reply":{"item_id":"call_abc","turn_id":"<optional turn id>","answers":[{"index":0,"answer":"eu-west-1"}]}}}
+{"protocol_version":2,"request_id":"answer-1","op":"turn.deliver","params":{"target":"codex:12345678-1234-4abc-8def-123456789abc","delivery_id":"answer-7","mode":"auto","question_reply":{"item_id":"call_abc","answers":[{"index":0,"answer":"eu-west-1"}]}}}
 ```
 
-`index` is the question's position in `questions`; answer any of them, each
-once. ccx checks that the item is a question of this worker (in its 500 newest
-items, or in `turn_id` if given), writes the answer message Codex's own apps
-send, and delivers it like any message: `auto` adds it to a running turn or
-starts one. Reissue with the same delivery ID and answers to recover.
+Use each question's `index` from the item. You can answer any subset, once
+per question. ccx checks the worker's 500 newest items for the question. If
+you supply `turn_id`, it searches up to 500 items in that turn instead.
+
+ccx sends the same answer message as Codex's apps. With `mode: "auto"`, the
+answer joins a running turn or starts a new one. To retry, reissue with the
+same `delivery_id`; ccx reattaches to the first attempt without looking the
+question up again, so use a new ID for a different answer.
 
 See [retry identities](protocol.md#retry-identities) and
 [answering input](input.md) for safe recovery and payload examples.

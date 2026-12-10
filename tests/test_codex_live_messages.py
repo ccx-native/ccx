@@ -36,8 +36,8 @@ def test_async_question_keeps_delivery_and_questions():
     assert item["kind"] == "assistant-text" and item["id"] == "call_q1"
     assert item["delivery"] == "async"
     assert item["questions"] == [
-        {"title": "Which region?", "options": ["us-east-1", "eu-west-1"]},
-        {"title": "Anything else?", "options": []},
+        {"index": 0, "title": "Which region?", "options": ["us-east-1", "eu-west-1"]},
+        {"index": 1, "title": "Anything else?", "options": []},
     ]
     assert item["text"].startswith("Which region?")
 
@@ -59,9 +59,11 @@ def test_async_message_without_questions_has_only_delivery():
     ("not a list", None),
     ([{"options": ["a"]}, {"title": "  "}, {"title": 3}, "x"], None),
     ([{"title": "ok", "options": "a,b"}], None),
-    ([{"title": "ok", "options": ["a", "", 4, " ", "b"]}], [{"title": "ok", "options": ["a", "b"]}]),
-    ([{"title": "t" * 4001}, {"title": "kept"}], [{"title": "kept", "options": []}]),
-    ([{"title": "ok", "options": ["o" * 501, "fine"]}], [{"title": "ok", "options": ["fine"]}]),
+    ([{"title": "ok", "options": ["a", "", 4, " ", "b"]}],
+     [{"index": 0, "title": "ok", "options": ["a", "b"]}]),
+    ([{"title": "t" * 4001}, {"title": "kept"}], [{"index": 1, "title": "kept", "options": []}]),
+    ([{"title": "ok", "options": ["o" * 501, "fine"]}],
+     [{"index": 0, "title": "ok", "options": ["fine"]}]),
 ])
 def test_malformed_questions_are_dropped_never_cut(questions, expected):
     assert conv._codex_questions(questions) == expected
@@ -145,10 +147,16 @@ class _Clock:
         return self.now
 
 
-def _queue_all(readback, worker_key, items, reader, emitted):
+def _manual(monkeypatch, **kw):
+    readback = MessageReadback(clock=_Clock(), **kw)
+    monkeypatch.setattr(readback, "_thread", object())  # drive steps by hand
+    return readback
+
+
+def _queue_all(readback, key, items, reader, emitted, **kw):
     for turn_id, item_id in items:
-        readback.queue(worker_key, turn_id, item_id, {"phase": "commentary"},
-                       reader=reader, emit=emitted.extend)
+        readback.queue(key, turn_id, item_id, {"phase": "commentary"},
+                       reader=reader, emit=emitted.extend, **kw)
 
 
 def _step(readback, key):
@@ -156,50 +164,72 @@ def _step(readback, key):
 
 
 def test_readback_announces_in_order_once_readable(monkeypatch):
-    clock = _Clock()
-    readback = MessageReadback(clock=clock)
-    monkeypatch.setattr(readback, "_thread", object())  # drive steps by hand
+    readback = _manual(monkeypatch)
     readable: set[str] = set()
     emitted: list = []
-    _queue_all(readback, "w", [("t1", "a"), ("t1", "b")], lambda turn: set(readable), emitted)
+    asked = []
+
+    def reader(turn, wanted, timeout):
+        asked.append(set(wanted))
+        return readable & wanted
+
+    _queue_all(readback, "w", [("t1", "a"), ("t1", "b")], reader, emitted)
     _step(readback, "w")
-    assert emitted == []
+    assert emitted == [] and asked == [{"a", "b"}]
     head = readback._workers["w"].pending[0]
-    assert head.next_at > clock.now  # backed off, not spinning
+    assert head.next_at > readback._clock.now  # backed off, not spinning
     readable.add("b")  # a later message alone never jumps the queue
-    clock.now = head.next_at
+    readback._clock.now = head.next_at
     _step(readback, "w")
     assert emitted == []
     readable.add("a")
-    clock.now += 1
+    readback._clock.now += 1
     _step(readback, "w")
     assert [m.item_id for m in emitted] == ["a", "b"]
-    assert "w" not in readback._workers
+    assert not readback._workers["w"].pending
 
 
-def test_readback_drops_a_message_after_the_deadline(monkeypatch, capsys):
-    clock = _Clock()
-    readback = MessageReadback(clock=clock, deadline_s=5)
-    monkeypatch.setattr(readback, "_thread", object())
+def test_readback_moves_on_after_the_deadline_even_when_reads_fail(monkeypatch, capsys):
+    readback = _manual(monkeypatch, deadline_s=5)
     emitted: list = []
-    _queue_all(readback, "w", [("t1", "lost"), ("t1", "next")],
-               lambda turn: {"next"}, emitted)
-    clock.now = 6
+    calls = []
+
+    def reader(turn, wanted, timeout):
+        calls.append(timeout)
+        if "lost" in wanted:
+            raise TimeoutError("app-server timeout")
+        return {"next"}
+
+    _queue_all(readback, "w", [("t1", "lost")], reader, emitted)
+    _step(readback, "w")
+    assert emitted == [] and calls[0] <= 5
+    readback._clock.now = 3
+    _queue_all(readback, "w", [("t2", "next")], reader, emitted)  # expires at 8
+    readback._clock.now = 5  # the head's deadline
+    _step(readback, "w")
     _step(readback, "w")
     assert [m.item_id for m in emitted] == ["next"]
-    assert "lost" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "app-server timeout" in err and "lost" in err
+
+
+def test_readback_never_announces_an_expired_message(monkeypatch):
+    readback = _manual(monkeypatch, deadline_s=5)
+    emitted: list = []
+    _queue_all(readback, "w", [("t1", "a")], lambda turn, wanted, timeout: wanted, emitted)
+    readback._clock.now = 6
+    _step(readback, "w") if "w" in readback._workers else None
+    assert emitted == []
 
 
 def test_readback_reads_a_later_turn_after_the_earlier_one(monkeypatch):
-    clock = _Clock()
-    readback = MessageReadback(clock=clock)
-    monkeypatch.setattr(readback, "_thread", object())
+    readback = _manual(monkeypatch)
     reads: list[str] = []
     emitted: list = []
 
-    def reader(turn):
+    def reader(turn, wanted, timeout):
         reads.append(turn)
-        return {"a"} if turn == "t1" else {"b"}
+        return set(wanted)
 
     _queue_all(readback, "w", [("t1", "a"), ("t2", "b")], reader, emitted)
     _step(readback, "w")
@@ -208,12 +238,35 @@ def test_readback_reads_a_later_turn_after_the_earlier_one(monkeypatch):
     assert [m.item_id for m in emitted] == ["a", "b"]
 
 
+def test_a_repeated_completion_is_announced_once(monkeypatch):
+    readback = _manual(monkeypatch)
+    emitted: list = []
+    reader = lambda turn, wanted, timeout: set(wanted)  # noqa: E731
+    _queue_all(readback, "w", [("t1", "a"), ("t1", "a")], reader, emitted)
+    _step(readback, "w")
+    _queue_all(readback, "w", [("t1", "a")], reader, emitted)
+    assert [m.item_id for m in emitted] == ["a"]
+
+
+def test_pending_messages_belong_to_the_worker_instance(monkeypatch):
+    readback = _manual(monkeypatch)
+    old, new = object(), object()
+    emitted_old: list = []
+    emitted_new: list = []
+    _queue_all(readback, old, [("t1", "a")], lambda turn, wanted, timeout: set(wanted),
+               emitted_old, alive=lambda: False)
+    _queue_all(readback, new, [("t1", "b")], lambda turn, wanted, timeout: set(wanted),
+               emitted_new)
+    _step(readback, old)
+    _step(readback, new)
+    assert emitted_old == [] and [m.item_id for m in emitted_new] == ["b"]
+
+
 def test_a_gone_worker_drops_pending_messages_quietly(monkeypatch, capsys):
-    readback = MessageReadback(clock=_Clock())
-    monkeypatch.setattr(readback, "_thread", object())
+    readback = _manual(monkeypatch)
     emitted: list = []
     alive = {"v": True}
-    readback.queue("w", "t1", "a", {}, reader=lambda turn: {"a"},
+    readback.queue("w", "t1", "a", {}, reader=lambda turn, wanted, timeout: wanted,
                    emit=emitted.extend, alive=lambda: alive["v"])
     alive["v"] = False
     readback.step(readback._workers["w"])
@@ -221,25 +274,14 @@ def test_a_gone_worker_drops_pending_messages_quietly(monkeypatch, capsys):
     assert capsys.readouterr().err == ""
 
 
-def test_forget_drops_pending_messages(monkeypatch):
-    readback = MessageReadback(clock=_Clock())
-    monkeypatch.setattr(readback, "_thread", object())
-    emitted: list = []
-    _queue_all(readback, "w", [("t1", "a")], lambda turn: {"a"}, emitted)
-    worker = readback._workers["w"]
-    readback.forget("w")
-    readback.step(worker)
-    assert emitted == []
-
-
 def test_readback_thread_announces_without_manual_steps():
     readback = MessageReadback()
     emitted: list = []
     calls = {"n": 0}
 
-    def reader(turn):
+    def reader(turn, wanted, timeout):
         calls["n"] += 1
-        return {"a"} if calls["n"] >= 3 else set()
+        return set(wanted) if calls["n"] >= 3 else set()
 
     readback.queue("w", "t1", "a", {}, reader=reader, emit=emitted.extend)
     deadline = time.monotonic() + 5
@@ -251,6 +293,8 @@ def test_readback_thread_announces_without_manual_steps():
 # ---- codexd end to end -----------------------------------------------------------
 
 class _Client:
+    """thread/items/list over ``visible`` plus 150 filler items, newest first."""
+
     def __init__(self, visible: set[str]):
         self.visible = visible
         self.requests: list[tuple[str, dict]] = []
@@ -258,8 +302,13 @@ class _Client:
     def request(self, method, params, timeout=None):
         self.requests.append((method, params))
         assert method == "thread/items/list"
-        return {"data": [{"turnId": params["turnId"], "item": {"id": item_id}}
-                         for item_id in sorted(self.visible)]}
+        # Newest first: 150 newer items push the message onto the second page.
+        items = [f"filler-{i}" for i in range(150)] + sorted(self.visible)
+        start = int(params.get("cursor") or 0)
+        page = items[start:start + params["limit"]]
+        more = start + params["limit"] < len(items)
+        return {"data": [{"turnId": params["turnId"], "item": {"id": i}} for i in page],
+                "nextCursor": str(start + params["limit"]) if more else None}
 
 
 def _completed_messages(owner):
@@ -290,6 +339,7 @@ def test_codexd_journals_message_completed_only_once_readable(original_codex):
         assert _completed_messages(owner) == []  # not readable yet: no event
         assert client.requests and client.requests[0][1] == {
             "threadId": tid, "turnId": turn, "sortDirection": "desc", "limit": 100}
+        client.requests.clear()
         client.visible.add("call_q1")
         deadline = time.monotonic() + 5
         while not _completed_messages(owner) and time.monotonic() < deadline:
@@ -303,6 +353,7 @@ def test_codexd_journals_message_completed_only_once_readable(original_codex):
         assert (event["turn_id"], event["item_id"], event["question_count"]) == (
             turn, "call_q1", 1)
         assert event["turn_ref"] and "text" not in event
+        assert any(params.get("cursor") for _m, params in client.requests)  # paged
     finally:
         daemon.message_readback.forget(worker.worker_id)
         worker.evidence.close()
@@ -392,9 +443,10 @@ def test_turn_deliver_builds_the_native_answer(monkeypatch):
               "question_reply": {"item_id": "call_q1", "turn_id": "t1",
                                  "answers": [{"index": 0, "answer": "eu-west-1"}]}}
     local_rpc._op_turn_deliver(params, 30)
-    assert seen["lookup"] == ("codex:abc", "call_q1", "t1")
     assert seen["literal_text"] is True and seen["mode"] == "auto"
-    assert qr.parse_reply(seen["text"])[0]["answer"] == "eu-west-1"
+    assert "lookup" not in seen  # built only if the delivery id is new
+    assert qr.parse_reply(seen["text"](30))[0]["answer"] == "eu-west-1"
+    assert seen["lookup"] == ("codex:abc", "call_q1", "t1")
     for bad in ({**params, "text": "also text"},
                 {**params, "question_reply": {**params["question_reply"], "x": 1}}):
         with pytest.raises(InvalidRequest):
@@ -425,3 +477,47 @@ def test_question_lookup_pages_back_and_refuses_unknown_ids(monkeypatch):
     assert calls == [("thread-1", None, None, "desc"), ("thread-1", "c1", None, "desc")]
     with pytest.raises(InvalidRequest, match="not in this worker's recent messages"):
         client.codex_question_item("codex:w", "call_missing")
+
+
+def test_answers_name_the_native_index_even_when_a_question_was_dropped():
+    asked = {**_ASKED, "questions": [{"title": ""}, {"title": "Budget?"}]}
+    [shown] = conv._codex_questions(asked["questions"])
+    assert shown["index"] == 1
+    text = qr.reply_text(asked, [{"index": shown["index"], "answer": "10k"}])
+    assert qr.parse_reply(text)[0]["question"] == "Budget?"
+    with pytest.raises(InvalidRequest):
+        qr.reply_text(asked, [{"index": 0, "answer": "10k"}])  # the dropped one
+
+
+def test_history_falls_back_like_the_report():
+    from ccx.ops.history import Message, Turn, _label_turn
+    question = Message(1, 1, "assistant", "question?", kind="async")
+    reply = Message(1, 2, "assistant", "phase-less reply", kind=None)
+    _label_turn(Turn(1, None, None, "completed", [question, reply]), "codex")
+    assert (question.final, reply.final) == (None, "final")
+    report = reports.report_from_turn(_turn(
+        _message("q", "question?", delivery="async"),
+        {"type": "agentMessage", "id": "r", "text": "phase-less reply"}))
+    assert report["text"] == "phase-less reply"
+
+
+def test_a_reissued_question_reply_reattaches_without_a_lookup(monkeypatch):
+    import ccx.ops.deliver as deliver_ops
+    from ccx.codex import delivery as records
+    from types import SimpleNamespace
+    built = []
+    store = SimpleNamespace(
+        resolve=lambda target: SimpleNamespace(worker="codex:w", engine="codex"),
+        revalidate=lambda: None, generation="g")
+    monkeypatch.setattr("ccx.store.root.require_ccx_active", lambda *a, **k: store)
+    monkeypatch.setattr(records, "read_receipt", lambda handle, token: {"state": "accepted"})
+    monkeypatch.setattr("ccx.codex.delivery_recovery.recover",
+                        lambda store, handle, token: {"state": "accepted"})
+    monkeypatch.setattr(deliver_ops, "terminal_delivery",
+                        lambda engine, row: {"status": "delivered", "delivery_id": "d1"})
+    monkeypatch.setattr(deliver_ops, "send_turn",
+                        lambda *a, **k: pytest.fail("a reissue must not send again"))
+    result = deliver_ops.deliver_turn(
+        "codex:w", lambda remaining: built.append(remaining) or "text",
+        delivery_id="d1", mode="auto", timeout=5)
+    assert result["delivery"]["status"] == "delivered" and built == []

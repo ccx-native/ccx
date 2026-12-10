@@ -259,14 +259,15 @@ def _codex_questions(value) -> list[dict] | None:
     """Codex's ``questions`` on an async message, validated and bounded.
 
     A question needs a non-empty title. Null options mean free text only and
-    become ``[]``; options that are not non-empty strings are dropped. None
-    when no question is usable.
+    become ``[]``; options that are not non-empty strings are dropped. Each
+    question keeps its native ``index``, which answers must name. None when
+    no question is usable.
     """
     if not isinstance(value, list):
         return None
     questions: list[dict] = []
     size = 0
-    for entry in value:
+    for index, entry in enumerate(value):
         if len(questions) >= _QUESTIONS_MAX:
             break
         if not isinstance(entry, dict):
@@ -280,7 +281,7 @@ def _codex_questions(value) -> list[dict] | None:
         kept = [option for option in options or []
                 if isinstance(option, str) and option.strip()
                 and len(option) <= _QUESTION_OPTION_MAX_CHARS][:_QUESTION_OPTIONS_MAX]
-        question = {"title": title, "options": kept}
+        question = {"index": index, "title": title, "options": kept}
         size += len(json.dumps(question, ensure_ascii=False).encode())
         if size > _QUESTIONS_MAX_BYTES:
             break

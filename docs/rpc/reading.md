@@ -21,15 +21,20 @@ For a forward read from the start, obtain `transcript_locator` from the
 Pass `next_cursor` back as `cursor` while `has_more` is true. `limit` defaults
 to 20. If `source_changed` is true, restart if you need a consistent copy.
 
-Codex messages carry a `phase`: `commentary` for progress while the turn
-works, `final_answer` for the answer. A message the agent sent mid-turn to
-get the person's attention also has `delivery: "async"`; a question adds
-`questions: [{title, options}]` (empty `options` means a free-text answer),
-and its `text` repeats the questions. Async messages are never the turn's
-answer, and a turn can have more than one `final_answer` (for example after a
-steer): take the answer from `worker.report` once the turn ends. A user
-message that answers a question has `questionReply: [{itemId, index,
-question, answer}]`. To answer, see [question replies](operations.md#question-replies).
+Codex uses `phase: "commentary"` for progress updates and
+`phase: "final_answer"` for answer text. Messages sent mid-turn to get your
+attention also carry `delivery: "async"`. Async questions include
+`questions` with an `index`, a `title` and `options` for each entry. Empty
+`options` means the answer is free text. The message's `text` also contains
+the questions.
+
+A turn can have several `final_answer` items, for example after a steer.
+Once the turn ends, use `worker.report` to get its answer. The report
+prefers a final answer and can fall back to async or phase-less text.
+
+An answer sent as a user message carries
+`questionReply: [{itemId, index, question, answer}]`. To send one, see
+[question replies](operations.md#question-replies).
 
 Both reads accept `max_tool_result_bytes` to bound tool output; defaults are
 16384 for conversation pages and 65536 for transcripts. Inspect `completeness`

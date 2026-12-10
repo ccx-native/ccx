@@ -304,8 +304,10 @@ def _label_turn(turn: Turn, engine: str | None) -> None:
     if not texts:
         return
     if engine == "codex" and any(m.kind for m in texts):
+        # The report's order: a real final answer, else the last phase-less
+        # or async text.
         finals = ([m for m in texts if m.kind == "final_answer"]
-                  or [m for m in texts if m.kind == "async"])
+                  or [m for m in texts if m.kind in (None, "async")])
         if finals:
             finals[-1].final = "final"
         return
