@@ -9,6 +9,8 @@ import json
 import os
 import tempfile
 import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from ccx.system.bounded import bound_value
@@ -498,8 +500,110 @@ def _plain_slash_command(text: str) -> tuple[str, str | None] | None:
     return name, (rest.strip() or None) if separator else None
 
 
+# Shared, ordered structural rows. Only materialize the prefix for a selected cut.
+_ClaudeLink = tuple[str, str] | tuple[str, str, str, str | None]
+
+
+@dataclass(frozen=True)
+class _ClaudeTurnStart:
+    sequence: int
+    offset: int | None
+    uuid: str | None
+    fingerprint: str
+    safe: bool
+    min_start: str | None
+    max_end: str | None
+    last_gap_time: str | None
+    latest_compact: tuple[int, int] | None
+    pending_cron: bool
+    prefix_max_ms: int | None
+    _links: tuple[tuple[int, _ClaudeLink], ...] = field(repr=False)
+    _link_count: int
+
+    @property
+    def prefix_keys(self) -> set[_ClaudeLink]:
+        return {key for _, key in self._links[:self._link_count] if key[0] != "wrapped"}
+
+
+def _link_group(key: _ClaudeLink) -> tuple:
+    # Boundaries and summaries share an identity, as do plain and wrapped commands.
+    return key[1:]
+
+
+class _ClaudeObservations:
+    def __init__(self, links: list[tuple[int, _ClaudeLink]]):
+        self.links = tuple(links)
+        self.last = {_link_group(key): i for i, key in links}
+        self.cursor = 0
+        self.group_end = -1
+        self.min_start = self.max_end = self.last_gap_time = None
+        self.latest_compact = None
+        self.pending_cron = False
+        self.max_ms = self.prefix_max_ms = None
+
+    def row(self, ts: int | None) -> None:
+        self.prefix_max_ms = self.max_ms
+        if ts is not None and (self.max_ms is None or ts > self.max_ms):
+            self.max_ms = ts
+
+    def item(self, turn: dict, item: dict) -> None:
+        # Match history.project, including hidden rows between a fire and its prompt.
+        if item["kind"] == "user-text":
+            self.pending_cron = False
+        elif item["kind"] == "other" and item["native"].get("subtype") == "scheduled_task_fire":
+            self.pending_cron = True
+        elif item["kind"] == "system-text" and item["nativeType"] == "compact_boundary":
+            self.latest_compact = (turn["sequence"], item["ordinal"])
+
+    def opened(self, sequence: int, index: int, evt: dict, previous: dict | None, awaiting: dict,
+               fingerprint: str | None) -> _ClaudeTurnStart:
+        # A group straddles the cut iff an earlier member has a peer at or after it.
+        while self.cursor < len(self.links) and self.links[self.cursor][0] < index:
+            key = self.links[self.cursor][1]
+            self.group_end = max(self.group_end, self.last[_link_group(key)])
+            self.cursor += 1
+        if previous is not None:
+            # history.header and idle_gaps treat epoch zero as an absent time.
+            start = previous["startedAt"]
+            end = previous["completedAt"]
+            if start == "1970-01-01T00:00:00Z":
+                start = None
+            if not end or end == "1970-01-01T00:00:00Z":
+                end = start
+            if start and (self.min_start is None or start < self.min_start):
+                self.min_start = start
+            if end and (self.max_end is None or end > self.max_end):
+                self.max_end = end
+            self.last_gap_time = end or self.last_gap_time
+
+        offset = evt.get("_ccx_start_offset")
+        uuid = evt.get("uuid")
+        # A list can open mid-row, after popping an ID or placing a previous item.
+        safe = (evt.get("type") == "user" and not evt.get("isMeta")
+                and not evt.get("isCompactSummary")
+                and isinstance((evt.get("message") or {}).get("content"), str)
+                and isinstance(uuid, str) and bool(uuid) and type(offset) is int and offset >= 0
+                and not awaiting and not self.pending_cron and index > self.group_end)
+        return _ClaudeTurnStart(
+            sequence=sequence, offset=offset, uuid=uuid,
+            fingerprint=fingerprint or _claude_fingerprint(evt),
+            safe=safe, min_start=self.min_start, max_end=self.max_end,
+            last_gap_time=self.last_gap_time, latest_compact=self.latest_compact,
+            pending_cron=self.pending_cron, prefix_max_ms=self.prefix_max_ms,
+            _links=self.links, _link_count=self.cursor,
+        )
+
+
+def _claude_fingerprint(evt: dict) -> str:
+    return hashlib.sha256(json.dumps(
+        safe_native(evt), sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        default=str,
+    ).encode("utf-8")).hexdigest()
+
+
 def _claude_structural_links(
     events: list[dict],
+    link_rows: list[tuple[int, _ClaudeLink]] | None = None,
 ) -> tuple[dict[int, str], set[int], set[int]]:
     """Resolve optional Claude-only enrichment by exact native identity.
 
@@ -520,6 +624,8 @@ def _claude_structural_links(
             boundary_id = evt.get("uuid")
             if isinstance(boundary_id, str) and boundary_id:
                 boundaries.setdefault(boundary_id, []).append(index)
+                if link_rows is not None:
+                    link_rows.append((index, ("boundary", boundary_id)))
             continue
 
         if evt.get("type") != "user" or evt.get("isMeta"):
@@ -535,6 +641,8 @@ def _claude_structural_links(
                 and content.strip()
             ):
                 summaries.setdefault(parent, []).append((index, content))
+                if link_rows is not None:
+                    link_rows.append((index, ("summary", parent)))
             continue
 
         if not isinstance(content, str):
@@ -544,12 +652,16 @@ def _claude_structural_links(
             continue
         wrapped = _command_from_text(content)
         if wrapped is not None:
+            if link_rows is not None:
+                link_rows.append((index, ("wrapped", prompt_id, *wrapped)))
             if wrapped in seen_plain_commands.get(prompt_id, set()):
                 duplicate_commands.add(index)
             continue
         plain = _plain_slash_command(content)
         if plain is not None:
             seen_plain_commands.setdefault(prompt_id, set()).add(plain)
+            if link_rows is not None:
+                link_rows.append((index, ("plain", prompt_id, *plain)))
 
     summary_by_boundary_index: dict[int, str] = {}
     consumed_summary_indexes: set[int] = set()
@@ -679,6 +791,7 @@ def _normalize_claude_events(
     max_tool_result_bytes: int | None,
     *,
     fingerprints: bool = True,
+    on_turn: Callable[[_ClaudeTurnStart], None] | None = None,
 ) -> tuple[list[dict], str | None, list[dict]]:
     """Normalize Claude events once for full documents and bounded pages.
 
@@ -692,15 +805,21 @@ def _normalize_claude_events(
     running: dict | None = None  # current, until Claude records the turn's end
     awaiting: dict[str, dict] = {}
     usage_record_by_message: dict[str, dict] = {}
+    link_rows = [] if on_turn is not None else None
     (
         compact_summary_by_boundary_index,
         consumed_compact_summary_indexes,
         duplicate_local_command_indexes,
-    ) = _claude_structural_links(events)
+    ) = _claude_structural_links(events, link_rows)
+    observations = _ClaudeObservations(link_rows) if link_rows is not None else None
 
     def open_turn() -> dict:
         nonlocal current, running
-        current = running = _turn(len(turns) + 1)
+        sequence = len(turns) + 1
+        if observations is not None:
+            on_turn(observations.opened(sequence, event_index, evt, current, awaiting,
+                                        record["_ccx_fingerprint"]))
+        current = running = _turn(sequence)
         turns.append(current)
         return current
 
@@ -715,6 +834,8 @@ def _normalize_claude_events(
     for event_index, evt in enumerate(events):
         etype = evt.get("type")
         ts = _parse_event_ts_ms(evt)
+        if observations is not None:
+            observations.row(ts)
         message = evt.get("message") or {}
         page_bearing = (
             _claude_page_bearing(evt)
@@ -732,15 +853,7 @@ def _normalize_claude_events(
             "_ccx_end_offset": evt.get("_ccx_end_offset"),
             "_ccx_page_bearing": page_bearing,
             "_ccx_type": etype,
-            "_ccx_fingerprint": hashlib.sha256(
-                json.dumps(
-                    safe_native(evt),
-                    sort_keys=True,
-                    separators=(",", ":"),
-                    ensure_ascii=False,
-                    default=str,
-                ).encode("utf-8")
-            ).hexdigest() if fingerprints else None,
+            "_ccx_fingerprint": _claude_fingerprint(evt) if fingerprints else None,
         }
         source_records.append(record)
 
@@ -749,6 +862,8 @@ def _normalize_claude_events(
                 item["startedAtMs"] = ts
                 item["timingSource"] = "claude-transcript"
             placed = _place(target, bucket, item)
+            if observations is not None:
+                observations.item(target, placed)
             if page_bearing:
                 record["items"].append(placed)
             return placed
