@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from dataclasses import asdict, dataclass, fields, replace
 
 from ccx.claude.transcript import _complete_line_end, open_original_claude_source
@@ -14,7 +15,7 @@ from ccx.ops.conversation_paging import _source_transition_is_append_only
 from ccx.store.store import HISTORY_CHECKPOINT
 from ccx.store.worker_state import normalize_native_state
 
-_VERSION = 1
+_VERSION = 2
 _ADVANCE_BYTES = 64 * 1024 * 1024
 _ADVANCE_TURNS = 200
 
@@ -41,7 +42,7 @@ class _Checkpoint:
     fingerprint: str
     prefix: hist.HistoryPrefix
     prefix_max_ms: int | None
-    keys: frozenset[conv._ClaudeLink]
+    keys: frozenset[str]
 
     def accepts(self, opts: hist.Options) -> bool:
         # Missing timestamps fall back to the turn span, or zero. A message
@@ -71,18 +72,16 @@ class _Checkpoint:
                 or first.fingerprint != self.fingerprint):
             return False
         # The structural prepass sees even suppressed rows and rows after the last opener.
-        groups = {conv._link_group(key) for key in self.keys}
-        return not any(conv._link_group(key) in groups for _, key in first._links)
+        return not any(_group_hash(key) in self.keys for _, key in first._links)
+
+
+def _group_hash(key: conv._ClaudeLink) -> str:
+    # Paired rows have different kinds but must share a digest across the cut.
+    return _checksum(conv._link_group(key))
 
 
 def _valid_key(key):
-    if not isinstance(key, list) or not key:
-        return False
-    if key[0] in ("boundary", "summary"):
-        return len(key) == 2 and isinstance(key[1], str) and bool(key[1])
-    return (key[0] == "plain" and len(key) == 4
-            and all(isinstance(s, str) and s for s in key[1:3])
-            and (key[3] is None or isinstance(key[3], str)))
+    return isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key) is not None
 
 
 def _load(store, scope, source):
@@ -122,7 +121,7 @@ def _load(store, scope, source):
                 or not isinstance(keys, list) or not all(map(_valid_key, keys))):
             return None
         return _Checkpoint(offset, data["uuid"], data["fingerprint"], prefix, high,
-                           frozenset(map(tuple, keys)))
+                           frozenset(keys))
     except (OSError, KeyError, TypeError, ValueError, RecursionError, OverflowError):
         return None
 
@@ -154,13 +153,13 @@ def _advance(store, scope, source, starts, previous, replayed):
         last_gap_time=hist._epoch_iso(cut.last_gap_time) or prefix.last_gap_time,
         latest_compact=compact,
     )
-    keys = cut.prefix_keys
+    keys = {_group_hash(key) for key in cut.prefix_keys}
     if replayed:
         keys.update(replayed.keys)
     data = dict(scope=scope, version=_VERSION, source=source, offset=cut.offset, uuid=cut.uuid,
                 fingerprint=cut.fingerprint, prefix=asdict(header), pending_cron=cut.pending_cron,
                 prefix_max_ms=max((t for t in times if t is not None), default=None),
-                keys=sorted(keys, key=repr))
+                keys=sorted(keys))
     store.write_history_checkpoint(scope["worker"], {"data": data, "sha256": _checksum(data)})
 
 

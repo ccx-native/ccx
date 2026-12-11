@@ -127,6 +127,21 @@ def test_only_history_cli_uses_checkpoint(source, monkeypatch, capsys, tmp_path)
     assert client.conversation_page(A)["records"]
 
 
+def test_sidecar_hashes_private_link_groups(source):
+    _, path, sidecar, check = source
+    boundary = "11111111-2222-4333-8444-555555555555"
+    _append(path, _user("cmd", "/private-command private-argument", 1, promptId="private-prompt"),
+            _boundary(boundary), _summary("child", boundary), *_rows())
+    assert check() == [0]
+    data = _data(sidecar)
+    assert data["version"] == 2
+    assert len(data["keys"]) == 2
+    raw = sidecar.read_text()
+    for value in ("private-command", "private-argument", "private-prompt", boundary):
+        assert value not in raw
+    assert check() == [data["offset"]]
+
+
 def test_advance_after_200_turns_merges_prefix(source):
     _, path, sidecar, check = source
     _append(path, _user("cmd", "/test one", 1, promptId="p"), _boundary("first"),
@@ -144,9 +159,9 @@ def test_advance_after_200_turns_merges_prefix(source):
     assert new["prefix"]["count"] == 180
     assert new["prefix"]["latest_compact"] == [40, 1]
     assert new["prefix_max_ms"] == saved["prefix_max_ms"]
-    assert {tuple(k) for k in new["keys"]} == {
-        ("plain", "p", "/test", "one"), ("boundary", "first"),
-        ("boundary", "second"), ("summary", "second")}
+    assert set(new["keys"]) == {
+        cache._checksum(("p", "/test", "one")), cache._checksum(("first",)),
+        cache._checksum(("second",))}
     assert check() == [new["offset"]]
     _append(path, _wrapped("crossing"))
     assert check() == [new["offset"], 0]
@@ -237,7 +252,7 @@ def test_corrupt_or_unverifiable_sidecar(source, damage):
         sidecar.write_bytes(b"broken")
     else:
         if damage == "version":
-            data["version"] += 1
+            data["version"] = 1
         elif damage == "scope":
             data["scope"]["session_id"] = B
         elif damage == "offset":
