@@ -316,8 +316,9 @@ def test_peek_help_has_one_target_description_and_positional_batch_usage():
     assert "target [target ...]" in help_text
     assert len([line for line in help_text.splitlines()
                 if line.startswith("  target ")]) == 1
-    assert "More workers (only with --status)" not in help_text
-    assert "only with --status" in help_text
+    flat = " ".join(help_text.split())  # argparse wraps help lines
+    assert "More workers (only with --status)" not in flat
+    assert "only with --status" in flat
     parsed = parser.parse_args(["peek", A, B, "--status"])
     assert parsed.target == A and parsed.extra_shorts == [B]
 
