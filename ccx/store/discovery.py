@@ -24,7 +24,7 @@ def _query(value: str) -> tuple[str | None, str, bool]:
     if ":" in value:
         engine, sep, uuid_text = value.partition(":")
         if sep != ":" or engine not in ENGINES or ":" in uuid_text:
-            raise InvalidRequest("worker query must be bare or claude:/codex: qualified")
+            raise InvalidRequest("worker query must be bare or claude:/codex:/agy: qualified")
     else:
         engine, uuid_text = None, value
     if len(uuid_text) == 36:

@@ -429,7 +429,7 @@ def _add_session_parsers(sub) -> None:
             'ccx new --engine claude "Review the diff" --notify-parent  # Codex parent',
         ),
     )
-    pd.add_argument("--engine", required=True, choices=("claude", "codex"),
+    pd.add_argument("--engine", required=True, choices=("claude", "codex", "agy"),
                     help="Required: which engine runs the worker.")
     pd.add_argument("prompt", nargs="?", help="First prompt (omit to create an idle worker).")
     pd.add_argument("--stdin", action="store_true", help="Read the first prompt from stdin.")
@@ -956,7 +956,7 @@ def _add_inventory_parsers(sub) -> None:
         ),
     )
     _add_json_flag(pl)
-    pl.add_argument("--engine", choices=("claude", "codex"), default=None,
+    pl.add_argument("--engine", choices=("claude", "codex", "agy"), default=None,
                     help="Only workers of this engine.")
     pl.add_argument("--cwd", default=None,
                     help="Only workers whose cwd is exactly this directory.")
@@ -1244,7 +1244,7 @@ def _add_observability_parsers(sub) -> None:
             "is shown, marked stale."
         ),
     )
-    pm.add_argument("--engine", choices=("claude", "codex"),
+    pm.add_argument("--engine", choices=("claude", "codex", "agy"),
                     help="Only this engine (default: both).")
     pm.add_argument("--json", action="store_true", help="Print the lists as JSON.")
     pm.add_argument("--refresh", action="store_true",

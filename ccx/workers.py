@@ -757,7 +757,7 @@ class WorkerClient:
              state: str | None = None, parent: str | None = None,
              limit: int | None = None) -> dict:
         """Recorded owned workers, optionally exact direct children of a full UUID."""
-        if engine is not None and engine not in _ENGINES:
+        if engine is not None and engine not in (*_ENGINES, "agy"):
             raise InvalidRequest(f"unknown engine: {engine!r}")
         if cwd is not None and not isinstance(cwd,str):
             raise InvalidRequest("cwd filter must be a path string")
@@ -828,6 +828,24 @@ class WorkerClient:
                 continue
             seen.add(owner.worker)
             rec = self._uuid_store.record(owner.worker)
+            if owner.engine == "agy":
+                from ccx.agy.client import context_view
+                view = context_view(rec)
+                rows.append({
+                    "worker": owner.worker, "worker_id": owner.worker_id,
+                    "engine": owner.engine, "short": owner.short,
+                    "observed_model": rec.get("resolvedModel"),
+                    "context": {
+                        "state": ("not_started" if rec.get("lastTurnAt") is None
+                                  else "known" if view["tokens_used"] is not None
+                                  else "unavailable"),
+                        **{key: view[key] for key in (
+                            "tokens_used", "window_size", "percent_used",
+                            "as_of_turn_ref", "as_of_ms", "reason")},
+                    },
+                    "error": None,
+                })
+                continue
             if owner.engine == "claude":
                 observation = read_claude_observation(self._uuid_store, owner, rec)
                 block = observation.get("context") if observation else None
@@ -2157,6 +2175,150 @@ for _controller_method in (
         _controller_method,
         _controller_observed(_controller_method, getattr(WorkerClient, _controller_method)),
     )
+
+
+# --- agy workers -------------------------------------------------------------
+#
+# Every public WorkerClient method passes through one router. An agy target
+# goes to ccx.agy.client.AgyClient or is refused with the one agy refusal; it
+# never reaches a Claude or Codex code path.
+
+def _agy_models_catalog(refresh: bool) -> dict:
+    from ccx.agy.client import AgyClient
+    from datetime import datetime, timezone
+    entries = AgyClient.models(refresh=refresh)
+    return {
+        "engine": "agy", "engineVersion": None, "source": "agy models",
+        "fetchedAt": datetime.now(timezone.utc).isoformat(), "note": None,
+        "models": [{
+            "id": entry["id"], "resolved": None, "displayName": entry["name"],
+            "description": None, "alias": False, "default": False,
+            "efforts": entry["efforts"], "defaultEffort": None, "features": {},
+        } for entry in entries],
+    }
+
+
+def _refuse_agy_options(operation: str, worker, **options) -> None:
+    from ccx.agy.client import unsupported
+    for name, value in options.items():
+        if value not in (None, False):
+            raise unsupported(f"{operation} {name}", worker)
+
+
+def _agy_call(self, name: str, args: tuple, kwargs: dict):
+    """Run ``name`` for an agy target, or refuse it."""
+    from ccx.agy.client import AgyClient, unsupported
+    import inspect
+    from sys import modules
+    controller = modules.get("ccx.controllers.controller")
+    runtime = getattr(controller, "_active_runtime", None)
+    if runtime is not None and runtime.get() is not None:
+        raise unsupported("controller use", None)
+    bound = inspect.signature(getattr(WorkerClient, name)).bind(self, *args, **kwargs)
+    bound.apply_defaults()
+    params = dict(bound.arguments)
+    params.pop("self", None)
+    agy = AgyClient(self._uuid_store)
+    worker = params.get("worker")
+    if name == "create":
+        _refuse_agy_options("create", None, caps=params.get("caps"),
+                            variables=params.get("variables"),
+                            variables_from=params.get("variables_from"))
+        if params.get("permissions") not in (None, "full"):
+            raise unsupported("restricted permissions", None)
+        return agy.create(cwd=params["cwd"], name=params.get("name"),
+                          model=params.get("model"), effort=params.get("effort"),
+                          prompt=params.get("prompt"), worker_id=params.get("worker_id"),
+                          wait=params.get("wait", False), timeout=params.get("timeout"))
+    if name == "send":
+        _refuse_agy_options("send", worker, caps=params.get("caps"),
+                            variables=params.get("variables"),
+                            variables_from=params.get("variables_from"))
+        return agy.send(worker, params["text"], wait=params.get("wait", True),
+                        timeout=params.get("timeout"), delivery_id=params.get("delivery_id"))
+    if name == "wait":
+        _refuse_agy_options("wait", worker, next_turn=params.get("next_turn"),
+                            after_turn=params.get("after_turn"),
+                            known_input=params.get("known_input"))
+        return agy.wait(worker, timeout=params.get("timeout"))
+    if name == "report":
+        return agy.report(worker, max_chars=params.get("max_chars"),
+                          turn_ref=params.get("turn_ref"))
+    if name == "status":
+        return agy.status(worker)
+    if name == "context":
+        return agy.context(worker)
+    if name == "stop":
+        return agy.stop(worker)
+    if name == "kill":
+        timeout = params.get("timeout")
+        return agy.kill(worker, **({"timeout": timeout} if timeout else {}))
+    if name == "resume":
+        return agy.resume(worker)
+    if name == "set_model":
+        return agy.set_model(worker, params.get("model"))
+    if name == "set_effort":
+        return agy.set_effort(worker, params.get("effort"))
+    if name == "models":
+        return [_agy_models_catalog(bool(params.get("refresh")))]
+    if name == "capabilities":
+        return {"engine": "agy", "steer_current_turn": False, "auto_delivery": False,
+                "wait_next_turn": False, "wait_after_turn": False,
+                "wait_known_input": False, "answer_question": False,
+                "respond_elicitation": False}
+    raise unsupported(name.replace("_", " "), worker if isinstance(worker, str) else None)
+
+
+# Methods whose agy handling is the engine-neutral code itself.
+_AGY_NEUTRAL = frozenset({"list", "set_name", "summaries", "recap"})
+# Methods whose ``engine`` argument (not a worker) selects agy.
+_AGY_BY_ENGINE = frozenset({"create", "models", "usage", "capabilities"})
+
+
+def _agy_target(self, name: str, args: tuple, kwargs: dict) -> bool:
+    import inspect
+    try:
+        bound = inspect.signature(getattr(WorkerClient, name)).bind(self, *args, **kwargs)
+    except TypeError:
+        return False  # the original raises its own usage error
+    params = bound.arguments
+    if name in _AGY_BY_ENGINE:
+        engine = params.get("engine")
+        if isinstance(engine, dict):
+            engine = engine.get("worker")
+        if engine == "agy":
+            return True
+        if name != "capabilities" or not isinstance(engine, str) or engine in _ENGINES:
+            return False
+        target = engine
+    else:
+        target = params.get("worker")
+    if isinstance(target, dict):
+        target = target.get("worker")
+    if not isinstance(target, str):
+        return False
+    if target.startswith("agy:"):
+        return True
+    try:
+        return self._uuid_store.resolve(target).engine == "agy"
+    except Exception:
+        return False  # the original reports unknown or invalid targets
+
+
+def _agy_routed(name: str, function):
+    @wraps(function)
+    def routed(self, *args, **kwargs):
+        if _agy_target(self, name, args, kwargs):
+            return _agy_call(self, name, args, kwargs)
+        return function(self, *args, **kwargs)
+    return routed
+
+
+for _name, _member in list(vars(WorkerClient).items()):
+    if (_name.startswith("_") or _name in _AGY_NEUTRAL
+            or not callable(_member) or isinstance(_member, (staticmethod, classmethod))):
+        continue
+    setattr(WorkerClient, _name, _agy_routed(_name, _member))
 
 
 __all__ = ["WorkerClient", "evaluate_quota"]

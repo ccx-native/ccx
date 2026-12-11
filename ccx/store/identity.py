@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 IDENTITY_SCHEMA_VERSION = 2
 MANIFEST_SCHEMA_VERSION = 1
-ENGINES = frozenset({"claude", "codex"})
+ENGINES = frozenset({"claude", "codex", "agy"})
 OWNER_STATES = frozenset({"worker", "indeterminate-reserved", "quarantined"})
 
 

@@ -266,7 +266,7 @@ def spawned_by_from_env() -> dict | None:
     """Return attested full-UUID worker origin, or untrusted native metadata."""
     from ccx.constants import SELF_ENGINE_ENV, SELF_WORKER_ID_ENV
     from ccx.errors import SessionUnavailable
-    from ccx.store.identity import InvalidTarget, canonical_worker_id
+    from ccx.store.identity import ENGINES, InvalidTarget, canonical_worker_id
     old = os.environ.get(SELF_SHORT_ENV, "").strip()
     if old:
         raise SessionUnavailable(
@@ -275,7 +275,7 @@ def spawned_by_from_env() -> dict | None:
     full = os.environ.get(SELF_WORKER_ID_ENV, "").strip()
     engine = os.environ.get(SELF_ENGINE_ENV, "").strip()
     if full or engine:
-        if engine not in ("claude", "codex"):
+        if engine not in ENGINES:
             raise SessionUnavailable("CCX_SELF_ENGINE must be explicit")
         try:
             wid = canonical_worker_id(full)

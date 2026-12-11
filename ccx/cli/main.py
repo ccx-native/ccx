@@ -79,6 +79,12 @@ def _native_handler(args, store):
         sys.stderr.write(f"ccx {args.cmd}: {message}; no native effect submitted\n")
         raise SystemExit(EXIT_ERROR)
 
+    # agy workers have their own handlers; nothing below may see an agy target.
+    from ccx.cli import agy as agy_commands
+    routed = agy_commands.handler(args, store)
+    if routed is not None:
+        return routed
+
     if args.cmd == "usage":
         if args.engine == "claude":
             if args.tokens:

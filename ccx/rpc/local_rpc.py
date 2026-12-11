@@ -1480,6 +1480,27 @@ def _full_uuid_pure_reply(request: Any) -> dict[str, Any] | None:
         return _error(request_id, "invalid_request", str(error))
 
 
+def _refuse_agy_targets(store, params: dict) -> None:
+    """The local protocol does not serve agy workers: refuse their handles."""
+    from ccx.agy.client import unsupported
+    values = []
+    for key in ("target", "targets", "worker", "workers", "handles", "parent", "source"):
+        value = params.get(key)
+        if isinstance(value, str):
+            values.append(value)
+        elif isinstance(value, list):
+            values.extend(item for item in value if isinstance(item, str))
+    for value in values:
+        if value.startswith("agy:"):
+            raise unsupported("the local protocol", value)
+        try:
+            engine = store.resolve(value).engine
+        except Exception:
+            continue  # the operation reports bad targets itself
+        if engine == "agy":
+            raise unsupported("the local protocol", value)
+
+
 def dispatch_full_uuid(request: Any, store, *, deadline: float | None = None) -> dict[str, Any]:
     """Exact-owned Local protocol native receipt subset with truthful capabilities.
 
@@ -1513,6 +1534,7 @@ def dispatch_full_uuid(request: Any, store, *, deadline: float | None = None) ->
         request_id = request["request_id"]
         op = request["op"]
         params = _params(request)
+        _refuse_agy_targets(store, params)
         if op == "worker.create":
             from ccx.ops.create import create_worker
             from ccx.store.identity import InvalidTarget, canonical_worker_id

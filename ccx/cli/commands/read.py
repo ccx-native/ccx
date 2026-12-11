@@ -176,6 +176,9 @@ def _status_context_for_record(worker: str, rec: dict) -> dict:
     from ccx.store.root import require_ccx_active
 
     engine = worker.split(":", 1)[0]
+    if engine == "agy":
+        from ccx.agy.client import context_view
+        return context_view(rec)
     if engine == "claude":
         store = require_ccx_active(constants.CCX_ROOT)
         owner = store.resolve(worker)

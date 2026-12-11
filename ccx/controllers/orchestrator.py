@@ -78,6 +78,8 @@ class CallerContext:
 
     def parent_notify_unavailable(self) -> str | None:
         """The single capability rule for wait policy and notification arms."""
+        if self.kind == "agy":
+            return "parent notification is not supported for agy workers"
         if (self.kind != "codex" or not self.native_id
                 or (not self.worker_id if self.managed else self.worker_id is not None)):
             return ("parent notification needs a managed Codex caller or its own "
@@ -154,6 +156,9 @@ def current_caller() -> CallerContext:
         return CallerContext("unknown")
     if origin.get("kind") == "ccx-worker":
         wid, engine = origin["workerId"], origin["engine"]
+        if engine == "agy":
+            # agy workers have no native parent address; notifications refuse.
+            return CallerContext("agy", worker_id=wid, managed=True)
         try:
             rec = require_ccx_active(CCX_ROOT).record(f"{engine}:{wid}")
         except (GenerationError, OSError) as exc:

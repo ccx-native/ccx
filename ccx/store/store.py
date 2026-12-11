@@ -518,7 +518,7 @@ class GenerationStore:
                     "turns": stats.get("turns"),
                     **({"input_tokens": stats.get("inputTokens"),
                         "output_tokens": stats.get("outputTokens")}
-                       if proven_owner.engine == "codex" else {}),
+                       if proven_owner.engine in ("codex", "agy") else {}),
                     "requested_model": args.get("model"),
                     "requested_effort": args.get("effort"),
                     "loaded": recorded_host_loaded(proven_owner.engine, lc),
@@ -1817,7 +1817,7 @@ class GenerationStore:
                 "compactCount", "evidence", "tokenUsage", "historyKnownEmpty",
                 "nativeArchive", "resolvedModel", "parentNotifyFences",
                 "lastTurnError", "pendingSend", "lastConversation", "nativeTurnStart",
-                "quotaStop",
+                "quotaStop", "agySession",
             )):
             return parts
         if (len(parts) == 2 and parts[0] in (
@@ -1962,7 +1962,7 @@ class GenerationStore:
         if owner.engine != engine:
             raise EngineMismatch("target worker belongs to a different engine")
         new_name = sanitize_name(name) or (
-            ("ccx-" if engine == "claude" else "codex-") + owner.short
+            {"claude": "ccx-", "codex": "codex-", "agy": "agy-"}[engine] + owner.short
         )
         return self.mutate_record(owner.worker, patches={"name": new_name})
 
