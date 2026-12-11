@@ -671,6 +671,11 @@ class TurnRun:
                     status = self.deliveries[delivery_id].get("status")
                     return {"ok": True, "accepted": status not in ("not-delivered", "error"),
                             "duplicate": True, "status": status, "turnId": self.turn_id}
+                if self.kind == "compact":
+                    # agy would merge it into the compact, whose reply no
+                    # reader shows: refuse it, nothing reserved or written.
+                    return {"ok": True, "accepted": False, "reason": "the worker is compacting",
+                            "turnId": self.turn_id}
                 # Starting up: hold the steer until the turn's prompt is out.
                 while not (self.first_registered or self.closing or self.settling
                            or self.cancel_requested or self.agent_closed):

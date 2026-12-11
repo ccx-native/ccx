@@ -446,6 +446,16 @@ def _duplicate(doc: dict) -> dict:
             "turn_ref": turn_ref(doc.get("turnId"))}
 
 
+def _delivery_unknown(owner, delivery_id: str, state: str) -> DeliveryRejected:
+    return DeliveryRejected(
+        f"delivery {delivery_id} may have reached agy before its turn was "
+        "lost; it is not sent twice. Check the worker, then send with a "
+        "new delivery id",
+        short=owner.short, reason="delivery_unknown", state=state,
+        refusal="delivery_unknown", delivery_id=delivery_id,
+        delivery_status="unknown")
+
+
 def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
                kind: str = "prompt", caps: dict | None = None,
                cap_group: str | None = None,
@@ -460,7 +470,7 @@ def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
 
     A worker waiting on a question takes any prompt as its answer and the
     question is cleared; ``answers_request_id`` (from ``answer``) must name
-    that question.
+    that question. A compact is refused there: it would answer the question.
     """
     if not isinstance(text, str) or not text.strip():
         raise InvalidRequest("prompt text is required")
@@ -487,6 +497,10 @@ def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
                     same_text(existing).get("turnId") == active
                     or existing.get("status") not in ("queued", "not-delivered", "sent", "unknown")):
                 return _duplicate(existing)  # the running turn's, or long settled
+            if existing is not None and existing.get("status") in ("sent", "unknown"):
+                # It may have reached agy in a lost turn: "rejected" must
+                # always mean nothing of this id reached agy.
+                raise _delivery_unknown(owner, delivery_id, "busy")
             raise DeliveryRejected(
                 f"agy worker {owner.short} is busy; steer it, or wait and send again",
                 short=owner.short, reason="busy", state="busy", refusal="busy",
@@ -501,16 +515,16 @@ def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
         if existing is not None:
             status = same_text(existing).get("status")
             if status in ("sent", "unknown"):
-                raise DeliveryRejected(
-                    f"delivery {delivery_id} may have reached agy before its turn was "
-                    "lost; it is not sent twice. Check the worker, then send with a "
-                    "new delivery id",
-                    short=owner.short, reason="delivery_unknown", state="idle",
-                    refusal="delivery_unknown", delivery_id=delivery_id,
-                    delivery_status="unknown")
+                raise _delivery_unknown(owner, delivery_id, "idle")
             if status not in ("queued", "not-delivered"):
                 return _duplicate(existing)
         previous_state = lifecycle.get("state")
+        if kind == "compact" and previous_state == "waiting":
+            # Any prompt to a waiting worker is taken as the answer.
+            raise DeliveryRejected(
+                f"agy worker {owner.short} is waiting on a question; answer the "
+                "question first", short=owner.short, reason="waiting", state="waiting",
+                refusal="waiting", delivery_id=delivery_id, delivery_status="rejected")
         question = record.get("pendingQuestion") if previous_state == "waiting" else None
         question = question if isinstance(question, dict) else None
         if answers_request_id is not None and (

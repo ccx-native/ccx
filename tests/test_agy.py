@@ -693,6 +693,52 @@ def test_a_compact_is_not_a_conversation_turn(agy):
     assert agy.client.report(worker)["text"] == "echo: after"
 
 
+def test_a_steer_is_refused_while_the_turn_is_a_compact(agy, monkeypatch):
+    from ccx.workers import WorkerClient
+    worker = _new(agy, "hello", wait=True, timeout=30)["worker"]
+    owner = agy.store.resolve(worker)
+    reply = agy.store.record(owner.worker)["lastReport"]
+    monkeypatch.setenv("FAKE_AGY_SLOW_INIT", "3")
+    WorkerClient().compact(worker, wait=False, operation_id="op-slow")
+    assert _wait_until(lambda: agy.client.status(worker)["native_state"] == "busy")
+    with pytest.raises(DeliveryRejected) as refused:
+        agy.client.steer(worker, "while compacting", delivery_id="d-steer")
+    assert "compacting" in str(refused.value) and refused.value.refusal == "not-busy"
+    assert aw.read_delivery(agy.store, owner, "d-steer") is None
+    agy.client.wait(worker, timeout=30)
+    record = agy.store.record(owner.worker)
+    assert record["lastTurn"]["kind"] == "compact" and record["lastTurn"]["status"] == "completed"
+    assert record["lastReport"] == reply
+
+
+def test_a_compact_is_refused_while_a_question_waits(agy):
+    worker = _new(agy, "question", wait=True, timeout=30)["worker"]
+    pending = agy.client.status(worker)["pending_input"]
+    with pytest.raises(DeliveryRejected) as refused:
+        agy.client.compact(worker, operation_id="op-q")
+    assert refused.value.refusal == "waiting" and refused.value.delivery_status == "rejected"
+    assert "answer the question first" in str(refused.value)
+    assert agy.client.status(worker)["pending_input"] == pending
+    owner = agy.store.resolve(worker)
+    assert aw.read_delivery(agy.store, owner, "op-q") is None
+    answered = agy.client.answer(worker, "red", wait=True, timeout=30)
+    assert "Answer: red" in answered["reply"]
+
+
+def test_a_lost_delivery_id_resent_while_busy_is_unknown_not_rejected(agy):
+    worker = _new(agy, "hello", wait=True, timeout=30)["worker"]
+    with pytest.raises(TurnIncomplete):
+        agy.client.send(worker, "crash", delivery_id="d-lost", timeout=20)
+    agy.client.send(worker, "sleep:30", wait=False)
+    assert _wait_until(_tool_running(agy, worker))
+    with pytest.raises(DeliveryRejected) as refused:
+        agy.client.send(worker, "crash", delivery_id="d-lost")
+    assert refused.value.refusal == "delivery_unknown"
+    assert refused.value.delivery_status == "unknown"
+    agy.client.stop(worker)
+    agy.client.wait(worker, timeout=20)
+
+
 def test_usage_reads_agy_groups(agy, monkeypatch):
     from ccx.workers import WorkerClient
     monkeypatch.setenv("FAKE_AGY_USAGE", str(_usage(agy, weekly=0.75, **{"5h": 0.5})))
