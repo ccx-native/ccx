@@ -106,9 +106,9 @@ writes outside its root.
 `ccx history` on a Claude worker keeps a small checkpoint,
 `history-checkpoint.json`, in the worker's folder: the byte offset where a turn
 starts near the end of the transcript, that turn's number, and what the turns
-before it need for exact numbering (compaction and slash-command ids, including
-command arguments). History then reads only from that offset, so recent turns
-cost the same on a long transcript as on a short one. The checkpoint is a
+before it need for exact numbering (hashes of their compaction and
+slash-command ids, never the text). History then reads only from that
+offset, so recent turns cost the same on a long transcript as on a short one. The checkpoint is a
 cache: it moves forward after 64 MB or 200 more turns, is written without
 fsync, and any doubt about it (a replaced or shorter transcript, a changed
 row, a compaction or command linking back before it) means a full read. It
