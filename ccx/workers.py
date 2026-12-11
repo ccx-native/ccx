@@ -772,6 +772,12 @@ class WorkerClient:
             )
         except GenerationError as exc:
             raise SessionUnavailable(f"full-UUID list unavailable: {exc}") from exc
+        for row in rows:
+            if row.get("engine") == "agy" and row.get("native_state") == "busy" \
+                    and row.get("state") == "idle":
+                # Its turn process is gone: settle it so raw records agree.
+                from ccx.agy.worker import reap_quietly
+                reap_quietly(self._uuid_store, row["worker"])
         return {"workers": rows, "errors": {}}
 
 
@@ -827,6 +833,9 @@ class WorkerClient:
             if owner.worker in seen:
                 continue
             seen.add(owner.worker)
+            if owner.engine == "agy":
+                from ccx.agy.worker import reap_quietly
+                reap_quietly(self._uuid_store, owner)
             rec = self._uuid_store.record(owner.worker)
             if owner.engine == "agy":
                 from ccx.agy.client import context_view

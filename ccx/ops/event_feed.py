@@ -565,7 +565,7 @@ def decode_cursor(value: str, *, engine: str, short: str) -> dict[str, Any]:
 
 
 def _same_position(engine: str, obj: dict, cursor: dict) -> bool:
-    if engine in ("claude", "agy"):
+    if engine == "claude":
         return _claude_position(obj) == (cursor.get("p"), cursor.get("q"))
     return _codex_position(obj) == cursor.get("q")
 
@@ -639,7 +639,9 @@ def _after(
 # ---- reading -----------------------------------------------------------------
 
 def _project(engine: str, line: _Line) -> dict[str, Any] | None:
-    return project_line(engine, line.obj)
+    if engine == "claude":
+        return _claude_project(line.obj)
+    return _codex_project(line.obj)
 
 
 def _envelope(

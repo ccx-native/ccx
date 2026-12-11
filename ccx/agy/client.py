@@ -400,6 +400,7 @@ class AgyClient:
 
     def status(self, worker) -> dict:
         owner = self._owner(worker)
+        aw.reap_quietly(self._store, owner)
         seen = aw.observe(self._store, owner)
         rec = seen["record"]
         lc = rec.get("lifecycle") if isinstance(rec.get("lifecycle"), dict) else {}

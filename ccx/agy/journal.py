@@ -28,10 +28,13 @@ EVENTS = "events.ndjson"
 CONVERSATION = "conversation.jsonl"
 TAIL_PROBE_BYTES = 64 * 1024
 PAGE_SCAN_BYTES = 4 * 1024 * 1024  # most bytes one conversation page reads
-# Stored text and tool output are cut to these, so every conversation line
-# fits well inside one page's scan.
-STORED_TEXT_BYTES = 1024 * 1024
+# Tool output is stored cut to this; any conversation line still over
+# STORED_LINE_BYTES has its fields cut (with truncation markers), so every
+# line fits well inside one page's scan. Prompts stay whole in their
+# delivery files.
 STORED_RESULT_BYTES = 256 * 1024
+STORED_LINE_BYTES = 1024 * 1024
+TRUNCATION_SOURCE = "ccx-agy-journal"
 TURN_TAIL_BYTES = 512 * 1024  # most bytes peek reads of a turn's log
 PAGE_CURSOR_PREFIX = "agycp1."
 ORIGINS = {"prompt": "ccx-start", "compact": "ccx-start", "answer": "ccx-start",
@@ -121,12 +124,29 @@ class Journal:
             pass
 
     def record(self, line: dict) -> None:
-        """One conversation line; never fails the caller."""
+        """One conversation line, bounded; never fails the caller."""
         try:
+            line = bounded_line(line)
             with self._lock:
                 self._append(self.conversation_path, line)
         except (OSError, ValueError, TypeError):
             pass
+
+
+def bounded_line(line: dict, max_bytes: int = STORED_LINE_BYTES) -> dict:
+    """``line`` with its items' fields cut until it fits ``max_bytes``."""
+    items = line.get("items")
+    if not items or len(json.dumps(line, ensure_ascii=False).encode()) <= max_bytes:
+        return line
+    from ccx.ops.conversation_paging import _public_item
+    budget = max(2048, (max_bytes - 64 * 1024) // len(items))
+    stored = []
+    for item in items:
+        value = _public_item(item, item_budget=budget)
+        for mark in value.get("truncations") or []:
+            mark["source"] = TRUNCATION_SOURCE
+        stored.append(value)
+    return {**line, "items": stored}
 
 
 # --- normalized conversation items ------------------------------------------
@@ -143,13 +163,8 @@ def user_item(delivery_id: str, text: str, prompt_kind: str) -> dict:
 
 def assistant_item(item_id: str, text: str, model: str | None) -> dict:
     from ccx.ops.conversation import _item
-    from ccx.system.bounded import bound_value
-    bounded = bound_value(text, STORED_TEXT_BYTES)
-    return _item("assistant-text", "agent_message_chunk", item_id, text=bounded.value,
-                 model=model, phase=None,
-                 # A stored answer over 1 MiB keeps its head and says so.
-                 **({"textOriginalByteCount": bounded.original_byte_count}
-                    if bounded.truncated else {}))
+    return _item("assistant-text", "agent_message_chunk", item_id, text=text,
+                 model=model, phase=None)
 
 
 def tool_item(tool: dict, limit: int | None = STORED_RESULT_BYTES) -> dict:
@@ -208,15 +223,23 @@ def record_line(turn_id: str, source_record_id, items: list[dict], *,
 
 # --- readers -----------------------------------------------------------------
 
-def turn_tail(store, owner, turn_id: str, *, max_bytes: int = TURN_TAIL_BYTES) -> list[dict]:
-    """The last whole lines of a turn's log, at most ``max_bytes`` of it."""
+def turn_tail(store, owner, turn_id: str, *, max_bytes: int = TURN_TAIL_BYTES,
+              with_skipped: bool = False):
+    """The last whole lines of a turn's log, at most ``max_bytes`` of it.
+
+    With ``with_skipped``, also the bytes before the first returned line.
+    """
     raw, start = _tail(paths.turn_log_path(owner.worker_id, turn_id, store), max_bytes)
+    skipped = start
+    if start:  # the slice starts mid-line: begin after its first newline
+        cut = raw.find(b"\n") + 1
+        skipped, raw = (start + cut, raw[cut:]) if cut else (start + len(raw), b"")
     events = []
-    for line in _complete_lines(raw, from_start=start == 0):
+    for line in _complete_lines(raw, from_start=True):
         value = _loads(line)
         if value is not None:
             events.append(value)
-    return events
+    return (events, skipped) if with_skipped else events
 
 
 def _page_cursor(worker_id: str, offset: int, inode: int) -> str:
@@ -290,6 +313,7 @@ def conversation_page(store, owner, *, cursor: str | None, target: int,
     records: list[dict] = []
     oldest = end
     size = 0
+    budget_limited = False
     for line, offset in zip(reversed(lines), reversed(offsets)):
         value = _loads(line)
         if value is None:
@@ -299,15 +323,20 @@ def conversation_page(store, owner, *, cursor: str | None, target: int,
         if value.get("type") != "record":
             oldest = offset
             continue
+        items = [item for item in value.get("items") or [] if isinstance(item, dict)]
         if max_tool_result_bytes is not None:
-            value["items"] = [_bounded_item(item, max_tool_result_bytes, counters)
-                              for item in value.get("items") or []]
-        public = paging._public_record(value, counters)
+            items = [_bounded_item(item, max_tool_result_bytes, counters) for item in items]
+        stored_marks = [item.pop("truncations", None) for item in items]
+        public = paging._public_record({**value, "items": items}, counters)
         if public is None:
             oldest = offset
             continue
+        for item, marks in zip(public["items"], stored_marks):
+            if marks:
+                item["truncations"] = [*marks, *(item.get("truncations") or [])]
         encoded = len(json.dumps(public, ensure_ascii=False).encode())
         if records and size + encoded > paging.PAGE_RESULT_MAX_BYTES - 256 * 1024:
+            budget_limited = True
             break
         records.append(public)
         size += encoded
@@ -324,18 +353,28 @@ def conversation_page(store, owner, *, cursor: str | None, target: int,
     older = _page_cursor(owner.worker_id, oldest, info.st_ino) if oldest > 0 else None
     return paging._page_result(owner.worker, records, older, counters,
                                requested_source_record_target=target,
-                               response_budget_limited=False)
+                               response_budget_limited=budget_limited)
 
 
 def _bounded_item(item: dict, limit: int, counters) -> dict:
-    """Re-cut a stored tool result to the caller's ``max_tool_result_bytes``."""
+    """Cut a stored tool result to the caller's ``max_tool_result_bytes``.
+
+    A result already cut at storage keeps its original size and digest.
+    """
     from ccx.ops import conversation as conv
+    from ccx.system.bounded import bound_value
     result = item.get("result") if isinstance(item, dict) else None
-    if not isinstance(result, dict) or not isinstance(result.get("content"), str) \
-            or result.get("truncated"):
+    if not isinstance(result, dict) or not isinstance(result.get("content"), str):
         return item
-    return {**item, "result": conv._result_payload(
-        result["content"], bool(result.get("isError")), limit, counters)}
+    if not result.get("truncated"):
+        return {**item, "result": conv._result_payload(
+            result["content"], bool(result.get("isError")), limit, counters)}
+    bounded = bound_value(result["content"], limit)
+    if not bounded.truncated:
+        return item
+    counters.truncated += 1
+    return {**item, "result": {**result, "content": bounded.value,
+                               "returnedByteCount": bounded.returned_byte_count}}
 
 
 def conversation_document(store, owner, record: dict, *, state: str | None,
@@ -382,6 +421,8 @@ def conversation_document(store, owner, record: dict, *, state: str | None,
                     for item in value.get("items") or []:
                         if max_tool_result_bytes is not None:
                             item = _bounded_item(item, max_tool_result_bytes, counters)
+                        if item.get("truncations"):
+                            counters.truncated += 1  # cut when it was stored
                         bucket = "input" if item.get("kind") in ("user-text",) else "output"
                         conv._place(turn, bucket, dict(item))
     binding = record.get("agySession") if isinstance(record.get("agySession"), dict) else {}

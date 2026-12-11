@@ -252,6 +252,10 @@ def cmd_peek(args) -> None:
             print(f"tool {item.get('name')}: {item.get('title') or ''} [{item.get('status')}{extra}]")
         elif kind == "permission" and not args.text_only:
             print(f"permission {item.get('decision')}: {item.get('title')}")
+        elif kind == "truncated":
+            print(f"… earlier output of this turn not shown ({item['skipped_bytes']} bytes"
+                  + (f", {item['skipped_events']} events" if item.get("skipped_events") else "")
+                  + ")")
         elif kind == "turn-end":
             print(f"turn {item.get('status')}" + (f": {item['error']}" if item.get("error") else ""))
 

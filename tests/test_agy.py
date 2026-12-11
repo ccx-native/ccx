@@ -1404,3 +1404,263 @@ def test_peek_reads_a_bounded_tail_of_a_large_turn(agy, monkeypatch):
     full = journal.turn_tail(agy.store, owner, turn_id, max_bytes=10**9)
     small = journal.turn_tail(agy.store, owner, turn_id, max_bytes=400)
     assert small and small == full[-len(small):] and len(small) < len(full)
+
+
+# --- CP3 review fixes ---------------------------------------------------------
+
+def _recorded_turn_pid(env, worker, timeout=20.0):
+    assert _wait_until(lambda: (env.store.record(worker)["lifecycle"].get("turnPid")),
+                       timeout)
+    return env.store.record(worker)["lifecycle"]["turnPid"]
+
+
+def _waiting_on(env, worker):
+    record = env.store.record(worker)
+    return record["lifecycle"]["state"], (record.get("pendingQuestion") or {}).get("requestId")
+
+
+def _resolved(worker):
+    from ccx.workers import WorkerClient
+    return [event.get("decision") for event in WorkerClient().events(
+        worker, kinds=["input.resolved"], limit=200)["events"]]
+
+
+def test_an_answer_that_cannot_start_keeps_the_question(agy):
+    worker = _new(agy, "question", wait=True, timeout=30)["worker"]
+    request = agy.client.status(worker)["pending_input"]["request_id"]
+    session = agy.store.record(worker)["agySession"]["sessionId"]
+    lock_path = paths.presence_lock_path(session)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    holder = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX)  # the session is open in agy's TUI
+        with pytest.raises(TurnIncomplete):
+            agy.client.answer(worker, "red", wait=True, timeout=30)
+    finally:
+        os.close(holder)
+    assert _waiting_on(agy, worker) == ("waiting", request)
+    assert _resolved(worker) == []
+    answered = agy.client.answer(worker, "red", wait=True, timeout=30)
+    assert "Answer: red" in answered["reply"] and _resolved(worker) == ["answered"]
+
+
+def test_an_answer_stopped_during_startup_keeps_the_question(agy, monkeypatch):
+    worker = _new(agy, "question", wait=True, timeout=30)["worker"]
+    request = agy.client.status(worker)["pending_input"]["request_id"]
+    monkeypatch.setenv("FAKE_AGY_SLOW_INIT", "3")
+    agy.client.answer(worker, "red")
+    assert agy.client.stop(worker)["requested"] is True
+    agy.client.wait(worker, timeout=30)
+    assert _waiting_on(agy, worker) == ("waiting", request)
+    assert agy.client.status(worker)["pending_input"]["request_id"] == request
+    assert _resolved(worker) == []
+
+
+def test_an_answer_whose_turn_process_dies_keeps_the_question(agy, monkeypatch):
+    import signal
+    worker = _new(agy, "question", wait=True, timeout=30)["worker"]
+    request = agy.client.status(worker)["pending_input"]["request_id"]
+    monkeypatch.setenv("FAKE_AGY_SLOW_INIT", "5")
+    agy.client.answer(worker, "red")
+    os.kill(_recorded_turn_pid(agy, worker), signal.SIGKILL)
+    assert _wait_until(lambda: agy.client.status(worker)["state"] == "waiting")
+    assert _waiting_on(agy, worker) == ("waiting", request)
+    assert agy.store.record(worker)["lastTurn"]["status"] == "interrupted"
+    assert _resolved(worker) == []
+
+
+def test_multi_question_and_multi_select_answers(agy):
+    from ccx.workers import WorkerClient
+    worker = _new(agy, "questions2", wait=True, timeout=30)["worker"]
+    pending = agy.client.status(worker)["pending_input"]
+    assert [q["multiSelect"] for q in pending["questions"]] == [False, True]
+    with pytest.raises(InvalidRequest, match="missing answer"):
+        agy.client.answer(worker, options=[(1, "a")])
+    answered = WorkerClient().answer(worker, options=[(1, "b"), (2, "x"), (2, "z")],
+                                     wait=True, timeout=30)
+    assert ("Question: Pick a letter\nAnswer: b\nQuestion: Pick sizes\nAnswer: x, z"
+            in answered["reply"])
+
+
+def test_kill_of_a_waiting_worker_drops_its_question(agy):
+    worker = _new(agy, "question", wait=True, timeout=30)["worker"]
+    agy.client.kill(worker)
+    record = agy.store.record(worker)
+    assert record["lifecycle"]["state"] == "dead" and record.get("pendingQuestion") is None
+    assert agy.client.status(worker)["pending_input"] is None
+    assert _resolved(worker) == ["cancelled"]
+
+
+def test_events_follow_the_settled_record(agy):
+    import threading
+    from ccx.workers import WorkerClient
+    client = WorkerClient()
+    worker = _new(agy)["worker"]
+    cursor = client.events(worker, tail=0)["next_cursor"]
+    seen: dict = {}
+
+    def follow():
+        nonlocal cursor
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and "state" not in seen:
+            page = client.events(worker, after=cursor, wait=5)
+            cursor = page["next_cursor"]
+            for event in page["events"]:
+                if event["kind"] == "turn.ended":
+                    # Read at once: the record must already be settled.
+                    seen["state"] = agy.store.record(worker)["lifecycle"]["state"]
+                    seen["report"] = agy.client.report(worker)["turn_ref"]
+                    seen["turn_ref"] = event["turn_ref"]
+                    return
+
+    reader = threading.Thread(target=follow)
+    reader.start()
+    agy.client.send(worker, "hello")
+    reader.join(40)
+    assert seen["state"] == "idle" and seen["report"] == seen["turn_ref"]
+
+
+def test_a_follower_sees_a_killed_turn_process_end(agy):
+    import signal
+    from ccx.workers import WorkerClient
+    worker = _new(agy)["worker"]
+    agy.client.send(worker, "sleep:30", wait=False)
+    pid = _recorded_turn_pid(agy, worker)
+    assert _wait_until(_tool_running(agy, worker))
+    cursor = WorkerClient().events(worker, tail=0)["next_cursor"]
+    os.kill(pid, signal.SIGKILL)
+    started = time.monotonic()
+    ended = None
+    for event in WorkerClient().follow(worker, after=cursor, timeout=10, heartbeat=1):
+        if event.get("kind") == "turn.ended":
+            ended = event
+            break
+    assert ended is not None and ended["outcome"] == "interrupted"
+    assert time.monotonic() - started < 8
+    assert agy.store.record(worker)["lifecycle"]["state"] == "idle"
+    page = WorkerClient().events(worker, tail=1)
+    assert page["state"] == agy.client.status(worker)["state"] == "idle"
+
+
+def test_kill_ends_a_hung_turn_process(agy, monkeypatch):
+    import signal
+    monkeypatch.setattr(aw, "FORCE_AFTER_S", 1.0)
+    worker = _new(agy)["worker"]
+    agy.client.send(worker, "sleep:30", wait=False)
+    pid = _recorded_turn_pid(agy, worker)
+    assert _wait_until(_tool_running(agy, worker))
+    os.kill(pid, signal.SIGSTOP)  # hung: no socket replies, the lock stays held
+    started = time.monotonic()
+    killed = agy.client.kill(worker, timeout=10)
+    assert killed["state"] == "stopped" and time.monotonic() - started < 9
+    assert not aw.turn_running(agy.store, agy.store.resolve(worker).worker_id)
+    record = agy.store.record(worker)
+    assert record["lifecycle"]["state"] == "dead"
+    assert record["lastTurn"]["status"] == "interrupted"
+
+
+def test_force_end_needs_a_matching_identity(agy, monkeypatch):
+    worker = _new(agy)["worker"]
+    agy.client.send(worker, "sleep:30", wait=False)
+    _recorded_turn_pid(agy, worker)
+    owner = agy.store.resolve(worker)
+    agy.store.mutate_record(worker, patches={"lifecycle.turnStart": "not-its-start"})
+    assert aw.force_end_turn(agy.store, owner) is False
+    agy.client.kill(worker)
+
+
+def test_paging_skips_an_unfinished_last_line(agy):
+    worker = _new(agy, "one", wait=True, timeout=30)["worker"]
+    before = agy.client.conversation_page(worker)["records"]
+    owner = agy.store.resolve(worker)
+    path = paths.worker_dir(owner.worker_id, agy.store) / "conversation.jsonl"
+    with open(path, "ab") as handle:
+        handle.write(b'{"type": "record", "turn_id": "x", "items": [')
+    assert agy.client.conversation_page(worker)["records"] == before
+    agy.client.send(worker, "two")  # the next append starts a fresh line
+    texts = [item.get("text") for record in agy.client.conversation_page(worker)["records"]
+             for item in record["items"]]
+    assert texts == ["one", "echo: one", "two", "echo: two"]
+
+
+def test_an_oversized_prompt_is_stored_bounded_and_older_history_stays(agy):
+    from ccx.agy import journal
+    worker = _new(agy, "first", wait=True, timeout=30)["worker"]
+    big = "p" * (5 * 1024 * 1024)
+    agy.client.send(worker, big)
+    owner = agy.store.resolve(worker)
+    path = paths.worker_dir(owner.worker_id, agy.store) / "conversation.jsonl"
+    assert max(len(line) for line in path.read_bytes().splitlines()) <= journal.STORED_LINE_BYTES
+    seen, cursor = [], None
+    while True:
+        page = agy.client.conversation_page(worker, cursor=cursor, source_record_target=1)
+        seen = page["records"] + seen
+        cursor = page["older_cursor"]
+        if cursor is None:
+            break
+    items = [item for record in seen for item in record["items"]]
+    assert items[0]["text"] == "first"
+    cut = items[2]
+    assert cut["kind"] == "user-text" and len(cut["text"]) < len(big)
+    assert any(mark["source"] == journal.TRUNCATION_SOURCE and mark["path"] == "text"
+               for mark in cut["truncations"])
+    # The delivery file keeps the whole prompt.
+    delivery = aw.read_delivery(agy.store, owner, cut["clientId"])
+    assert delivery["text"] == big
+
+
+def test_caller_limit_applies_to_a_result_cut_at_storage(agy):
+    worker = _new(agy, "bigtool:600000", wait=True, timeout=30)["worker"]
+    page = agy.client.conversation_page(worker, max_tool_result_bytes=16384)
+    tool = next(item for record in page["records"] for item in record["items"]
+                if item["kind"] == "tool-call")
+    assert len(tool["result"]["content"].encode()) <= 16384
+    assert tool["result"]["truncated"] is True
+    assert tool["result"]["originalByteCount"] == 600000
+
+
+def test_lost_delivery_sidecar_falls_back_to_the_turn_log(agy):
+    worker = _new(agy, "hi", wait=True, timeout=30)["worker"]
+    owner = agy.store.resolve(worker)
+    turn_id = agy.store.record(worker)["lastTurn"]["turnId"]
+    paths.turn_deliveries_path(owner.worker_id, turn_id, agy.store).unlink()
+    assert aw.turn_delivery_ids(agy.store, owner, turn_id) == ["create:initial"]
+
+
+def test_peek_says_when_the_turn_log_tail_is_partial(agy, monkeypatch):
+    from ccx.agy import journal
+    worker = _new(agy, "big:3000", wait=True, timeout=30)["worker"]
+    monkeypatch.setattr(journal, "TURN_TAIL_BYTES", 300)
+    items = agy.client.peek(worker)["items"]
+    assert items[0]["kind"] == "truncated" and items[0]["skipped_bytes"] > 0
+
+
+def test_report_and_peek_status_mix_agy_with_other_engines(agy, capsys):
+    from ccx.cli.main import main
+    from ccx.ops.creation_steps import prepare_worker
+    worker = _new(agy, "alpha", wait=True, timeout=30)["worker"]
+    claude = prepare_worker(agy.store, engine="claude", cwd=agy.cwd,
+                            worker_id=str(uuid.uuid4()))
+    codex = prepare_worker(agy.store, engine="codex", cwd=agy.cwd,
+                           worker_id=str(uuid.uuid4()))
+    handles = [worker, f"claude:{claude.record['workerId']}",
+               f"codex:{codex.record['workerId']}"]
+    main(["peek", *handles, "--status", "--json"])
+    rows = json.loads(capsys.readouterr().out)["statuses"]
+    assert [row["engine"] for row in rows] == ["agy", "claude", "codex"]
+    with pytest.raises(SystemExit):
+        main(["report", "--json", *handles])
+    out = json.loads(capsys.readouterr().out)
+    reports = {row["worker"]: row for row in out["reports"]}
+    assert reports[worker]["text"] == "echo: alpha"
+    assert len(out["reports"]) + len(out["errors"]) == 3
+
+
+def test_cli_events_and_follow_on_an_agy_worker(agy, capsys):
+    from ccx.cli.main import main
+    worker = _new(agy, "hi", wait=True, timeout=30)["worker"]
+    main(["events", worker, "--json"])
+    out = capsys.readouterr().out
+    assert "turn.ended" in out
+    main(["events", worker, "--follow", "--timeout", "1", "--json"])
+    assert "heartbeat" in capsys.readouterr().out

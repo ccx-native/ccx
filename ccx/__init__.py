@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 _LAZY = {
     "CcxClient": "ccx.client",
     "CodexClient": "ccx.codex.client",
+    "AgyClient": "ccx.agy.client",
     "CodexApprovalResult": "ccx.codex.types",
     "CodexCompactResult": "ccx.codex.types",
     "CodexContext": "ccx.codex.types",
@@ -88,6 +89,7 @@ _LAZY = {
 if TYPE_CHECKING:
     from .client import CcxClient
     from ccx.codex.client import CodexClient
+    from ccx.agy.client import AgyClient
     from ccx.codex.types import (
         CodexApprovalResult,
         CodexCompactResult,
@@ -193,6 +195,7 @@ def __dir__() -> list[str]:
 __all__ = [
     "CcxClient",
     "CodexClient",
+    "AgyClient",
     "WorkerClient",
     "new_worker_id",
     "resolve_worker",

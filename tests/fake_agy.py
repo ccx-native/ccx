@@ -13,6 +13,8 @@ Prompts are scripted by their text:
   ``sleep:S``       run a 'tool' for S seconds (cancellable), then answer
   ``permission``    ask the client for permission, answer with the outcome
   ``question``      ask_question tool left pending, turn ends
+  ``questions2``    two questions (the second multi-select) left pending
+  ``bigtool:N``     a tool whose output is N characters, then answer
   ``env:NAME``      answer with the value of $NAME in this process
   ``crash``         exit mid-turn without answering
   ``history``       answer with this session's earlier prompts, joined by |
@@ -186,6 +188,25 @@ class Turn:
             update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_q",
                          "name": "ask_question", "status": "pending", "kind": "other"})
             answer = "\nPick a color\n- [1] red\n- [2] blue\n"
+        elif text == "questions2":
+            asked = {"questions": [
+                {"question": "Pick a letter", "options": ["a", "b"], "is_multi_select": False},
+                {"question": "Pick sizes", "options": ["x", "y", "z"], "is_multi_select": True}]}
+            update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call_q2",
+                         "name": "ask_question", "args": asked, "status": "in_progress",
+                         "kind": "other"})
+            update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_q2",
+                         "name": "ask_question", "status": "pending", "kind": "other"})
+            answer = "two questions"
+        elif text.startswith("bigtool:"):
+            command = {"CommandLine": "yes | head"}
+            update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call_big",
+                         "name": "run_command", "args": command, "status": "in_progress"})
+            update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_big",
+                         "name": "run_command", "args": command, "status": "completed",
+                         "rawOutput": {"output": "y" * int(text.split(":", 1)[1]),
+                                       "exit_code": 0}})
+            answer = "big tool done"
         elif text.startswith("env:"):
             answer = "env=" + os.environ.get(text.split(":", 1)[1], "<unset>")
         elif text == "crash":

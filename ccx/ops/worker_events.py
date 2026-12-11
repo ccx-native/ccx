@@ -505,6 +505,18 @@ def wait_full_uuid_event_page(
     from ccx.store.runtime_presence import GONE, RuntimeObserver
     if (type(wait) not in (int, float) or not math.isfinite(wait) or wait < 0):
         raise InvalidRequest("event wait must be nonnegative finite seconds")
+    try:
+        engine = store.resolve(target).engine
+    except Exception:
+        engine = None  # the page read reports a bad target its own way
+
+    def settle_dead_turn() -> None:
+        # agy has no host to settle a turn whose process died; a read does.
+        if engine == "agy":
+            from ccx.agy.worker import reap_quietly
+            reap_quietly(store, target)
+
+    settle_dead_turn()
     marker = _source_marker(store, target) if wait else None
     page = read_full_uuid_event_page(
         store, target, after=after, tail=tail, limit=limit, kinds=kinds,
@@ -530,6 +542,7 @@ def wait_full_uuid_event_page(
             observer.sample()
             return done(page, gap, True)
         time.sleep(min(POLL_S, remaining))
+        settle_dead_turn()
         # The source is validated (and any refusal raised) before presence:
         # a runtime going away never stands in for a changed journal.
         current = _source_marker(store, target)
