@@ -45,8 +45,10 @@ own `agy` process, which resumes the conversation, runs the turn and exits.
 
 ## Reading a worker
 
-`peek`, `report`, `context` and `events` work as on the other engines. `context`
-shows tokens used and the window percentage.
+`peek`, `report`, `history`, `context` and `events` work as on the other
+engines. `context` shows tokens used and the window percentage. In `history`, a
+compaction is one line with no summary to print, and a turn started by `answer`
+shows your answers.
 
 ## Questions
 
@@ -116,8 +118,8 @@ for them with `ccx wait`.
 These features are unavailable:
 
 - `attach`, `fork` and `import`.
-- `history` and `logs`. Read a worker with `peek` and `report`, or in Python
-  with `conversation()`.
+- `logs`. Read a worker with `peek`, `report` and `history`, or in Python with
+  `conversation()`.
 - `approve`, `reject` and `respond`: there are no permission requests or MCP
   forms to answer.
 - Variables (`--var`, `--vars-from`, `ccx vars`) and controllers.

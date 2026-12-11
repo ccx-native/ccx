@@ -108,8 +108,8 @@ is dispensable. These cache rules don't apply to Codex.
 ## Antigravity workers
 
 `--engine agy` workers take model ids from `ccx models --engine agy`. They
-support `new`, `send`, `steer`, `wait`, `report`, `peek`, `answer`, `compact`,
-`set`, `stop`, `kill`, `resume`, `events` and `usage --engine agy`. What
+support `new`, `send`, `steer`, `wait`, `report`, `peek`, `history`, `answer`,
+`compact`, `set`, `stop`, `kill`, `resume`, `events` and `usage --engine agy`. What
 differs:
 
 - **Wait with `ccx wait`,** whoever you are. They send no notifications and
@@ -118,9 +118,9 @@ differs:
 - **Questions end the turn,** and `answer` starts a new one.
 - **Compact** keeps the last reply, and the new context size shows only after
   the next turn.
-- **Not available:** `attach`, `fork`, `import`, `history`, `logs`, variables,
+- **Not available:** `attach`, `fork`, `import`, `logs`, variables,
   controllers, images, restricted permissions and `approve`/`reject`. Read
-  results with `peek` and `report`.
+  results with `peek`, `report` and `history`.
 
 ## Variables: structured state between workers
 

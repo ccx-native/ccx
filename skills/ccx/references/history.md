@@ -16,7 +16,7 @@ searches them. It never sends anything and works on stopped and busy workers.
   command, `!` an interrupt, `A` assistant text, `A*` the final answer, `A…`
   the latest text of a turn still running, `T` a tool call (`✗` failed).
 - `══ #212.3 compaction` marks a compaction; `--turns 212.3` prints its summary
-  when one is stored (Codex encrypts its summaries).
+  when one is stored (Codex encrypts its summaries; Antigravity stores none).
 
 ## Recipes
 

@@ -156,7 +156,7 @@ Most commands work the same on every engine. The differences:
 | `--notify-parent` | yes | yes | no |
 | Context window percentage in `peek` | no: tokens only | yes | yes |
 | Usage caps and compaction | yes | yes | yes |
-| Fork, attach, import, history, variables, controllers, RPC | yes | yes | no |
+| Fork, attach, import, logs, variables, controllers, RPC | yes | yes | no |
 
 Permissions are covered in [Permissions](permissions.md), and caps and account
 usage in [Usage and caps](usage.md). [Codex workers](codex.md) and

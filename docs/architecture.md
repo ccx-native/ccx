@@ -83,7 +83,8 @@ $CCX_ROOT/
   identity/current.json            points at the active generation
   identity/generations/g-<id>/     the store: everything about workers
     owners/  claims/               who owns each worker id
-    workers/claude/<worker-id>/    record, settings, host events, delivery receipts, host log
+    workers/claude/<worker-id>/    record, settings, host events, delivery receipts, host log,
+                                   history checkpoint
     workers/codex/<worker-id>/     record, turn evidence
     workers/agy/<worker-id>/       record, turn.lock, per-turn logs, deliveries, events, conversation
     receipts/  semantic-deliveries/  delivery receipts by id
@@ -101,6 +102,18 @@ The native engines keep their own data as usual: Claude Code under
 agy under `~/.gemini/` (ccx writes nothing there).
 [What ccx changes on your machine](machine-changes.md) lists every file ccx
 writes outside its root.
+
+`ccx history` on a Claude worker keeps a small checkpoint,
+`history-checkpoint.json`, in the worker's folder: the byte offset where a turn
+starts near the end of the transcript, that turn's number, and what the turns
+before it need for exact numbering (compaction and slash-command ids, including
+command arguments). History then reads only from that offset, so recent turns
+cost the same on a long transcript as on a short one. The checkpoint is a
+cache: it moves forward after 64 MB or 200 more turns, is written without
+fsync, and any doubt about it (a replaced or shorter transcript, a changed
+row, a compaction or command linking back before it) means a full read. It
+assumes Claude Code only appends to a transcript, as conversation paging does.
+Older turns, searches, `--until` and the map view always read everything.
 
 ## Rules that hold everywhere
 
