@@ -11,6 +11,7 @@ import os
 import pathlib
 import sys
 import time
+import uuid
 
 import pytest
 
@@ -409,8 +410,9 @@ def test_a_reply_is_never_another_turns(agy):
     assert agy.client.report(worker)["text"] == ""
     agy.client.send(worker, "newer")
     again = agy.client.send(worker, "old text", delivery_id="d-old")
-    assert again["duplicate"] and again["reply"] is None
-    assert "no longer the latest" in again["note"]
+    # An older turn's own reply, from its stored report; never the latest's.
+    assert again["duplicate"] and again["reply"] == "echo: old text"
+    assert again["note"] is None
 
 
 def test_a_delivery_that_never_reached_agy_runs_on_retry(agy, monkeypatch):
@@ -1048,8 +1050,6 @@ _ENGINE_FUNCTIONS = [
     ("ccx.ops.send", "ensure_ready"), ("ccx.ops.report", "report_worker"),
     ("ccx.ops.report", "telemetry_worker"), ("ccx.ops.forking", "fork"),
     ("ccx.ops.creation", "create"), ("ccx.ops.cancel", "stop_worker"),
-    ("ccx.ops.worker_events", "wait_full_uuid_event_page"),
-    ("ccx.ops.worker_events", "follow_full_uuid_events"),
     ("ccx.codex.ops", "compact_worker"), ("ccx.codex.ops", "compact_observation"),
     ("ccx.claude.transcript", "open_original_claude_source"),
     ("ccx.claude.context", "read_claude_observation"),
@@ -1066,7 +1066,8 @@ _ARGUMENTS = {
 
 _WORKS = {"create", "send", "wait", "report", "status", "context", "stop", "kill",
           "resume", "set_model", "set_effort", "models", "capabilities", "list",
-          "set_name", "summaries", "recap", "steer", "compact", "compact_status", "usage"}
+          "set_name", "summaries", "recap", "steer", "compact", "compact_status", "usage",
+          "events", "follow", "conversation", "conversation_page", "answer"}
 
 
 def test_every_public_workerclient_method_handles_or_refuses_agy(agy, monkeypatch):
@@ -1139,8 +1140,8 @@ def test_cli_refuses_unsupported_commands_for_agy(agy, capsys):
     from ccx.cli.main import main
     worker = agy.client.create(cwd=agy.cwd)["worker"]
     for argv in (["logs", worker],
-                 ["history", worker], ["events", worker], ["attach", worker],
-                 ["answer", worker, "x"], ["approve", worker], ["reject", worker],
+                 ["history", worker], ["attach", worker],
+                 ["approve", worker], ["reject", worker],
                  ["fork", worker], ["vars", worker], ["notify", worker],
                  ["reconcile", worker, "--delivery-id", "x"]):
         with pytest.raises(SystemExit) as exited:
@@ -1208,3 +1209,198 @@ def test_agy_caller_cannot_arm_parent_notifications(agy, monkeypatch):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+# --- CP3: questions, event feed, conversation, older reports -----------------
+
+def _kinds(page):
+    return [event["kind"] for event in page["events"]]
+
+
+def test_a_turn_ending_on_a_question_waits_for_an_answer(agy):
+    from ccx.errors import DeliveryRejected
+    from ccx.workers import WorkerClient
+    created = _new(agy, "question", wait=True, timeout=30)
+    worker = created["worker"]
+    assert created["state"] == "waiting" and "Pick a color" in created["reply"]
+    status = agy.client.status(worker)
+    pending = status["pending_input"]
+    assert pending["kind"] == "question" and pending["tool"] == "ask_question"
+    assert pending["questions"] == [{"question": "Pick a color", "header": None,
+                                     "options": [{"label": "red", "description": None},
+                                                 {"label": "blue", "description": None}],
+                                     "multiSelect": False}]
+    asked = [item for record in agy.client.conversation_page(worker)["records"]
+             for item in record["items"] if item["kind"] == "tool-call"]
+    assert [(item["name"], item["status"]) for item in asked] == [("ask_question", "pending")]
+    waited = agy.client.wait(worker, timeout=5)
+    assert waited["status"] == "waiting" and waited["pending_input"]["request_id"] == \
+        pending["request_id"]
+    assert agy.client.peek(worker)["pending_input"]["request_id"] == pending["request_id"]
+    assert WorkerClient().capabilities("agy")["answer_question"] is True
+    with pytest.raises(DeliveryRejected, match="stale_request"):
+        agy.client.answer(worker, "red", request_id="other")
+    answered = WorkerClient().answer(worker, options=[(1, "red")], wait=True, timeout=30)
+    assert answered["request_id"] == pending["request_id"]
+    assert "Question: Pick a color\nAnswer: red" in answered["reply"]
+    assert answered["state"] == "idle"
+    assert agy.store.record(worker).get("pendingQuestion") is None
+    with pytest.raises(DeliveryRejected, match="no pending question"):
+        agy.client.answer(worker, "blue")
+    kinds = _kinds(WorkerClient().events(worker, limit=200))
+    assert kinds.index("input.requested") < kinds.index("input.resolved")
+
+
+def test_a_plain_send_answers_a_waiting_question_as_free_text(agy):
+    worker = _new(agy, "question", wait=True, timeout=30)["worker"]
+    result = agy.client.send(worker, "green please")
+    assert result["reply"] == "echo: green please" and result["state"] == "idle"
+    assert agy.store.record(worker).get("pendingQuestion") is None
+    page = agy.client.status(worker)
+    assert page["pending_input"] is None
+    owner = agy.store.resolve(worker)
+    start = json.loads(next(aw.paths.turns_dir(owner.worker_id, agy.store).glob(
+        f"{result['turn_id']}.start.json")).read_text())
+    assert start["answers"]["freeText"] is True and start["fromState"] == "waiting"
+
+
+def test_cli_question_exits_waiting_and_answer_resumes(agy, capsys):
+    from ccx.cli.main import main
+    worker = agy.client.create(cwd=agy.cwd)["worker"]
+    with pytest.raises(SystemExit) as waiting:
+        main(["send", worker, "question"])
+    assert waiting.value.code == 4
+    captured = capsys.readouterr()
+    assert "Pick a color" in captured.out and "waiting for an answer" in captured.err
+    main(["peek", worker])
+    assert "awaiting=question" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as again:
+        main(["wait", worker])
+    assert again.value.code == 4
+    capsys.readouterr()
+    main(["answer", worker, "--option", "1", "blue", "--wait"])
+    assert "Answer: blue" in capsys.readouterr().out
+
+
+def test_event_feed_reads_the_agy_journal(agy):
+    from ccx.workers import WorkerClient
+    client = WorkerClient()
+    worker = _new(agy, "two-answers", wait=True, timeout=30)["worker"]
+    page = client.events(worker, limit=200)
+    events = page["events"]
+    kinds = _kinds(page)
+    for kind in ("state", "turn.started", "tool.started", "tool.finished",
+                 "message.completed", "delivery.changed", "turn.ended"):
+        assert kind in kinds, (kind, kinds)
+    ended = next(event for event in events if event["kind"] == "turn.ended")
+    assert ended["outcome"] == "completed" and ended["turn_ref"].startswith("ccx-turn:agy:v1:")
+    tool = next(event for event in events if event["kind"] == "tool.finished")
+    assert tool["ok"] is True and tool["tool"] == "run_command" and "hi" in tool["result_preview"]
+    assert sum(kind == "message.completed" for kind in kinds) == 2
+    assert all(event.get("cursor") for event in events)
+    # From now, then a held long poll that a new turn wakes.
+    cursor = client.events(worker, tail=0)["next_cursor"]
+    agy.client.send(worker, "next", wait=False)
+    woke = client.events(worker, after=cursor, wait=20)
+    assert woke["events"] and woke["events"][0]["kind"] == "state"
+    agy.client.wait(worker, timeout=30)
+    rest = client.events(worker, after=cursor, limit=200)
+    assert "turn.ended" in _kinds(rest)
+    assert _kinds(client.events(worker, kinds=["turn.ended"], limit=200)) == ["turn.ended"] * 2
+
+
+def test_kill_and_resume_journal_state_changes(agy):
+    from ccx.workers import WorkerClient
+    worker = _new(agy, "hi", wait=True, timeout=30)["worker"]
+    agy.client.kill(worker)
+    agy.client.resume(worker)
+    states = [(event["from"], event["to"]) for event in WorkerClient().events(
+        worker, kinds=["state"], limit=200)["events"]]
+    assert states[-2:] == [("idle", "dead"), ("dead", "idle")]
+
+
+def test_conversation_pages_and_document_from_the_journal(agy):
+    from ccx.workers import WorkerClient
+    client = WorkerClient()
+    worker = _new(agy, "first", wait=True, timeout=30)["worker"]
+    agy.client.send(worker, "two-answers")
+    page = client.conversation_page(worker)
+    items = [item for record in page["records"] for item in record["items"]]
+    assert [item["kind"] for item in items] == [
+        "user-text", "assistant-text", "user-text", "assistant-text", "tool-call",
+        "assistant-text"]
+    assert items[0]["text"] == "first" and items[0]["origin"] == "ccx-start"
+    tool = items[4]
+    assert tool["name"] == "shell" and tool["arguments"]["command"] == "echo hi"
+    assert tool["status"] == "completed" and "hi" in tool["result"]["content"]
+    assert tool["summary"] == {"verb": "Ran", "target": "echo hi", "description": "Say hi"}
+    assert page["older_cursor"] is None and page["completeness"]["status"] == "complete"
+    assert all(record["turn_id"] for record in page["records"])
+    # Small pages walk back without overlap.
+    seen, cursor = [], None
+    while True:
+        part = client.conversation_page(worker, cursor=cursor, source_record_target=2)
+        seen = part["records"] + seen
+        cursor = part["older_cursor"]
+        if cursor is None:
+            break
+    assert seen == page["records"]
+    document = client.conversation(worker)
+    assert document["worker"]["engine"] == "agy" and len(document["turns"]) == 2
+    second = document["turns"][1]
+    assert second["status"] == "completed" and [i["kind"] for i in second["input"]] == ["user-text"]
+    assert [i["ordinal"] for i in second["input"] + second["output"]] == [0, 1, 2, 3]
+    bounded = client.conversation_page(worker, max_tool_result_bytes=3)
+    cut = [item for record in bounded["records"] for item in record["items"]
+           if item["kind"] == "tool-call"][0]
+    assert cut["result"]["truncated"] is True
+
+
+def test_a_conversation_cursor_from_another_file_is_refused(agy):
+    from ccx.errors import CursorInvalidated
+    worker = _new(agy, "a", wait=True, timeout=30)["worker"]
+    agy.client.send(worker, "b")
+    cursor = agy.client.conversation_page(worker, source_record_target=1)["older_cursor"]
+    owner = agy.store.resolve(worker)
+    path = aw.paths.worker_dir(owner.worker_id, agy.store) / "conversation.jsonl"
+    copy = path.with_name("copy.jsonl")
+    copy.write_bytes(path.read_bytes())
+    os.replace(copy, path)  # a new inode with the same bytes
+    with pytest.raises(CursorInvalidated):
+        agy.client.conversation_page(worker, cursor=cursor)
+
+
+def test_report_reads_an_older_turn_from_its_stored_report(agy):
+    worker = _new(agy, "one", wait=True, timeout=30)["worker"]
+    first = agy.client.report(worker)
+    agy.client.send(worker, "two")
+    older = agy.client.report(worker, turn_ref=first["turn_ref"])
+    assert older["text"] == "echo: one" and older["turn_ref"] == first["turn_ref"]
+    assert agy.client.report(worker)["text"] == "echo: two"
+    with pytest.raises(InvalidRequest, match="no stored reply"):
+        agy.client.report(worker, turn_ref="ccx-turn:agy:v1:" + str(uuid.uuid4()))
+    with pytest.raises(InvalidRequest, match="no stored reply"):
+        agy.client.report(worker, turn_ref="ccx-turn:agy:v1:../../record")
+
+
+def test_report_and_peek_status_take_several_workers(agy, capsys):
+    from ccx.cli.main import main
+    one = _new(agy, "alpha", wait=True, timeout=30)["worker"]
+    two = _new(agy, "beta", wait=True, timeout=30)["worker"]
+    main(["report", one, two])
+    out = capsys.readouterr().out
+    assert f"=== {one} ===\necho: alpha" in out and f"=== {two} ===\necho: beta" in out
+    main(["peek", one, two, "--status", "--json"])
+    rows = json.loads(capsys.readouterr().out)["statuses"]
+    assert [row["engine"] for row in rows] == ["agy", "agy"]
+    assert all(row["state"] == "idle" and row["context"]["tokens_used"] for row in rows)
+
+
+def test_peek_reads_a_bounded_tail_of_a_large_turn(agy, monkeypatch):
+    from ccx.agy import journal
+    worker = _new(agy, "big:2000", wait=True, timeout=30)["worker"]
+    owner = agy.store.resolve(worker)
+    turn_id = agy.store.record(worker)["lastTurn"]["turnId"]
+    full = journal.turn_tail(agy.store, owner, turn_id, max_bytes=10**9)
+    small = journal.turn_tail(agy.store, owner, turn_id, max_bytes=400)
+    assert small and small == full[-len(small):] and len(small) < len(full)

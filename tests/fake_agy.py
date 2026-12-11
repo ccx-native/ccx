@@ -211,10 +211,13 @@ class Turn:
         elif text == "two-answers":
             update(sid, {"sessionUpdate": "agent_message_chunk",
                          "content": {"type": "text", "text": "working on it"}})
+            command = {"CommandLine": "echo hi", "toolSummary": "Say hi"}
             update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call_t", "name": "run_command",
+                         "args": command, "rawInput": command, "kind": "execute",
                          "status": "in_progress"})
             update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_t",
-                         "name": "run_command", "status": "completed"})
+                         "name": "run_command", "args": command, "status": "completed",
+                         "rawOutput": {"output": "Command output:\nhi\n", "exit_code": 0}})
             answer = "final answer"
         else:
             answer = "echo: " + " + ".join(entry["texts"])

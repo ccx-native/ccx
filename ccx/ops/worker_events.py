@@ -20,8 +20,8 @@ from dataclasses import dataclass
 from typing import Mapping, Iterator
 
 from ccx.ops.event_feed import (
-    HEADER_METHOD, KINDS, _claude_position, _claude_project,
-    _codex_position, _codex_project, header_instance_id, _place,
+    HEADER_METHOD, KINDS, _claude_position,
+    _codex_position, header_instance_id, _place, project_line,
     POLL_S, HEARTBEAT_DEFAULT_S,
 )
 from ccx.errors import InvalidRequest, SessionNotFound, worker_not_found
@@ -31,6 +31,8 @@ from ccx.store.store import GenerationStore
 from ccx.store.root import StorageIntegrityError
 
 CURSOR_PREFIX = "ev2."
+# Each engine's owned event journal, in its worker directory.
+JOURNALS = {"claude": "events.ndjson", "codex": "evidence.jsonl", "agy": "events.ndjson"}
 # A bounded event page, not a cap on an append-only journal lifetime.
 MAX_PAGE_BYTES = 2 * 1024 * 1024
 # Claude rotates around 5,000 events. Its retained sidecar is practical to
@@ -127,8 +129,10 @@ def _lines(engine: str, raw: bytes, *, start: int = 0,
             continue  # historical malformed evidence is not a worker alias
         if not isinstance(value, dict):
             continue
-        if engine == "claude":
+        if engine in ("claude", "agy"):  # agy writes Claude's epoch/seq lines
             line_epoch, seq = _claude_position(value)
+        elif engine != "codex":
+            raise ValueError(f"no event journal for engine {engine!r}")
         else:
             if value.get("method") == HEADER_METHOD:
                 epoch = header_instance_id(value)
@@ -242,7 +246,7 @@ def read_full_uuid_event_page(
         wanted = frozenset(kinds)
     with store.lease():
         owner, _record = store._owned(target)
-        filename = "events.ndjson" if owner.engine == "claude" else "evidence.jsonl"
+        filename = JOURNALS[owner.engine]
         fd = None
         try:
             with store._gen("workers", owner.engine, owner.worker_id) as directory:
@@ -358,9 +362,7 @@ def read_full_uuid_event_page(
                         for candidate in parsed:
                             projection = (
                                 candidate.obj if native else
-                                (_claude_project(candidate.obj)
-                                 if owner.engine == "claude"
-                                 else _codex_project(candidate.obj))
+                                project_line(owner.engine, candidate.obj)
                             )
                             if projection is not None and (
                                 native or wanted is None
@@ -386,8 +388,7 @@ def read_full_uuid_event_page(
             selected: list[tuple[_Positioned, dict]] = []
             for line in parsed:
                 projection = (line.obj if native else
-                              (_claude_project(line.obj) if owner.engine == "claude"
-                               else _codex_project(line.obj)))
+                              project_line(owner.engine, line.obj))
                 if projection is None:
                     continue
                 if not native and wanted is not None and projection.get("kind") not in wanted:
@@ -469,7 +470,7 @@ def _source_marker(store: GenerationStore, target: str) -> tuple | None:
     """Stat only the original owned journal, without hashing or holding a wait lease."""
     with store.lease():
         owner, _record = store._owned(target)
-        filename = "events.ndjson" if owner.engine == "claude" else "evidence.jsonl"
+        filename = JOURNALS[owner.engine]
         try:
             with store._gen("workers", owner.engine, owner.worker_id) as fd:
                 metadata = os.stat(filename, dir_fd=fd, follow_symlinks=False)

@@ -447,6 +447,9 @@ def report_worker(
             type(max_chars) is not int or max_chars < 0):
         raise InvalidRequest("report max_chars must be nonnegative integer")
     handle, engine, worker_id = split_target(target)
+    if engine == "agy":
+        from ccx.agy.client import AgyClient
+        return AgyClient().report(handle, max_chars=max_chars, turn_ref=turn_ref)
     if turn_ref is None:
         return _latest_native_report(
             handle, engine, worker_id, deadline=deadline, max_chars=max_chars,

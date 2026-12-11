@@ -39,6 +39,23 @@ def context_view(record: dict) -> dict:
             "as_of_ms": block.get("as_of_ms"), "reason": None}
 
 
+def pending_input(record: dict) -> dict | None:
+    """A waiting worker's question, in the shape Claude's questions use."""
+    question = record.get("pendingQuestion")
+    lifecycle = record.get("lifecycle") if isinstance(record.get("lifecycle"), dict) else {}
+    if lifecycle.get("state") != "waiting" or not isinstance(question, dict):
+        return None
+    questions = [{"question": entry.get("question"), "header": None,
+                  "options": [{"label": label, "description": None}
+                              for label in entry.get("options") or []],
+                  "multiSelect": bool(entry.get("is_multi_select"))}
+                 for entry in question.get("questions") or [] if isinstance(entry, dict)]
+    return {"kind": "question", "request_id": question.get("requestId"),
+            "tool": "ask_question", "message": question.get("text"),
+            "questions": questions, "turn_ref": aw.turn_ref(question.get("turnId")),
+            "native": dict(question)}
+
+
 class AgyClient:
     """Operations on agy workers. Targets are handles, UUIDs or result dicts."""
 
@@ -105,6 +122,47 @@ class AgyClient:
         owner = self._owner(worker)
         options = self._cap_options(None, caps, owner) if caps is not None else {}
         turn = aw.start_turn(self._store, owner, text, delivery_id=delivery_id, **options)
+        return self._send_result(owner, turn, wait, timeout)
+
+    def answer(self, worker, text: str | None = None, *, request_id: str | None = None,
+               options: list[tuple[int, str]] | None = None,
+               text_answers: list[tuple[int, str]] | None = None,
+               wait: bool = False, timeout: float | None = None,
+               delivery_id: str | None = None) -> dict:
+        """Answer the question the worker is waiting on, as a new turn.
+
+        agy's question tool is over by the time its turn settles, so the
+        answer goes as a self-contained prompt naming each question. A plain
+        ``send`` to a waiting worker is taken as a free-text answer.
+        """
+        from ccx.errors import DeliveryRejected
+        from ccx.ops.semantics import question_answer_map, question_answer_message
+        owner = self._owner(worker)
+        record = self._store.record(owner.worker)
+        pending = pending_input(record)
+        if pending is None:
+            state = (record.get("lifecycle") or {}).get("state")
+            raise DeliveryRejected(f"no pending question found for {owner.short}",
+                                   short=owner.short, reason="no_pending_input", state=state)
+        if request_id is not None and request_id != pending["request_id"]:
+            raise DeliveryRejected(
+                f"answer rejected: stale_request (expected {request_id!r}, "
+                f"pending {pending['request_id']!r})",
+                short=owner.short, reason="stale_request", state="waiting")
+        answers, error = question_answer_map(
+            pending["native"].get("questions") or [], text=text, options=options,
+            text_answers=text_answers)
+        if error:
+            raise InvalidRequest(f"answer: {error}", short=owner.short)
+        if not answers:
+            raise InvalidRequest("answer: answer text is empty", short=owner.short)
+        turn = aw.start_turn(self._store, owner, question_answer_message(answers),
+                             delivery_id=delivery_id, kind="answer",
+                             answers_request_id=pending["request_id"])
+        return {**self._send_result(owner, turn, wait, timeout),
+                "request_id": pending["request_id"]}
+
+    def _send_result(self, owner, turn: dict, wait: bool, timeout: float | None) -> dict:
         reply = note = None
         settled = False
         state = "busy"
@@ -113,10 +171,9 @@ class AgyClient:
             settled = True
             state = normalize_native_state(seen["native_state"])
             result = aw.turn_result(seen, turn["turnId"])
-            if not result["latest"]:
-                # A repeated delivery id whose turn a later one replaced.
-                note = ("this delivery's turn is no longer the latest; agy workers "
-                        "keep only the latest reply")
+            if result["status"] is None:
+                # A repeated delivery id whose turn left no stored reply.
+                note = "this delivery's turn left no stored reply"
             elif result["status"] == "budget-stopped":
                 raise BudgetStopped(result["error"] or "usage cap reached",
                                     short=owner.short, reason=result["error"], phase="turn")
@@ -128,6 +185,8 @@ class AgyClient:
                     turn_status=result["status"], turn_error=result["error"])
             else:
                 reply = result["reply"] or ""
+                if not result["latest"]:
+                    state = normalize_native_state(aw.observe(self._store, owner)["native_state"])
         return {**self._ids(owner), "note": note, "delivery_id": turn["deliveryId"],
                 "delivery_status": "settled" if settled else turn["status"],
                 "waited": bool(wait), "queued": False, "reply": reply,
@@ -205,7 +264,7 @@ class AgyClient:
         if wait:
             seen = self._wait_turn(owner, turn["turnId"], timeout)
             result = aw.turn_result(seen, turn["turnId"])
-            if not result["latest"]:
+            if not result["latest"] and result["status"] is None:
                 # A repeated operation id whose turn a later one replaced:
                 # its delivery keeps the turn's recorded outcome.
                 doc = aw.read_delivery(self._store, owner, turn["deliveryId"]) or {}
@@ -280,10 +339,12 @@ class AgyClient:
         failure = None
         if last and last.get("status") in ("failed", "interrupted"):
             failure = last.get("error")
+        pending = pending_input(record) if native == "waiting" else None
         return {**self._ids(owner), "mode": "managed",
                 "state": normalize_native_state(native), "native_state": native,
-                "status": status, "reason": None, "waiting_for": None,
-                "pending_input": None, "wait_kind": None,
+                "status": status, "reason": "question" if pending else None,
+                "waiting_for": pending["native"] if pending else None,
+                "pending_input": pending, "wait_kind": "question" if pending else None,
                 "last_settled_turn": last if native != "busy" else None,
                 "active_turn_ref": aw.turn_ref(seen["active_turn_id"]),
                 "error": failure, "timed_out": seen["timed_out"],
@@ -310,9 +371,32 @@ class AgyClient:
                 "interrupted": view["interrupted_turn_id"] is not None,
                 "last_turn": aw.last_turn_view(record, view["interrupted_turn_id"]),
                 "items": view["items"], "context": context_view(record),
+                "pending_input": pending_input(record),
                 "model": (record.get("createArgs") or {}).get("model"),
                 "effort": (record.get("createArgs") or {}).get("effort"),
                 "resolved_model": record.get("resolvedModel")}
+
+    def conversation(self, worker, *, max_tool_result_bytes: int | None = None) -> dict:
+        """The whole history, from the worker's conversation journal."""
+        from ccx.agy import journal
+        owner = self._owner(worker)
+        seen = aw.observe(self._store, owner)
+        return journal.conversation_document(
+            self._store, owner, seen["record"],
+            state=normalize_native_state(seen["native_state"]),
+            max_tool_result_bytes=max_tool_result_bytes)
+
+    def conversation_page(self, worker, *, cursor: str | None = None,
+                          source_record_target: int = 40,
+                          max_tool_result_bytes: int | None = 16_384) -> dict:
+        """The newest records (or those before ``cursor``), one bounded read."""
+        from ccx.agy import journal
+        from ccx.ops.conversation_paging import _validate_options
+        _validate_options(source_record_target, max_tool_result_bytes, 1)
+        owner = self._owner(worker)
+        return journal.conversation_page(
+            self._store, owner, cursor=cursor, target=source_record_target,
+            max_tool_result_bytes=max_tool_result_bytes)
 
     def status(self, worker) -> dict:
         owner = self._owner(worker)
@@ -330,7 +414,7 @@ class AgyClient:
             "terminal_only": bool(rec.get("terminalOnly")),
             "state_source": "recorded", "host": "unobserved",
             "loaded": aw.turn_running(self._store, owner.worker_id),
-            "pending_input": None, "last_turn_at": rec.get("lastTurnAt"),
+            "pending_input": pending_input(rec), "last_turn_at": rec.get("lastTurnAt"),
             "managed_turns": stats.get("turns"),
             "requested_model": args.get("model"), "requested_effort": args.get("effort"),
             "observed_model": rec.get("resolvedModel"),

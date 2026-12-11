@@ -10,8 +10,10 @@ from ccx.constants import EXIT_ERROR
 # Commands an agy worker supports; every other worker command is refused.
 SUPPORTED = frozenset({
     "new", "send", "wait", "report", "peek", "stop", "kill", "set", "resume",
-    "context", "models", "steer", "compact", "usage",
+    "context", "models", "steer", "compact", "usage", "answer",
 })
+# Commands the shared code runs for agy targets too (mixed engines allowed).
+SHARED = frozenset({"report", "events", "follow"})
 
 
 def _emit(value) -> None:
@@ -21,6 +23,16 @@ def _emit(value) -> None:
 def _fail(message: str, code: int = EXIT_ERROR) -> None:
     print(message, file=sys.stderr)
     raise SystemExit(code)
+
+
+def _waiting_exit(result: dict) -> None:
+    """Exit 4 when the turn ended on a question, naming how to answer."""
+    if result.get("state") != "waiting":
+        return
+    from ccx.constants import EXIT_WAITING
+    print(f"[ccx] {result['worker']} is waiting for an answer: "
+          f"ccx peek {result['worker']} --status, then ccx answer", file=sys.stderr)
+    raise SystemExit(EXIT_WAITING)
 
 
 def refuse(command: str) -> None:
@@ -67,6 +79,8 @@ def handler(args, store):
         return cmd_models if args.engine == "agy" else None
     if command == "usage":
         return cmd_usage if getattr(args, "engine", None) == "agy" else None
+    if command in SHARED or (command == "peek" and getattr(args, "status", False)):
+        return None
     targets: list[str] = []
     extra = getattr(args, "extra_shorts", None) if command == "peek" else None
     if extra:
@@ -119,6 +133,7 @@ def cmd_new(args) -> None:
     print(result["worker"])
     if wait and result.get("reply") is not None:
         print(result["reply"])
+        _waiting_exit(result)
     elif wait:
         report = result.get("report") or {}
         _fail(f"ccx new: turn did not complete: {report.get('note') or report.get('status')}", 6)
@@ -153,6 +168,32 @@ def cmd_send(args) -> None:
     print(f"delivery_id: {result['delivery_id']}")
     if result["settled"]:
         print(result["reply"] or "")
+        _waiting_exit(result)
+
+
+def cmd_answer(args) -> None:
+    _refuse_flags("answer", args, "notify_parent")
+    from ccx.cli.commands._common import _has_structured_answer_args, _resolve_prompt_source
+    from ccx.errors import CcxError
+    try:
+        text = _resolve_prompt_source(args, "text", "answer",
+                                      required=not _has_structured_answer_args(args))
+    except CcxError as error:
+        _fail(f"ccx answer: {error}", error.exit_code)
+    wait = bool(args.wait)
+    result = _run("answer", lambda: _client().answer(
+        args.target, text, request_id=args.request_id,
+        options=[tuple(pair) for pair in args.option or []] or None,
+        text_answers=[tuple(pair) for pair in args.text_answer or []] or None,
+        wait=wait, timeout=args.timeout))
+    if args.json:
+        _emit(result)
+        return
+    print(result["worker"])
+    print(f"delivery_id: {result['delivery_id']}")
+    if result["settled"]:
+        print(result["reply"] or "")
+        _waiting_exit(result)
 
 
 def cmd_wait(args) -> None:
@@ -172,35 +213,23 @@ def cmd_wait(args) -> None:
         raise SystemExit(6)
     if (result.get("last_turn") or {}).get("status") in ("failed", "interrupted"):
         raise SystemExit(6)
-
-
-def cmd_report(args) -> None:
-    result = _run("report", lambda: _client().report(args.targets[0],
-                                                     max_chars=args.max_chars))
-    if args.json:
-        _emit(result)
-        return
-    if result.get("note"):
-        print(f"[ccx] {result['note']}", file=sys.stderr)
-    print(result["text"])
+    if result["state"] == "waiting":
+        from ccx.constants import EXIT_WAITING
+        raise SystemExit(EXIT_WAITING)
 
 
 def cmd_peek(args) -> None:
     result = _run("peek", lambda: _client().peek(args.target))
-    if args.status:
-        status = _run("peek", lambda: _client().status(args.target))
-        if args.json:
-            _emit(status)
-        else:
-            context = status.get("context") or {}
-            tokens = context.get("tokens_used")
-            print(f"{status['worker']}: {status['state']}"
-                  + (f" ctx={tokens // 1000}k" if isinstance(tokens, int) else ""))
-        return
     if args.json:
         _emit(result)
         return
     print(f"{result['worker']}: {result['state']}  model={result.get('resolved_model') or result.get('model') or 'default'}")
+    pending = result.get("pending_input")
+    if pending:
+        print(f"awaiting=question request_id={pending['request_id']}")
+        for number, question in enumerate(pending["questions"], 1):
+            labels = " | ".join(option["label"] for option in question["options"])
+            print(f"  {number}. {question['question']}" + (f" [{labels}]" if labels else ""))
     last = result.get("last_turn") or {}
     if last.get("status") and result["state"] != "busy":
         print(f"last turn: {last['status']}" + (f" ({last['error']})" if last.get("error") else ""))

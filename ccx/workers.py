@@ -2266,6 +2266,22 @@ def _agy_call(self, name: str, args: tuple, kwargs: dict):
                           turn_ref=params.get("turn_ref"))
     if name == "status":
         return agy.status(worker)
+    if name == "answer":
+        _refuse_agy_options("answer", worker,
+                            fallback_to_send=params.get("fallback_to_send"),
+                            response_id=params.get("response_id"))
+        return agy.answer(worker, params.get("text"), request_id=params.get("request_id"),
+                          options=params.get("options"),
+                          text_answers=params.get("text_answers"),
+                          wait=params.get("wait", False), timeout=params.get("timeout"))
+    if name == "conversation":
+        return agy.conversation(worker,
+                                max_tool_result_bytes=params.get("max_tool_result_bytes"))
+    if name == "conversation_page":
+        return agy.conversation_page(
+            worker, cursor=params.get("cursor"),
+            source_record_target=params.get("source_record_target", 40),
+            max_tool_result_bytes=params.get("max_tool_result_bytes"))
     if name == "context":
         return agy.context(worker)
     if name == "stop":
@@ -2284,13 +2300,14 @@ def _agy_call(self, name: str, args: tuple, kwargs: dict):
     if name == "capabilities":
         return {"engine": "agy", "steer_current_turn": True, "auto_delivery": False,
                 "wait_next_turn": False, "wait_after_turn": False,
-                "wait_known_input": False, "answer_question": False,
+                "wait_known_input": False, "answer_question": True,
                 "respond_elicitation": False}
     raise unsupported(name.replace("_", " "), worker if isinstance(worker, str) else None)
 
 
-# Methods whose agy handling is the engine-neutral code itself.
-_AGY_NEUTRAL = frozenset({"list", "set_name", "summaries", "recap"})
+# Methods whose agy handling is the engine-neutral code itself (the event
+# feed reads agy's own journal through explicit agy branches).
+_AGY_NEUTRAL = frozenset({"list", "set_name", "summaries", "recap", "events", "follow"})
 # Methods whose ``engine`` argument (not a worker) selects agy.
 _AGY_BY_ENGINE = frozenset({"create", "models", "usage", "capabilities"})
 

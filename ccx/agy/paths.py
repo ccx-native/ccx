@@ -44,6 +44,18 @@ def turn_log_path(worker_id: str, turn_id: str, store=None) -> pathlib.Path:
     return turns_dir(worker_id, store) / f"{turn_id}.jsonl"
 
 
+def turn_report_path(worker_id: str, turn_id: str, store=None) -> pathlib.Path:
+    """A settled turn's bounded reply, kept for reading older turns."""
+    from ccx.store.identity import canonical_worker_id
+    canonical_worker_id(turn_id)
+    return turns_dir(worker_id, store) / f"{turn_id}.report.json"
+
+
+def turn_deliveries_path(worker_id: str, turn_id: str, store=None) -> pathlib.Path:
+    """The deliveries a turn sent, in order (its prompt, then steers)."""
+    return turns_dir(worker_id, store) / f"{turn_id}.deliveries.json"
+
+
 def turn_lock_path(worker_id: str, store=None) -> pathlib.Path:
     return worker_dir(worker_id, store) / "turn.lock"
 

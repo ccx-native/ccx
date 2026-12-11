@@ -658,6 +658,29 @@ def _usage_clock(iso_time):
         return "unknown"
 
 
+def _agy_status_row(store, owner) -> dict:
+    """An agy worker's ``peek --status`` row, in the shared row's fields."""
+    import time
+    from ccx.agy.client import AgyClient
+    status = AgyClient(store).status(owner.worker)
+    record = store.record(owner.worker)
+    timestamp = record.get("lastTurnAt")
+    pending = status.get("pending_input")
+    return {
+        "worker": owner.worker, "worker_id": owner.worker_id, "engine": owner.engine,
+        "short": owner.short, "state": status["state"],
+        "native_state": status["native_state"], "state_source": "recorded",
+        "host_status": "unobserved", "loaded": status["loaded"],
+        "pending_input_observed": pending is not None,
+        **({"pending_input": pending} if pending else {}),
+        "turn": status.get("managed_turns"),
+        "last_turn_age_s": (max(0, time.time() - timestamp / 1000)
+                            if type(timestamp) is int and timestamp > 0 else None),
+        "terminal_only": False, "record_revision": status.get("record_revision"),
+        "context": status["context"], "forked_from": None,
+    }
+
+
 def _recorded_peek_pending(owner, rec: dict) -> dict:
     """One recorded-only gate projection for status and conversation peek."""
     if owner.engine == "claude":
@@ -924,6 +947,8 @@ def cmd_peek(args):
         engine, prefix, incomplete = _query(target)
         resolved = _match(target, engine, prefix, store) if incomplete else target
         owner = store.resolve(resolved)
+        if owner.engine == "agy":
+            return _agy_status_row(store, owner)
         rec = store.record(owner.worker)
         lifecycle = rec.get("lifecycle")
         lifecycle = lifecycle if isinstance(lifecycle, dict) else {}

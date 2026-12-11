@@ -128,6 +128,50 @@ def _claude_project(obj: dict[str, Any]) -> dict[str, Any] | None:
     return event
 
 
+# ---- agy ---------------------------------------------------------------------
+
+# agy's journal (ccx.agy.journal) uses Claude's epoch/seq lines; each line's
+# own fields are already the public ones, and its type names the kind.
+_AGY_KINDS = {
+    "state": KIND_STATE,
+    "turn_started": KIND_TURN_STARTED,
+    "turn_ended": KIND_TURN_ENDED,
+    "tool_started": KIND_TOOL_STARTED,
+    "tool_finished": KIND_TOOL_FINISHED,
+    "input_requested": KIND_INPUT_REQUESTED,
+    "input_resolved": KIND_INPUT_RESOLVED,
+    "compact_started": KIND_COMPACT_STARTED,
+    "compact_ended": KIND_COMPACT_ENDED,
+    "error": KIND_ERROR,
+    "delivery_changed": KIND_DELIVERY_CHANGED,
+    "context_changed": KIND_CONTEXT_CHANGED,
+    "message_completed": KIND_MESSAGE_COMPLETED,
+}
+
+
+def _agy_project(obj: dict[str, Any]) -> dict[str, Any] | None:
+    event_type = obj.get("type")
+    if not isinstance(event_type, str):
+        return None
+    event = {key: value for key, value in obj.items() if key not in ("epoch", "seq")}
+    event["kind"] = _AGY_KINDS.get(event_type)
+    turn_id = obj.get("turn_id")
+    if isinstance(turn_id, str) and turn_id:
+        event["turn_ref"] = "ccx-turn:agy:v1:" + turn_id
+    return event
+
+
+def project_line(engine: str, obj: dict[str, Any]) -> dict[str, Any] | None:
+    """One journal line as a feed event, by the engine that wrote it."""
+    if engine == "claude":
+        return _claude_project(obj)
+    if engine == "codex":
+        return _codex_project(obj)
+    if engine == "agy":
+        return _agy_project(obj)
+    raise ValueError(f"no event journal for engine {engine!r}")
+
+
 # ---- Codex -------------------------------------------------------------------
 
 # Codex items that are a tool call, with the name the feed reports for them.
@@ -521,7 +565,7 @@ def decode_cursor(value: str, *, engine: str, short: str) -> dict[str, Any]:
 
 
 def _same_position(engine: str, obj: dict, cursor: dict) -> bool:
-    if engine == "claude":
+    if engine in ("claude", "agy"):
         return _claude_position(obj) == (cursor.get("p"), cursor.get("q"))
     return _codex_position(obj) == cursor.get("q")
 
@@ -549,7 +593,10 @@ def _place(
                            "requested_seq": seq,
                            "first_retained_seq": lines[0].seq}
         return [line for line in lines if line.seq > seq], None
+    if engine not in ("claude", "agy"):
+        raise ValueError(f"no event journal for engine {engine!r}")
     # Claude: seq restarts with every host epoch, and the sidecar spans many.
+    # agy's journal has one epoch; the same placement serves it.
     block = [index for index, line in enumerate(lines) if line.epoch == epoch]
     if not block:
         return lines, {"reason": "cursor_not_retained",
@@ -592,9 +639,7 @@ def _after(
 # ---- reading -----------------------------------------------------------------
 
 def _project(engine: str, line: _Line) -> dict[str, Any] | None:
-    if engine == "claude":
-        return _claude_project(line.obj)
-    return _codex_project(line.obj)
+    return project_line(engine, line.obj)
 
 
 def _envelope(

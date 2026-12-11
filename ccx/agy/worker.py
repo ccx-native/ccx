@@ -19,6 +19,7 @@ import uuid
 from typing import Any
 
 from ccx.agy import paths
+from ccx.agy.journal import Journal
 from ccx.agy.turn import write_json_atomic
 from ccx.errors import (
     DeliveryRejected, InvalidRequest, OperationConflict, SessionUnavailable,
@@ -181,7 +182,8 @@ def observe(store, owner, record: dict | None = None) -> dict:
             interrupted = active
             native = "idle"
     return {"record": record, "native_state": native, "active_turn_id":
-            None if interrupted else active, "interrupted_turn_id": interrupted}
+            None if interrupted else active, "interrupted_turn_id": interrupted,
+            "store": store, "owner": owner}
 
 
 def turn_delivery_ids(store, owner, turn_id: str) -> list[str]:
@@ -195,10 +197,14 @@ def turn_delivery_ids(store, owner, turn_id: str) -> list[str]:
             ids.append(start["deliveryId"])
     except (OSError, ValueError):
         pass
-    for event in turn_events(store, owner, turn_id):
-        delivery_id = event.get("deliveryId")
-        if event.get("type") == "prompt-sent" and isinstance(delivery_id, str) \
-                and delivery_id not in ids:
+    try:
+        with open(paths.turn_deliveries_path(owner.worker_id, turn_id, store),
+                  encoding="utf-8") as handle:
+            sent = json.load(handle).get("deliveryIds")
+    except (OSError, ValueError, AttributeError):
+        sent = None
+    for delivery_id in sent if isinstance(sent, list) else []:
+        if _valid_delivery_id(delivery_id) and delivery_id not in ids:
             ids.append(delivery_id)
     return ids
 
@@ -238,6 +244,21 @@ def _record_interrupted(store, owner, turn_id: str | None) -> None:
     store.mutate_record(owner.worker, patches=patches,
                         expect={"lifecycle.state": "busy",
                                 "lifecycle.activeTurnId": turn_id})
+    if turn_id:
+        try:
+            write_json_atomic(paths.turn_report_path(owner.worker_id, turn_id, store),
+                              {**patches["lastReport"], "error": error})
+        except OSError:
+            pass
+    events = Journal(store, owner.worker_id)
+    events.record({"type": "turn-end", "turn_id": turn_id, "ts_ms": now,
+                   "status": "interrupted", "usage": None})
+    for delivery in (patches.get("lastTurn") or {}).get("deliveries") or []:
+        events.event("delivery_changed", turn_id=turn_id,
+                     delivery_id=delivery["deliveryId"], status=delivery["status"])
+    events.event("turn_ended", turn_id=turn_id, outcome="interrupted",
+                 status="interrupted", error=error)
+    events.event("state", **{"from": "busy", "to": "idle"})
 
 
 # --- deliveries --------------------------------------------------------------
@@ -317,7 +338,8 @@ def _duplicate(doc: dict) -> dict:
 
 def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
                kind: str = "prompt", caps: dict | None = None,
-               cap_group: str | None = None) -> dict:
+               cap_group: str | None = None,
+               answers_request_id: str | None = None) -> dict:
     """Start one turn for an idle worker, or report this delivery if it exists.
 
     Refused while another turn runs. Under the worker's lock: a delivery id
@@ -325,6 +347,10 @@ def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
     never reached agy (``queued`` or ``not-delivered``), when it starts now; one
     that may have reached agy and was lost (``unknown``) is refused. The prompt
     text goes to the delivery file, never to argv or the environment.
+
+    A worker waiting on a question takes any prompt as its answer and the
+    question is cleared; ``answers_request_id`` (from ``answer``) must name
+    that question.
     """
     if not isinstance(text, str) or not text.strip():
         raise InvalidRequest("prompt text is required")
@@ -375,6 +401,16 @@ def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
             if status not in ("queued", "not-delivered"):
                 return _duplicate(existing)
         previous_state = lifecycle.get("state")
+        question = record.get("pendingQuestion") if previous_state == "waiting" else None
+        question = question if isinstance(question, dict) else None
+        if answers_request_id is not None and (
+                question is None or question.get("requestId") != answers_request_id):
+            raise DeliveryRejected(
+                f"agy worker {owner.short} is not waiting on question "
+                f"{answers_request_id}; nothing was sent",
+                short=owner.short, reason="stale_request", state=previous_state,
+                refusal="stale_request", delivery_id=delivery_id,
+                delivery_status="prepared")
         turn_id = str(uuid.uuid4())
         now = _now_ms()
         delivery = {
@@ -387,14 +423,18 @@ def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
         write_json_atomic(paths.delivery_path(worker_id, delivery_id, store), delivery)
         write_json_atomic(paths.turns_dir(worker_id, store) / f"{turn_id}.start.json",
                           {"turnId": turn_id, "deliveryId": delivery_id, "kind": kind,
-                           "createdAtMs": now,
+                           "createdAtMs": now, "fromState": previous_state,
+                           **({"answers": {"requestId": question.get("requestId"),
+                                           "freeText": answers_request_id is None}}
+                              if question else {}),
                            **({"caps": caps, "capGroup": cap_group} if caps else {})})
         from ccx.store.root import RecordConflict
         try:
             store.mutate_record(
                 owner.worker,
                 patches={"lifecycle.state": "busy", "lifecycle.since": now,
-                         "lifecycle.activeTurnId": turn_id, "lifecycle.lastError": None},
+                         "lifecycle.activeTurnId": turn_id, "lifecycle.lastError": None,
+                         "pendingQuestion": None},
                 expect={"lifecycle.state": previous_state})
         except RecordConflict as exc:
             delivery.update(status="not-delivered", updatedAtMs=_now_ms())
@@ -408,7 +448,8 @@ def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
             # The turn never ran, and we still hold the lock: undo it.
             store.mutate_record(owner.worker, patches={
                 "lifecycle.state": previous_state or "idle", "lifecycle.since": _now_ms(),
-                "lifecycle.activeTurnId": None, "lifecycle.lastError": failure},
+                "lifecycle.activeTurnId": None, "lifecycle.lastError": failure,
+                "pendingQuestion": question},
                 expect={"lifecycle.activeTurnId": turn_id})
             delivery.update(status="not-delivered", updatedAtMs=_now_ms())
             write_json_atomic(paths.delivery_path(worker_id, delivery_id, store), delivery)
@@ -478,11 +519,7 @@ def last_turn_view(record: dict, interrupted_turn_id: str | None = None) -> dict
 
 
 def turn_result(seen: dict, turn_id: str) -> dict:
-    """One turn's outcome and reply, only if that turn is the one recorded.
-
-    agy workers keep the latest turn only; an older turn reads as
-    ``superseded`` with no reply, never as a later turn's text.
-    """
+    """One turn's outcome and reply; an older turn's from its stored report."""
     record = seen["record"]
     last = record.get("lastTurn") if isinstance(record.get("lastTurn"), dict) else {}
     rep = record.get("lastReport") if isinstance(record.get("lastReport"), dict) else {}
@@ -490,10 +527,26 @@ def turn_result(seen: dict, turn_id: str) -> dict:
         return {"latest": True, "status": "interrupted", "reply": None,
                 "error": "the turn process exited without settling the turn"}
     if last.get("turnId") != turn_id:
-        return {"latest": False, "status": None, "reply": None, "error": None}
+        older = None
+        if seen.get("store") is not None:
+            older = turn_report(seen["store"], seen["owner"], turn_id)
+        older = older or {}
+        return {"latest": False, "status": older.get("status"), "reply": older.get("text"),
+                "error": older.get("error")}
     reply = rep.get("text") if rep.get("turnId") == turn_id else None
     return {"latest": True, "status": last.get("status"), "error": last.get("error"),
             "reply": reply}
+
+
+def turn_report(store, owner, turn_id: str) -> dict | None:
+    """A settled turn's stored reply, or None if it has none."""
+    try:
+        with open(paths.turn_report_path(owner.worker_id, turn_id, store),
+                  encoding="utf-8") as handle:
+            value = json.load(handle)
+    except (OSError, ValueError, InvalidRequest):
+        return None
+    return value if isinstance(value, dict) and value.get("turnId") == turn_id else None
 
 
 # --- reads -------------------------------------------------------------------
@@ -504,12 +557,18 @@ def report(store, owner, *, max_chars: int | None = None,
     record = seen["record"]
     rep = record.get("lastReport") if isinstance(record.get("lastReport"), dict) else None
     last = record.get("lastTurn") if isinstance(record.get("lastTurn"), dict) else None
+    notes = []
     if turn_ref_value is not None:
         wanted = turn_ref_value.removeprefix(TURN_REF_PREFIX)
         if not rep or rep.get("turnId") != wanted:
-            raise InvalidRequest(
-                "agy workers keep only the latest reply; that turn is not the latest")
-    notes = []
+            rep = turn_report(store, owner, wanted)
+            if rep is None:
+                raise InvalidRequest(f"agy worker {owner.short} has no stored reply for "
+                                     f"turn {turn_ref_value}")
+            last = None  # an older turn: the latest turn's state is not its note
+            seen = {**seen, "native_state": None, "interrupted_turn_id": None}
+            if rep.get("error") and rep.get("status") != "completed":
+                notes.append(f"turn {rep.get('status')}: {rep.get('error')}")
     if seen["native_state"] == "busy":
         notes.append("a newer turn is running; this is the previous reply")
     if seen["interrupted_turn_id"]:
@@ -535,23 +594,10 @@ def report(store, owner, *, max_chars: int | None = None,
 
 
 def turn_events(store, owner, turn_id: str, *, limit: int | None = None) -> list[dict]:
-    path = paths.turn_log_path(owner.worker_id, turn_id, store)
-    try:
-        with open(path, encoding="utf-8") as handle:
-            lines = handle.readlines()
-    except OSError:
-        return []
-    if limit is not None:
-        lines = lines[-limit:]
-    events = []
-    for line in lines:
-        try:
-            value = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(value, dict):
-            events.append(value)
-    return events
+    """The last whole lines of a turn's log (a bounded tail, never the whole file)."""
+    from ccx.agy.journal import turn_tail
+    events = turn_tail(store, owner, turn_id)
+    return events[-limit:] if limit is not None else events
 
 
 def peek_view(store, owner, *, limit: int = 400) -> dict:
@@ -771,7 +817,10 @@ def stop(store, owner) -> dict:
     try:
         reply = control(store, owner, {"op": "stop"})
     except SessionUnavailable:
-        if turn_running(store, owner.worker_id):
+        # The settled record is written just before the lock is let go.
+        after = observe(store, owner)
+        if after["native_state"] == "busy" and \
+                after["active_turn_id"] == seen["active_turn_id"]:
             raise
         # The turn settled on its own meanwhile.
         return {"requested": False, "accepted": False, "turn_id": None,
@@ -819,23 +868,34 @@ def kill(store, owner, *, timeout: float = 15.0) -> dict:
             lifecycle = store.record(owner.worker).get("lifecycle") or {}
         if lifecycle.get("state") != "dead":
             store.mutate_record(owner.worker, patches={
-                "lifecycle.state": "dead", "lifecycle.since": _now_ms()},
+                "lifecycle.state": "dead", "lifecycle.since": _now_ms(),
+                "pendingQuestion": None},
                 expect={"lifecycle.state": lifecycle.get("state")})
+            Journal(store, owner.worker_id).event(
+                "state", **{"from": lifecycle.get("state"), "to": "dead"})
     finally:
         os.close(lock_fd)
     return {"killed_turn_id": killed_turn, "state": "dead"}
 
 
 def revive(store, owner) -> dict:
-    """Promptless revival: agy keeps nothing running between turns."""
-    record = store.record(owner.worker)
-    lifecycle = record.get("lifecycle") or {}
+    """Promptless revival: agy keeps nothing running between turns.
+
+    Writes only under the worker's turn lock, as every journal writer does.
+    """
     resumed = False
-    if lifecycle.get("state") == "dead":
-        store.mutate_record(owner.worker, patches={
-            "lifecycle.state": "idle", "lifecycle.since": _now_ms()},
-            expect={"lifecycle.state": "dead"})
-        resumed = True
+    lock_fd = _open_lock(store, owner.worker_id, create=True)
+    try:
+        if _take_lock(store, owner, lock_fd):
+            lifecycle = store.record(owner.worker).get("lifecycle") or {}
+            if lifecycle.get("state") == "dead":
+                store.mutate_record(owner.worker, patches={
+                    "lifecycle.state": "idle", "lifecycle.since": _now_ms()},
+                    expect={"lifecycle.state": "dead"})
+                Journal(store, owner.worker_id).event("state", **{"from": "dead", "to": "idle"})
+                resumed = True
+    finally:
+        os.close(lock_fd)
     seen = observe(store, owner)
     binding = seen["record"].get("agySession") or {}
     return {"session_id": binding.get("sessionId"), "state": seen["native_state"],

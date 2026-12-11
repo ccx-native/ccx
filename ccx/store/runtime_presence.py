@@ -46,9 +46,15 @@ _BOOTING = frozenset({"booting", "resuming", "starting"})
 
 def _lease_file(store, engine: str, worker_id: str) -> os.stat_result | None | bool:
     """The lease file's stat, None when it was never created, False if untrusted."""
-    parts, name = ((("runtime-metadata", "host-locks"), worker_id + ".lease.lock")
-                   if engine == "claude" else
-                   (("runtime-metadata", "pid"), "codexd.lease.lock"))
+    if engine == "claude":
+        parts, name = ("runtime-metadata", "host-locks"), worker_id + ".lease.lock"
+    elif engine == "codex":
+        parts, name = ("runtime-metadata", "pid"), "codexd.lease.lock"
+    elif engine == "agy":
+        # An agy worker's runtime is its turn process, which holds turn.lock.
+        parts, name = ("workers", "agy", worker_id), "turn.lock"
+    else:
+        raise ValueError(f"no runtime lease for engine {engine!r}")
     try:
         with store._gen(*parts) as directory:
             info = os.stat(name, dir_fd=directory, follow_symlinks=False)
@@ -90,6 +96,8 @@ def lease(store, engine: str, worker_id: str, record: dict | None) -> str:
     if engine == "claude":
         lifecycle = (record or {}).get("lifecycle") or {}
         pid, start = lifecycle.get("hostPid"), lifecycle.get("hostStart")
+    elif engine == "agy":
+        pid, start = None, None  # the turn lock is the whole story
     else:
         pid, start = _codexd_identity(store)
     # A free lease next to a recorded process that is still alive is a start

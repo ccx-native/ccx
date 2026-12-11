@@ -1822,7 +1822,7 @@ class GenerationStore:
                 "compactCount", "evidence", "tokenUsage", "historyKnownEmpty",
                 "nativeArchive", "resolvedModel", "parentNotifyFences",
                 "lastTurnError", "pendingSend", "lastConversation", "nativeTurnStart",
-                "quotaStop", "agySession",
+                "quotaStop", "agySession", "pendingQuestion",
             )):
             return parts
         if (len(parts) == 2 and parts[0] in (

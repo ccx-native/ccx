@@ -48,6 +48,12 @@ class TurnCancelled(Exception):
     """A stop or kill arrived before the prompt reached agy."""
 
 
+TURN_REF = "ccx-turn:agy:v1:"
+# A turn's status as the event feed's outcome (Codex's words).
+FEED_OUTCOME = {"completed": "completed", "failed": "failed", "interrupted": "interrupted",
+                "cancelled": "interrupted", "budget-stopped": "interrupted"}
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -92,18 +98,24 @@ def choose_permission(options: list) -> dict | None:
 class Answers:
     """Split a turn's agent text into answers: text broken by tool work."""
 
-    def __init__(self):
+    def __init__(self, on_complete=None):
         self.done: list[str] = []
         self._current: list[str] = []
+        self._on_complete = on_complete
 
     def add(self, text: str) -> None:
         self._current.append(text)
 
-    def boundary(self) -> None:
+    def boundary(self, **context) -> bool:
+        """End the current answer; True when it had text."""
         text = "".join(self._current)
         self._current = []
-        if text.strip():
-            self.done.append(text)
+        if not text.strip():
+            return False
+        self.done.append(text)
+        if self._on_complete is not None:
+            self._on_complete(text, **context)
+        return True
 
     def all(self) -> list[str]:
         self.boundary()
@@ -145,7 +157,13 @@ class TurnRun:
         self._wake = threading.Condition(self._lock)
         # Serializes prompt writes; never held with _lock across a pipe write.
         self._send_lock = threading.Lock()
-        self.answers = Answers()
+        from ccx.agy.journal import Journal
+        self.journal = Journal(store, owner.worker_id)
+        self.answers = Answers(on_complete=self._answer_completed)
+        self.answer_count = 0
+        self.sent_ids: list[str] = []
+        self.tools: dict[str, dict] = {}  # toolCallId -> last known state, in start order
+        self.kind = "prompt"
         # requestId -> {"deliveryId", "pending", "kind", "sentAtMs"}
         self.outstanding: dict[int, dict] = {}
         self.deliveries: dict[str, dict] = {}  # deliveryId -> outcome facts
@@ -213,8 +231,10 @@ class TurnRun:
                 content = update.get("content")
                 if isinstance(content, dict) and isinstance(content.get("text"), str):
                     self.answers.add(content["text"])
-            elif kind in ("tool_call", "tool_call_update", "agent_thought_chunk",
-                          "user_message_chunk"):
+            elif kind in ("tool_call", "tool_call_update"):
+                self.answers.boundary()
+                self._tool_update(update)
+            elif kind in ("agent_thought_chunk", "user_message_chunk"):
                 self.answers.boundary()
             elif kind == "usage_update":
                 used, size = update.get("used"), update.get("size")
@@ -232,6 +252,81 @@ class TurnRun:
                     self.patch({"context": dict(self.context)})
                 except Exception:
                     pass  # context is advisory; never fail the turn on it
+                from ccx.ops.context_events import snapshot
+                self.journal.event("context_changed", turn_id=self.turn_id, context=snapshot(
+                    {**self.context, "as_of_turn_ref": TURN_REF + self.turn_id,
+                     "reason": "usage-update"}))
+
+    def _answer_completed(self, text: str, usage: dict | None = None) -> None:
+        """One finished answer: a conversation record and a wake event."""
+        from ccx.agy import journal
+        self.answer_count += 1
+        item_id = f"{self.turn_id}:a{self.answer_count}"
+        self.journal.record(journal.record_line(
+            self.turn_id, item_id,
+            [journal.assistant_item(item_id, text, self.resolved_model)],
+            usage=journal.usage_block(usage)))
+        self.journal.event("message_completed", turn_id=self.turn_id, item_id=item_id,
+                           phase=None, delivery=None, question_count=None)
+
+    def _tool_update(self, update: dict) -> None:
+        """Track one tool call (caller holds ``_lock``); journal start and end."""
+        from ccx.agy import journal
+        from ccx.ops.event_feed import _preview
+        call_id = update.get("toolCallId")
+        if not isinstance(call_id, str):
+            return
+        state = self.tools.get(call_id)
+        new = state is None
+        if new:
+            state = self.tools[call_id] = {"toolCallId": call_id, "startedMs": _now_ms()}
+        for key in ("name", "title", "kind", "status", "rawOutput", "content"):
+            if update.get(key) is not None:
+                state[key] = update[key]
+        args = update.get("args") if isinstance(update.get("args"), dict) else update.get("rawInput")
+        if isinstance(args, dict):
+            state["args"] = args
+        name = state.get("name") or state.get("title")
+        if new:
+            self.journal.event("tool_started", turn_id=self.turn_id, tool_use_id=call_id,
+                               tool=name, input_preview=_preview(state.get("args")))
+        if state.get("status") in ("completed", "failed") and not state.get("finished"):
+            state["finished"] = True
+            item = journal.tool_item(state)
+            raw = state.get("rawOutput")
+            self.journal.event(
+                "tool_finished", turn_id=self.turn_id, tool_use_id=call_id, tool=name,
+                ok=not item["result"]["isError"], status=state.get("status"),
+                duration_ms=_now_ms() - state["startedMs"],
+                result_preview=_preview(raw.get("output") if isinstance(raw, dict)
+                                        and "output" in raw else raw))
+            self.journal.record(journal.record_line(
+                self.turn_id, call_id, [item], timestamp_ms=state["startedMs"],
+                duration_ms=_now_ms() - state["startedMs"]))
+
+    def pending_question(self) -> dict | None:
+        """The question a turn ended on: its last tool call, a pending ask_question."""
+        if not self.tools:
+            return None
+        last = self.tools[next(reversed(self.tools))]
+        if ((last.get("name") or last.get("title")) != "ask_question"
+                or last.get("finished") or last.get("status") not in ("pending", "in_progress")):
+            return None
+        raw = (last.get("args") or {}).get("questions")
+        questions = []
+        for entry in raw if isinstance(raw, list) else []:
+            if isinstance(entry, dict) and isinstance(entry.get("question"), str):
+                options = entry.get("options") if isinstance(entry.get("options"), list) else []
+                questions.append({
+                    "question": entry["question"],
+                    "options": [option for option in options if isinstance(option, str)],
+                    "is_multi_select": bool(entry.get("is_multi_select")),
+                })
+        if not questions:
+            return None
+        return {"requestId": f"{self.turn_id}:{last['toolCallId']}", "turnId": self.turn_id,
+                "toolCallId": last["toolCallId"], "questions": questions,
+                "askedAtMs": _now_ms()}
 
     def on_request(self, method: str, params: dict) -> Any:
         if method == "session/request_permission":
@@ -250,8 +345,17 @@ class TurnRun:
 
     def on_response(self, pending) -> None:
         if pending.method == "session/prompt":
+            response = getattr(pending, "_response", None) or {}
+            result = response.get("result") if isinstance(response, dict) else None
+            usage = result.get("usage") if isinstance(result, dict) else None
             with self._lock:
-                self.answers.boundary()  # a merged turn's answers stay apart
+                # A merged turn's answers stay apart; the prompt's usage goes
+                # with its last answer, or on its own record if there was none.
+                if not self.answers.boundary(usage=usage) and isinstance(usage, dict):
+                    from ccx.agy import journal
+                    self.journal.record(journal.record_line(
+                        self.turn_id, f"{self.turn_id}:usage{pending.id}", [],
+                        usage=journal.usage_block(usage)))
 
     def on_close(self) -> None:
         with self._lock:
@@ -398,6 +502,18 @@ class TurnRun:
                     self._wake.notify_all()
                 self.mark("prompt-sent", deliveryId=delivery_id, requestId=pending.id,
                           kind=kind)
+                self.sent_ids.append(delivery_id)
+                try:
+                    write_json_atomic(paths.turn_deliveries_path(
+                        self.owner.worker_id, self.turn_id, self.store),
+                        {"turnId": self.turn_id, "deliveryIds": list(self.sent_ids)})
+                except OSError:
+                    pass  # the turn log still lists it
+                from ccx.agy import journal
+                self.journal.record(journal.record_line(
+                    self.turn_id, delivery_id, [journal.user_item(delivery_id, text, kind)]))
+                self.journal.event("delivery_changed", turn_id=self.turn_id,
+                                   delivery_id=delivery_id, status="sent")
                 self.client.start(pending, {
                     "sessionId": self.session_id,
                     "prompt": [{"type": "text", "text": text}],
@@ -735,10 +851,15 @@ class TurnRun:
             "permissionsGranted": sum(1 for item in self.permissions
                                       if item["decision"] == "allow"),
         }
-        final_state = "dead" if self.kill_requested else "idle"
+        question = self.pending_question() if status == "completed" else None
+        if question is not None:
+            question["text"] = report["text"]
+        final_state = ("dead" if self.kill_requested
+                       else "waiting" if question is not None else "idle")
         lifecycle = {
             "lifecycle.state": final_state, "lifecycle.since": now,
             "lifecycle.activeTurnId": None, "lifecycle.lastError": error,
+            "pendingQuestion": question,
         }
         patches: dict[str, Any] = {
             **lifecycle, "lastTurn": last_turn, "lastTurnAt": now,
@@ -757,6 +878,14 @@ class TurnRun:
                 increments[f"stats.{key}"] = value
         self.mark("turn-end", status=status, error=error, answers=len(answers),
                   text="".join(answers[-1:]) if report["textTruncated"] else None)
+        self._journal_settle(status, error, now, final_state, question)
+        try:
+            write_json_atomic(paths.turn_report_path(self.owner.worker_id, self.turn_id,
+                                                     self.store),
+                              {"turnId": self.turn_id, "completedAt": now, "status": status,
+                               "error": error, **report})
+        except OSError:
+            pass  # only older-turn reads lose it
         for delivery_id, facts in self.deliveries.items():
             try:
                 self._update_delivery(delivery_id, status=facts.get("status"),
@@ -779,6 +908,41 @@ class TurnRun:
                                "status": status, "text": "", "earlierAnswers": [],
                                "note": note},
             })
+
+    def _journal_settle(self, status, error, now, final_state, question) -> None:
+        """The settled turn's events and conversation end marker."""
+        from ccx.agy import journal
+        for tool in self.tools.values():  # calls agy never finished
+            if not tool.get("finished"):
+                asked = question is not None and tool["toolCallId"] == question["toolCallId"]
+                # The question stays pending; anything else ended with the turn.
+                tool["status"] = "pending" if asked else "cancelled"
+                self.journal.record(journal.record_line(
+                    self.turn_id, tool["toolCallId"], [journal.tool_item(tool)],
+                    timestamp_ms=tool["startedMs"]))
+        if error and status != "completed":
+            self.journal.record(journal.record_line(
+                self.turn_id, f"{self.turn_id}:error", [journal.error_item(error)]))
+        self.journal.record({"type": "turn-end", "turn_id": self.turn_id, "ts_ms": now,
+                             "status": status,
+                             "usage": journal.usage_block(self.usage_totals or None)})
+        for delivery_id, facts in self.deliveries.items():
+            self.journal.event("delivery_changed", turn_id=self.turn_id,
+                               delivery_id=delivery_id, status=facts.get("status"))
+        if self.kind == "compact":
+            self.journal.event("compact_ended", turn_id=self.turn_id,
+                               outcome="completed" if status == "completed" else
+                               "failed" if status == "failed" else "unknown")
+        if question is not None:
+            self.journal.event(
+                "input_requested", turn_id=self.turn_id, request_id=question["requestId"],
+                native_request_id=question["toolCallId"],
+                request={"kind": "question", "turnId": self.turn_id,
+                         "questions": question["questions"]})
+        self.journal.event("turn_ended", turn_id=self.turn_id,
+                           outcome=FEED_OUTCOME.get(status, "unknown"), status=status,
+                           error=error)
+        self.journal.event("state", **{"from": "busy", "to": final_state})
 
     def shutdown(self) -> None:
         """End agy; the socket stays up so a kill can still hurry it."""
@@ -812,11 +976,23 @@ class TurnRun:
         delivery_id = start["deliveryId"]
         delivery = _read_json(self._delivery_file(delivery_id))
         text, kind = delivery["text"], start.get("kind", "prompt")
+        self.kind = kind
         self.start_socket()
         with self._lock:
             self.deliveries[delivery_id] = {"status": "queued", "kind": kind}
         self.mark("turn-start", turnId=self.turn_id, pid=os.getpid(),
                   deliveryId=delivery_id, kind=kind)
+        self.journal.record({"type": "turn-start", "turn_id": self.turn_id,
+                             "ts_ms": self.started_ms, "kind": kind})
+        self.journal.event("state", **{"from": start.get("fromState") or "idle", "to": "busy"})
+        self.journal.event("turn_started", turn_id=self.turn_id, kind=kind)
+        if start.get("answers"):
+            self.journal.event("input_resolved", turn_id=self.turn_id,
+                               request_id=start["answers"].get("requestId"),
+                               request_kind="question", decision="answered")
+        if kind == "compact":
+            self.journal.event("compact_started", turn_id=self.turn_id,
+                               operation_id=delivery_id)
         from ccx.agy.runtime import session_open_in_agy
         binding = self.record.get("agySession")
         session_id = binding.get("sessionId") if isinstance(binding, dict) else None
