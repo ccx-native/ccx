@@ -2226,7 +2226,7 @@ def _agy_call(self, name: str, args: tuple, kwargs: dict):
     agy = AgyClient(self._uuid_store)
     worker = params.get("worker")
     if name == "create":
-        _refuse_agy_options("create", None, caps=params.get("caps"),
+        _refuse_agy_options("create", None,
                             variables=params.get("variables"),
                             variables_from=params.get("variables_from"))
         if params.get("permissions") not in (None, "full"):
@@ -2234,13 +2234,28 @@ def _agy_call(self, name: str, args: tuple, kwargs: dict):
         return agy.create(cwd=params["cwd"], name=params.get("name"),
                           model=params.get("model"), effort=params.get("effort"),
                           prompt=params.get("prompt"), worker_id=params.get("worker_id"),
-                          wait=params.get("wait", False), timeout=params.get("timeout"))
+                          wait=params.get("wait", False), timeout=params.get("timeout"),
+                          caps=params.get("caps"))
     if name == "send":
-        _refuse_agy_options("send", worker, caps=params.get("caps"),
+        _refuse_agy_options("send", worker,
                             variables=params.get("variables"),
                             variables_from=params.get("variables_from"))
         return agy.send(worker, params["text"], wait=params.get("wait", True),
-                        timeout=params.get("timeout"), delivery_id=params.get("delivery_id"))
+                        timeout=params.get("timeout"), delivery_id=params.get("delivery_id"),
+                        caps=params.get("caps"))
+    if name == "steer":
+        return agy.steer(worker, params["text"], timeout=params.get("timeout"),
+                         caps=params.get("caps"), delivery_id=params.get("delivery_id"))
+    if name == "compact":
+        return agy.compact(worker, wait=params.get("wait", True),
+                           timeout=params.get("timeout"),
+                           operation_id=params.get("operation_id"))
+    if name == "compact_status":
+        return agy.compact_status(worker, params["operation_id"])
+    if name == "usage":
+        if params.get("include_tokens"):
+            raise unsupported("account token-activity reporting", None)
+        return agy.usage()
     if name == "wait":
         _refuse_agy_options("wait", worker, next_turn=params.get("next_turn"),
                             after_turn=params.get("after_turn"),
@@ -2267,7 +2282,7 @@ def _agy_call(self, name: str, args: tuple, kwargs: dict):
     if name == "models":
         return [_agy_models_catalog(bool(params.get("refresh")))]
     if name == "capabilities":
-        return {"engine": "agy", "steer_current_turn": False, "auto_delivery": False,
+        return {"engine": "agy", "steer_current_turn": True, "auto_delivery": False,
                 "wait_next_turn": False, "wait_after_turn": False,
                 "wait_known_input": False, "answer_question": False,
                 "respond_elicitation": False}

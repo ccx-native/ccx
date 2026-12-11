@@ -132,8 +132,8 @@ def cmd_shutdown(args) -> None:
     if args.json:
         print(json.dumps(result, indent=2))
     else:
-        for engine in ("claude", "codex"):
-            for row in result[engine]:
+        for engine in ("claude", "codex", "agy"):
+            for row in result.get(engine, []):
                 label = f" ({row['name']})" if row.get("name") else ""
                 print(f"{row['worker']}{label}: {row['action']}")
         print(f"codexd: {result['codexd']}")

@@ -37,6 +37,7 @@ CLOSE_TIMEOUT_S = 5.0
 KILL_GRACE_S = 5.0
 CONTEXT_PATCH_INTERVAL_S = 2.0
 AGENT_EXIT_GRACE_S = 1.0
+CAP_POLL_S = float(os.environ.get("CCX_AGY_CAP_POLL_S") or 60.0)
 # Text plus earlier answers, as JSON, kept in the record (the full text stays
 # in the turn's JSONL). Same budget as Codex reports, well inside the 4 MiB
 # record limit.
@@ -160,6 +161,8 @@ class TurnRun:
         self.agent_closed = False
         self.cancel_requested = False
         self.kill_requested = False
+        self.shutdown_requested = False  # ccx shutdown: end the turn, keep the worker
+        self.cap_trip: tuple | None = None  # (window, used, cap, group)
         self.terminated = False  # we ended agy ourselves (kill)
         self.settling = False
         self.start_error: str | None = None
@@ -399,8 +402,10 @@ class TurnRun:
                     result, error, closed = None, str(exc), False
                 usage = result.get("usage") if isinstance(result, dict) else None
                 stop = result.get("stopReason") if isinstance(result, dict) else None
-                superseded = (result is not None and usage is None
-                              and bool(self.outstanding))
+                # Resolved while a later prompt is still out: agy merged it
+                # into that one. (agy 1.5.29 may or may not report usage here.)
+                superseded = (result is not None and stop != "cancelled"
+                              and any(other > request_id for other in self.outstanding))
                 outcome = ("unknown" if closed else "error" if result is None
                            else "superseded" if superseded else "resolved")
                 if isinstance(usage, dict):
@@ -508,27 +513,71 @@ class TurnRun:
                         or self.session_id is None or not self.outstanding):
                     return {"ok": True, "accepted": False, "reason": "turn is ending",
                             "turnId": self.turn_id}
+                self.deliveries[delivery_id] = {"status": "queued", "kind": "steer"}
+            import hashlib
+            write_json_atomic(self._delivery_file(delivery_id), {
+                "deliveryId": delivery_id, "turnId": self.turn_id, "kind": "steer",
+                "text": text, "textSha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                "status": "queued", "createdAtMs": _now_ms()})
+            self.mark("steer-accepted", deliveryId=delivery_id)
             try:
                 request_id = self.send_prompt(delivery_id, text, kind="steer")
             except (AcpClosed, TurnCancelled):
+                with self._lock:
+                    self.deliveries[delivery_id]["status"] = "not-delivered"
+                self._update_delivery(delivery_id, status="not-delivered")
                 return {"ok": True, "accepted": False, "reason": "turn is ending",
                         "turnId": self.turn_id}
             return {"ok": True, "accepted": True, "requestId": request_id,
                     "turnId": self.turn_id}
-        if op in ("stop", "kill"):
+        if op in ("stop", "kill", "shutdown"):
             with self._lock:
                 ending = self.settling
                 self.cancel_requested = True
                 if op == "kill":
                     self.kill_requested = True
+                elif op == "shutdown":
+                    self.shutdown_requested = True
                 self._wake.notify_all()
             self.mark("control", op=op)
             self._send_cancel()
-            if op == "kill":
+            if op != "stop":
                 threading.Thread(target=self._kill_after_grace, daemon=True).start()
-            return {"ok": True, "accepted": not ending or op == "kill",
+            return {"ok": True, "accepted": not ending or op != "stop",
                     "turnId": self.turn_id}
         return {"ok": False, "error": f"unknown op {op!r}"}
+
+    def _watch_caps(self, caps: dict, group_name: str) -> None:
+        """Poll agy's usage; cancel the turn when a cap on its group trips.
+
+        Missing or unreadable usage fails open, as for the other engines.
+        """
+        from ccx.agy import usage
+        while True:
+            deadline = time.monotonic() + CAP_POLL_S
+            while time.monotonic() < deadline:
+                with self._lock:
+                    if self.settling or self.cancel_requested:
+                        return
+                time.sleep(min(0.5, CAP_POLL_S))
+            try:
+                data = usage.read_usage(max_age=CAP_POLL_S / 2)
+            except Exception as error:
+                self.mark("cap-check-failed", error=str(error))
+                continue
+            group = next((g for g in usage.groups(data) if g["name"] == group_name), None)
+            trip = usage.cap_tripped(group, caps) if group is not None else None
+            if trip is None:
+                continue
+            with self._lock:
+                if self.settling:
+                    return
+                self.cap_trip = (*trip, group_name)
+                self.cancel_requested = True
+            self.mark("cap-tripped", window=trip[0], used=trip[1], cap=trip[2],
+                      group=group_name)
+            self._send_cancel()
+            return
 
     def _send_cancel(self) -> None:
         with self._lock:
@@ -582,6 +631,12 @@ class TurnRun:
         if not any(status not in ("queued", "not-delivered") for status in statuses):
             return "cancelled", None  # stopped before the prompt was written
         if "cancelled" in stops or (self.terminated and "unknown" in statuses):
+            if self.cap_trip is not None:
+                window, used, cap, group = self.cap_trip
+                return "budget-stopped", (f"usage cap {window} reached for {group}: "
+                                          f"{used:g}% used, cap {cap:g}%")
+            if self.shutdown_requested:
+                return "cancelled", "ended by ccx shutdown"
             return "cancelled", None
         if "unknown" in statuses or "sent" in statuses:
             return "interrupted", "agy exited before the turn finished"
@@ -712,6 +767,10 @@ class TurnRun:
                 response = self.open_session()
                 self.apply_config(response)
                 self.send_prompt(delivery_id, text, kind=kind)
+                caps, group = start.get("caps"), start.get("capGroup")
+                if isinstance(caps, dict) and caps and isinstance(group, str):
+                    threading.Thread(target=self._watch_caps, args=(caps, group),
+                                     daemon=True).start()
                 self.wait_until_settled()
         except TurnCancelled:
             pass

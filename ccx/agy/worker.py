@@ -62,7 +62,7 @@ def turn_ref(turn_id: str | None) -> str | None:
 def create(*, cwd: str, name: str | None = None, model: str | None = None,
            effort: str | None = None, worker_id: str | None = None,
            prompt: str | None = None, delivery_id: str | None = None,
-           store=None) -> dict:
+           store=None, before_turn=None) -> dict:
     """Record a new agy worker; start its first turn when given a prompt.
 
     No agy process runs until the first prompt: the session is created then.
@@ -128,8 +128,11 @@ def create(*, cwd: str, name: str | None = None, model: str | None = None,
     result: dict[str, Any] = {"worker": worker, "worker_id": chosen, "engine": ENGINE,
                               "short": chosen[:8], "created": True, "turn": None}
     if prompt is not None:
-        result["turn"] = start_turn(store, store.resolve(worker), prompt,
-                                    delivery_id=delivery_id or "create:initial")
+        owner = store.resolve(worker)
+        # e.g. a usage-cap check, which needs the published record
+        options = before_turn(owner) if before_turn is not None else {}
+        result["turn"] = start_turn(store, owner, prompt,
+                                    delivery_id=delivery_id or "create:initial", **options)
     return result
 
 
@@ -312,7 +315,8 @@ def _duplicate(doc: dict) -> dict:
 
 
 def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
-               kind: str = "prompt") -> dict:
+               kind: str = "prompt", caps: dict | None = None,
+               cap_group: str | None = None) -> dict:
     """Start one turn for an idle worker, or report this delivery if it exists.
 
     Refused while another turn runs. Under the worker's lock: a delivery id
@@ -382,7 +386,8 @@ def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
         write_json_atomic(paths.delivery_path(worker_id, delivery_id, store), delivery)
         write_json_atomic(paths.turns_dir(worker_id, store) / f"{turn_id}.start.json",
                           {"turnId": turn_id, "deliveryId": delivery_id, "kind": kind,
-                           "createdAtMs": now})
+                           "createdAtMs": now,
+                           **({"caps": caps, "capGroup": cap_group} if caps else {})})
         store.mutate_record(
             owner.worker,
             patches={"lifecycle.state": "busy", "lifecycle.since": now,
@@ -634,6 +639,90 @@ def control(store, owner, request: dict, *, timeout: float = CONTROL_TIMEOUT_S) 
     if not isinstance(reply, dict) or reply.get("ok") is not True:
         raise SessionUnavailable(f"agy turn process refused: {(reply or {}).get('error')}")
     return reply
+
+
+def steer(store, owner, text: str, *, delivery_id: str | None = None) -> dict:
+    """Add ``text`` to the running turn (a second ``session/prompt``).
+
+    agy merges it into the turn: the earlier prompt resolves as superseded
+    and the turn goes on with both. Refused when no turn is running.
+    """
+    if not isinstance(text, str) or not text.strip():
+        raise InvalidRequest("steer text is required")
+    delivery_id = delivery_id or str(uuid.uuid4())
+    if not _valid_delivery_id(delivery_id):
+        raise InvalidRequest("delivery_id is missing or unsafe")
+    existing = read_delivery(store, owner, delivery_id)
+    if existing is not None:
+        if existing.get("textSha256") != _text_sha(text):
+            raise OperationConflict(
+                f"delivery_id {delivery_id} was already used for a different prompt",
+                short=owner.short, reason="delivery_id_reused")
+        return {**_duplicate(existing), "accepted": existing.get("status") not in (
+            "not-delivered", "queued")}
+    seen = observe(store, owner)
+    refusal = None
+    if seen["native_state"] != "busy" or not turn_running(store, owner.worker_id):
+        refusal = "no turn is running; send instead"
+    else:
+        try:
+            reply = control(store, owner, {"op": "steer", "deliveryId": delivery_id,
+                                           "text": text})
+        except SessionUnavailable:
+            reply = {"accepted": False, "reason": "the turn is ending"}
+        if reply.get("accepted"):
+            doc = read_delivery(store, owner, delivery_id) or {
+                "deliveryId": delivery_id, "turnId": reply.get("turnId"),
+                "kind": "steer", "status": "sent"}
+            return {**_public_delivery(doc), "duplicate": bool(reply.get("duplicate")),
+                    "accepted": True, "turn_ref": turn_ref(reply.get("turnId"))}
+        refusal = f"{reply.get('reason') or 'the turn is ending'}; send instead"
+    raise DeliveryRejected(
+        f"agy worker {owner.short}: {refusal}", short=owner.short,
+        reason="not_busy", state=seen["native_state"], refusal="not-busy",
+        delivery_id=delivery_id, delivery_status="not-delivered")
+
+
+def delivery_status(store, owner, delivery_id: str) -> dict:
+    """A delivery's recorded status; a running turn reports it live."""
+    from ccx.errors import SessionNotFound
+    doc = read_delivery(store, owner, delivery_id)
+    if doc is None:
+        raise SessionNotFound(f"no delivery {delivery_id!r} for agy worker {owner.short}",
+                              short=owner.short)
+    status = doc.get("status")
+    seen = observe(store, owner)
+    if doc.get("turnId") == seen["interrupted_turn_id"]:
+        # The turn died; the next writer records it. Never-written is safe.
+        status = {"queued": "not-delivered", "sent": "unknown"}.get(status, status)
+    elif doc.get("turnId") == seen["active_turn_id"]:
+        try:
+            live = control(store, owner, {"op": "status"}, timeout=2)
+            status = ((live.get("deliveries") or {}).get(delivery_id) or {}).get(
+                "status", status)
+        except SessionUnavailable:
+            pass
+    return {**_public_delivery(doc), "status": status,
+            "turn_ref": turn_ref(doc.get("turnId")),
+            "settled": doc.get("turnId") not in (seen["active_turn_id"], None),
+            "state": seen["native_state"]}
+
+
+def end_turn_for_shutdown(store, owner, *, timeout: float = 15.0) -> str:
+    """End a running turn (cancel, then end agy) without stopping the worker."""
+    if not turn_running(store, owner.worker_id):
+        return "idle"
+    try:
+        control(store, owner, {"op": "shutdown"}, timeout=timeout)
+    except SessionUnavailable:
+        pass
+    deadline = time.monotonic() + timeout
+    while turn_running(store, owner.worker_id) and time.monotonic() < deadline:
+        time.sleep(_POLL_S)
+    if turn_running(store, owner.worker_id):
+        raise SessionUnavailable(
+            f"agy turn for {owner.short} still running {timeout:g}s after shutdown")
+    return "ended-turn"
 
 
 def stop(store, owner) -> dict:

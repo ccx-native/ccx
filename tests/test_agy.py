@@ -20,8 +20,8 @@ from ccx.agy import worker as aw
 from ccx.agy.client import AgyClient
 from ccx.agy.turn import Answers, choose_permission
 from ccx.errors import (
-    CapabilityUnsupported, DeliveryRejected, InvalidRequest, OperationConflict,
-    SessionUnavailable, TurnIncomplete,
+    BudgetStopped, CapabilityUnsupported, CcxError, DeliveryRejected, InvalidRequest,
+    OperationConflict, SessionNotFound, SessionUnavailable, TurnIncomplete,
 )
 from ccx.store.root import require_ccx_active
 from test_generation_store import fixture_root
@@ -599,6 +599,155 @@ def test_small_review_items(agy):
     assert agy.store.record(worker)["createArgs"] == {"model": None, "effort": "medium"}
 
 
+# --- CP2: steer, compact, usage and caps, shutdown, Codex callers ------------
+
+def _usage(agy, **remaining):
+    path = agy.tmp / "usage.json"
+    path.write_text(json.dumps({"Gemini Models": remaining}))
+    return path
+
+
+def test_steer_joins_the_running_turn(agy):
+    from ccx.workers import WorkerClient
+    worker = _new(agy)["worker"]
+    with pytest.raises(DeliveryRejected) as idle:
+        agy.client.steer(worker, "nothing runs")
+    assert idle.value.refusal == "not-busy"
+    first = agy.client.send(worker, "sleep:2", wait=False)
+    assert _wait_until(_tool_running(agy, worker))
+    steered = WorkerClient().steer(worker, "and this", delivery_id="s-1")
+    assert steered["accepted"] and steered["turn_id"] == first["turn_id"]
+    assert steered["status"] == "accepted-current-turn"
+    again = agy.client.steer(worker, "and this", delivery_id="s-1")
+    assert again["duplicate"]
+    with pytest.raises(OperationConflict):
+        agy.client.steer(worker, "other text", delivery_id="s-1")
+    agy.client.wait(worker, timeout=20)
+    assert agy.client.report(worker)["text"] == "echo: sleep:2 + and this"
+    assert agy.client.steer_status(worker, "s-1")["status"] == "resolved"
+    assert agy.client.delivery_status(worker, first["delivery_id"])["status"] == "superseded"
+    with pytest.raises(SessionNotFound):
+        agy.client.delivery_status(worker, "never-sent")
+    assert WorkerClient().capabilities(worker)["steer_current_turn"] is True
+
+
+def test_a_large_steer_does_not_block_the_turn(agy):
+    worker = _new(agy)["worker"]
+    agy.client.send(worker, "sleep:1", wait=False)
+    assert _wait_until(_tool_running(agy, worker))
+    agy.client.steer(worker, "y" * 1_000_000)
+    result = agy.client.wait(worker, timeout=30)
+    assert result["last_turn"]["status"] == "completed"
+
+
+def test_compact_is_a_turn_that_sends_slash_compact(agy):
+    from ccx.workers import WorkerClient
+    worker = _new(agy, "hello", wait=True, timeout=30)["worker"]
+    result = WorkerClient().compact(worker, operation_id="op-c")
+    assert result["compacted"] and result["operation_status"] == "succeeded"
+    assert result["tokens_before"] == 1000 and result["tokens_after"] is None
+    assert agy.client.compact_status(worker, "op-c")["operation_status"] == "succeeded"
+    assert agy.client.compact(worker, operation_id="op-c")["duplicate"]
+    agy.client.send(worker, "sleep:2", wait=False)
+    with pytest.raises(DeliveryRejected):
+        agy.client.compact(worker)
+    agy.client.stop(worker)
+    agy.client.wait(worker, timeout=20)
+
+
+def test_usage_reads_agy_groups(agy, monkeypatch):
+    from ccx.workers import WorkerClient
+    monkeypatch.setenv("FAKE_AGY_USAGE", str(_usage(agy, weekly=0.75, **{"5h": 0.5})))
+    usage = WorkerClient().usage("agy")
+    windows = {window["id"]: window for window in usage["windows"]}
+    assert windows["gemini-models:5h"]["used_percent"] == 50.0
+    assert windows["gemini-models:7d"]["used_percent"] == 25.0
+    assert windows["claude-and-gpt-models:7d"]["used_percent"] == 0.0
+
+
+def test_a_reached_cap_refuses_the_turn_before_it_starts(agy, monkeypatch):
+    monkeypatch.setenv("FAKE_AGY_USAGE", str(_usage(agy, **{"5h": 0.3})))
+    worker = _new(agy, model="gemini-4-carbon-medium")["worker"]
+    with pytest.raises(BudgetStopped) as stopped:
+        agy.client.send(worker, "hi", caps={"5h": 60})
+    assert stopped.value.phase == "before" and "Gemini Models" in str(stopped.value)
+    assert agy.store.record(worker)["lifecycle"]["state"] == "idle"
+    assert agy.client.send(worker, "hi", caps={"7d": 60})["reply"] == "echo: hi"
+    with pytest.raises(BudgetStopped):
+        agy.client.create(cwd=agy.cwd, prompt="x", model="gemini-4-neon", caps={"5h": 60})
+    unknown = _new(agy)["worker"]
+    with pytest.raises(InvalidRequest, match="need the worker's model"):
+        agy.client.send(unknown, "hi", caps={"5h": 90})
+
+
+def test_a_cap_reached_during_the_turn_stops_it(agy, monkeypatch):
+    monkeypatch.setenv("CCX_AGY_CAP_POLL_S", "0.3")
+    usage = _usage(agy, **{"5h": 0.9})
+    monkeypatch.setenv("FAKE_AGY_USAGE", str(usage))
+    worker = _new(agy, model="gemini-4-neon-high")["worker"]
+    agy.client.send(worker, "sleep:30", wait=False, caps={"5h": 50})
+    assert _wait_until(_tool_running(agy, worker))
+    usage.write_text(json.dumps({"Gemini Models": {"5h": 0.4}}))
+    result = agy.client.wait(worker, timeout=20)
+    assert result["last_turn"]["status"] == "budget-stopped"
+    assert "usage cap 5h reached for Gemini Models" in result["last_turn"]["error"]
+    # A waiting send says so with BudgetStopped. (Usage is cached briefly;
+    # the cached reading still says the cap is reached.)
+    import threading
+    usage.write_text(json.dumps({"Gemini Models": {"5h": 0.9}}))
+    (constants.CCX_ROOT / "agy-usage-cache.json").unlink()
+    raised = []
+
+    def send():
+        try:
+            agy.client.send(worker, "sleep:30", caps={"5h": 50}, timeout=20)
+        except BudgetStopped as error:
+            raised.append(error)
+
+    thread = threading.Thread(target=send)
+    thread.start()
+    assert _wait_until(_tool_running(agy, worker))
+    usage.write_text(json.dumps({"Gemini Models": {"5h": 0.1}}))
+    thread.join(25)
+    assert raised and raised[0].phase == "turn"
+
+
+def test_shutdown_ends_running_agy_turns_and_keeps_the_worker(agy, monkeypatch):
+    from ccx.ops import maintenance
+    monkeypatch.setattr(maintenance, "_live_claude_workers", _Tripwire("claude workers"))
+    monkeypatch.setattr(maintenance, "_loaded_codex_workers", _Tripwire("codex workers"))
+    idle = _new(agy)["worker"]
+    busy = _new(agy)["worker"]
+    agy.client.send(busy, "sleep:60", wait=False)
+    assert _wait_until(_tool_running(agy, busy))
+    planned = maintenance.shutdown(dry_run=True, engine="agy")
+    assert [row["worker"] for row in planned["agy"]] == [busy]
+    result = maintenance.shutdown(engine="agy", timeout=15)
+    assert result["ok"] and result["agy"][0]["action"] == "ended-turn"
+    assert result["codexd"] == "untouched" and result["notifyd"] == "untouched"
+    record = agy.store.record(busy)
+    assert record["lifecycle"]["state"] == "idle"
+    assert record["lastTurn"]["status"] == "cancelled"
+    assert record["lastTurn"]["error"] == "ended by ccx shutdown"
+    assert agy.store.record(idle)["lifecycle"]["state"] == "idle"
+
+
+def test_codex_parents_may_block_on_agy_workers(agy, monkeypatch):
+    from types import SimpleNamespace
+    from ccx.controllers import policy
+    worker = _new(agy)["worker"]
+    monkeypatch.setattr(policy, "current_caller",
+                        lambda: SimpleNamespace(supports_parent_notify=True))
+    policy.reject_codex_blocking_call(["send", worker, "hi"])
+    policy.reject_codex_blocking_call(["wait", worker[4:12]])
+    policy.reject_codex_blocking_call(["new", "--engine", "agy", "--wait", "hi"])
+    with pytest.raises(SystemExit):
+        policy.reject_codex_blocking_call(
+            ["send", "codex:11111111-1111-4111-8111-111111111111", "hi"])
+    with pytest.raises(SystemExit):
+        policy.reject_codex_blocking_call(["new", "--engine", "codex", "--wait", "hi"])
+
+
 # --- the guard: agy never reaches a Claude or Codex path ---------------------
 
 class _Tripwire:
@@ -635,7 +784,7 @@ _ARGUMENTS = {
 
 _WORKS = {"create", "send", "wait", "report", "status", "context", "stop", "kill",
           "resume", "set_model", "set_effort", "models", "capabilities", "list",
-          "set_name", "summaries", "recap"}
+          "set_name", "summaries", "recap", "steer", "compact", "compact_status", "usage"}
 
 
 def test_every_public_workerclient_method_handles_or_refuses_agy(agy, monkeypatch):
@@ -673,9 +822,9 @@ def test_every_public_workerclient_method_handles_or_refuses_agy(agy, monkeypatc
             elif param.default is param.empty:
                 assert param.name in arguments, f"guard test needs a value for {name}({param.name})"
                 kwargs[param.name] = arguments[param.name]
-        if name in ("send", "wait", "create"):
+        if name in ("send", "wait", "create", "compact"):
             kwargs["timeout"] = 0.01
-        if name in ("send", "create"):
+        if name in ("send", "create", "compact"):
             kwargs["wait"] = False
         try:
             getattr(client, name)(**kwargs)
@@ -684,8 +833,8 @@ def test_every_public_workerclient_method_handles_or_refuses_agy(agy, monkeypatc
             assert "not supported for agy workers" in str(error), (name, error)
             assert error.engine == "agy"
             outcomes[name] = "refused"
-        except TurnIncomplete:
-            outcomes[name] = "ok"
+        except CcxError:
+            outcomes[name] = "ok"  # agy's own answer (not found, refused while idle...)
     unexpected = {name for name, outcome in outcomes.items() if outcome == "ok"} - _WORKS
     assert not unexpected, f"agy unexpectedly handled: {unexpected}"
     for name in _WORKS & set(outcomes):
@@ -696,8 +845,8 @@ def test_send_options_other_engines_offer_are_refused(agy):
     from ccx.workers import WorkerClient
     worker = agy.client.create(cwd=agy.cwd)["worker"]
     client = WorkerClient()
-    with pytest.raises(CapabilityUnsupported, match="not supported for agy workers"):
-        client.send(worker, "hi", caps={"5h": 50})
+    with pytest.raises(InvalidRequest, match="cap-opus"):
+        client.send(worker, "hi", caps={"opus": 50})
     with pytest.raises(CapabilityUnsupported, match="not supported for agy workers"):
         client.wait(worker, next_turn=True)
     with pytest.raises(CapabilityUnsupported, match="not supported for agy workers"):
@@ -707,7 +856,7 @@ def test_send_options_other_engines_offer_are_refused(agy):
 def test_cli_refuses_unsupported_commands_for_agy(agy, capsys):
     from ccx.cli.main import main
     worker = agy.client.create(cwd=agy.cwd)["worker"]
-    for argv in (["steer", worker, "x"], ["compact", worker], ["logs", worker],
+    for argv in (["logs", worker],
                  ["history", worker], ["events", worker], ["attach", worker],
                  ["answer", worker, "x"], ["approve", worker], ["reject", worker],
                  ["fork", worker], ["vars", worker], ["notify", worker],
@@ -731,6 +880,23 @@ def test_cli_send_report_list_peek(agy, capsys):
     main(["peek", worker[4:12]])
     out = capsys.readouterr().out
     assert "agent: echo: from cli" in out and "turn completed" in out
+
+
+def test_cli_steer_compact_usage_shutdown(agy, capsys, monkeypatch):
+    from ccx.cli.main import main
+    from ccx.ops import maintenance
+    worker = agy.client.create(cwd=agy.cwd)["worker"]
+    main(["usage", "--engine", "agy"])
+    assert "Gemini Models" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as refused:
+        main(["steer", worker, "nothing runs"])
+    assert refused.value.code == 5
+    assert "send instead" in capsys.readouterr().err
+    main(["compact", worker[4:12]])
+    assert "compact succeeded" in capsys.readouterr().out
+    monkeypatch.setattr(maintenance, "_live_claude_workers", _Tripwire("claude workers"))
+    main(["shutdown", "--engine", "agy"])
+    assert "codexd: untouched" in capsys.readouterr().out
 
 
 def test_rpc_refuses_agy_handles(agy):

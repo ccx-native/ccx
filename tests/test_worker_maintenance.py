@@ -275,7 +275,7 @@ def test_uuid_maintenance_dry_run_exact_collision_read_only_and_inconclusive(
     cli.main(["shutdown", "--dry-run", "--json"])
     result = json.loads(capsys.readouterr().out)
     assert result["ok"] is True and result["dry_run"] is True
-    assert set(result) == {"dry_run", "claude", "codex", "codexd",
+    assert set(result) == {"dry_run", "claude", "codex", "agy", "codexd",
                            "notifyd", "errors", "ok"}
     assert [(r["worker"], r["action"]) for r in result["claude"]] == [
         (f"claude:{A}", "would-kill")]

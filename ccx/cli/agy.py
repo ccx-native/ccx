@@ -10,7 +10,7 @@ from ccx.constants import EXIT_ERROR
 # Commands an agy worker supports; every other worker command is refused.
 SUPPORTED = frozenset({
     "new", "send", "wait", "report", "peek", "stop", "kill", "set", "resume",
-    "context", "models",
+    "context", "models", "steer", "compact", "usage",
 })
 
 
@@ -45,6 +45,11 @@ def _refuse_flags(command: str, args, *names: str) -> None:
             _fail(f"ccx {command}: {flag} is not supported for agy workers")
 
 
+def _caps(args) -> dict | None:
+    from ccx.claude.usage import _caps_from_args
+    return _caps_from_args(args)
+
+
 def _run(command: str, function):
     from ccx.errors import CcxError
     try:
@@ -60,6 +65,8 @@ def handler(args, store):
         return cmd_new if args.engine == "agy" else None
     if command == "models":
         return cmd_models if args.engine == "agy" else None
+    if command == "usage":
+        return cmd_usage if getattr(args, "engine", None) == "agy" else None
     targets: list[str] = []
     extra = getattr(args, "extra_shorts", None) if command == "peek" else None
     if extra:
@@ -95,8 +102,7 @@ def handler(args, store):
 def cmd_new(args) -> None:
     _refuse_flags("new", args, "agent", "append_system_prompt", "allowed_tools",
                   "disallowed_tools", "add_dir", "permission_mode", "sandbox",
-                  "approval_policy", "var", "vars_from", "notify_parent", "settle",
-                  "cap_5h", "cap_7d", "cap_opus")
+                  "approval_policy", "var", "vars_from", "notify_parent", "settle")
     if args.permissions not in (None, "full"):
         _fail("ccx new: agy workers run with full permissions only")
     prompt = _prompt(args, required=False)
@@ -105,7 +111,8 @@ def cmd_new(args) -> None:
         _fail("ccx new: --wait needs a prompt")
     result = _run("new", lambda: _client().create(
         cwd=args.cwd, name=args.name, model=args.model, effort=args.effort,
-        prompt=prompt, worker_id=args.worker_id, wait=wait, timeout=args.timeout))
+        prompt=prompt, worker_id=args.worker_id, wait=wait, timeout=args.timeout,
+        caps=_caps(args)))
     if args.json:
         _emit(result)
         return
@@ -118,14 +125,13 @@ def cmd_new(args) -> None:
 
 
 def cmd_send(args) -> None:
-    _refuse_flags("send", args, "var", "vars_from", "notify_parent", "settle",
-                  "cap_5h", "cap_7d", "cap_opus")
+    _refuse_flags("send", args, "var", "vars_from", "notify_parent", "settle")
     text = _prompt(args, required=True)
     wait = not args.no_wait
     from ccx.errors import DeliveryRejected, TurnIncomplete
     try:
         result = _client().send(args.target, text, wait=wait, timeout=args.timeout,
-                                delivery_id=args.delivery_id)
+                                delivery_id=args.delivery_id, caps=_caps(args))
     except DeliveryRejected as error:
         _fail(f"ccx send: {error}", error.exit_code)
     except TurnIncomplete as error:
@@ -219,6 +225,50 @@ def cmd_peek(args) -> None:
             print(f"permission {item.get('decision')}: {item.get('title')}")
         elif kind == "turn-end":
             print(f"turn {item.get('status')}" + (f": {item['error']}" if item.get("error") else ""))
+
+
+def cmd_steer(args) -> None:
+    text = _prompt(args, required=True)
+    result = _run("steer", lambda: _client().steer(
+        args.target, text, delivery_id=args.delivery_id, caps=_caps(args)))
+    if args.json:
+        _emit(result)
+        return
+    print(result["worker"])
+    print(f"delivery_id: {result['delivery_id']}")
+    print("steered into the running turn" + (" (already sent)" if result["duplicate"] else ""))
+
+
+def cmd_compact(args) -> None:
+    _refuse_flags("compact", args, "notify_parent", "settle")
+    result = _run("compact", lambda: _client().compact(
+        args.target, wait=not args.no_wait, timeout=args.timeout,
+        operation_id=args.operation_id))
+    if args.json:
+        _emit(result)
+        return
+    print(f"{result['worker']}: compact {result['operation_status']} "
+          f"(operation {result['operation_id']})")
+    if result["compacted"]:
+        before = result["tokens_before"]
+        print((f"context before: {before} tokens; " if before is not None else "")
+              + "the compacted size shows after the next turn")
+
+
+def cmd_usage(args) -> None:
+    for flag in ("summary", "cached", "tokens", "set_source"):
+        if getattr(args, flag, None):
+            _fail(f"ccx usage: --{flag.replace('_', '-')} is not supported for agy")
+    from ccx.agy.client import AgyClient
+    result = _run("usage", AgyClient.usage)
+    if args.json:
+        _emit(result)
+        return
+    print("agy usage (each group shares its limits)")
+    for window in result["windows"]:
+        resets = f"  resets {window['resets_at']}" if window.get("resets_at") else ""
+        print(f"  {window['group']:<24} {window['label']:<3} "
+              f"{window['used_percent']:5.1f}% used{resets}")
 
 
 def cmd_stop(args) -> None:

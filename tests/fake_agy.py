@@ -23,8 +23,12 @@ Prompts are scripted by their text:
   ``ignore-cancel:S`` sleep S seconds whatever a cancel says, then answer
   anything else     answer ``echo: <text>``
 
+  ``/compact``       end the turn without text (agy's compact gives no signal)
+
 ``FAKE_AGY_SLOW_INIT`` (seconds) delays ``initialize``; ``FAKE_AGY_SLOW_EXIT``
-delays the exit after stdin closes.
+delays the exit after stdin closes. ``agy usage --json`` reports the remaining
+fractions in ``FAKE_AGY_USAGE`` (JSON ``{"<group>": {"weekly"|"5h": f}}``),
+read on every call; 1.0 when absent.
 """
 
 import json
@@ -191,7 +195,7 @@ class Turn:
                                      stdout=sys.stdout, start_new_session=True)
             log({"event": "orphan", "pid": child.pid})
             os._exit(3)
-        elif text == "silent":
+        elif text in ("silent", "/compact"):
             session["history"].extend(entry["texts"])
             save(session)
             self.finish(entry, {"stopReason": "end_turn", "usage": usage})
@@ -217,6 +221,24 @@ class Turn:
         save(session)
         update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": answer}})
         self.finish(entry, {"stopReason": "end_turn", "usage": usage})
+
+
+def usage_payload():
+    try:
+        with open(os.environ["FAKE_AGY_USAGE"]) as handle:
+            remaining = json.load(handle)
+    except (KeyError, OSError, ValueError):
+        remaining = {}
+    members = {"Gemini Models": "Gemini 4 Neon, Gemini 4 Carbon, Orchestrator (Carbon)",
+               "Claude and GPT models": "Claude Opus 5.5"}
+    groups = []
+    for name, models in members.items():
+        groups.append({"name": name, "description": f"Models within this group: {models}",
+                       "buckets": [{"id": f"{name[:6].lower()}-{window}", "window": window,
+                                    "remaining_fraction": (remaining.get(name) or {}).get(window, 1.0),
+                                    "reset_time": "2026-12-18T00:00:00Z"}
+                                   for window in ("weekly", "5h")]})
+    return {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": groups}}}
 
 
 TURN = Turn()
@@ -296,8 +318,11 @@ def main():
         for model_id, name in MODELS:
             print(f"{model_id}\t{name}")
         return 0
+    if args[:2] == ["usage", "--json"]:
+        print(json.dumps(usage_payload()))
+        return 0
     if args[:1] != ["acp"]:
-        print("fake agy: only 'models' and 'acp'", file=sys.stderr)
+        print("fake agy: only 'models', 'usage --json' and 'acp'", file=sys.stderr)
         return 2
     log({"event": "start", "argv": args, "cwd": os.getcwd(),
          "self": os.environ.get("CCX_SELF_WORKER_ID"),

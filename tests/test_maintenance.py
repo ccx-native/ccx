@@ -50,7 +50,7 @@ def test_shutdown_scoped_parser_and_truthful_help(capsys):
         parser.parse_args(["shutdown", "--help"])
     assert help_exit.value.code == 0
     help_text = capsys.readouterr().out
-    assert "--engine {claude,codex}" in help_text
+    assert "--engine {claude,codex,agy}" in help_text
     assert "notifications keep running" in help_text
     assert "workers CCX doesn't know about" in help_text
     assert "Without --engine" in help_text

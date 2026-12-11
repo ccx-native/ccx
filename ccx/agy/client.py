@@ -7,7 +7,9 @@ use the same public field names as the Claude and Codex workers.
 from __future__ import annotations
 
 from ccx.agy import worker as aw
-from ccx.errors import CapabilityUnsupported, InvalidRequest, TurnIncomplete
+from ccx.errors import (
+    BudgetStopped, CapabilityUnsupported, CompactFailed, InvalidRequest, TurnIncomplete,
+)
 from ccx.store.worker_state import normalize_native_state
 
 ENGINE = "agy"
@@ -63,12 +65,19 @@ class AgyClient:
     def create(self, *, cwd: str, name: str | None = None, model: str | None = None,
                effort: str | None = None, prompt: str | None = None,
                worker_id: str | None = None, wait: bool = False,
-               timeout: float | None = None, delivery_id: str | None = None) -> dict:
+               timeout: float | None = None, delivery_id: str | None = None,
+               caps: dict | None = None) -> dict:
         if wait and prompt is None:
             raise InvalidRequest("waiting for creation needs a prompt")
+        options = {}
+        if caps is not None:
+            if prompt is None:
+                raise InvalidRequest("usage caps apply to a turn; give a prompt")
+            from ccx.agy.runtime import resolve_model
+            options = self._cap_options(resolve_model(model, effort)[0], caps, None)
         raw = aw.create(cwd=cwd, name=name, model=model, effort=effort,
                         worker_id=worker_id, prompt=prompt, delivery_id=delivery_id,
-                        store=self._store)
+                        store=self._store, before_turn=lambda owner: options)
         owner = self._store.resolve(raw["worker"])
         turn = raw.get("turn")
         reply = report = None
@@ -77,6 +86,9 @@ class AgyClient:
             result = aw.turn_result(seen, turn["turnId"])
             report = self.report(owner.worker) if result["latest"] else None
             reply = result["reply"] if result["status"] == "completed" else None
+            if result["status"] == "budget-stopped":
+                raise BudgetStopped(result["error"] or "usage cap reached",
+                                    short=owner.short, reason=result["error"], phase="turn")
         seen = aw.observe(self._store, owner)
         return {**self._ids(owner), "state": normalize_native_state(seen["native_state"]),
                 "native_state": seen["native_state"], "report": report, "reply": reply,
@@ -87,9 +99,11 @@ class AgyClient:
                 "notification": None}
 
     def send(self, worker, text: str, *, wait: bool = True,
-             timeout: float | None = None, delivery_id: str | None = None) -> dict:
+             timeout: float | None = None, delivery_id: str | None = None,
+             caps: dict | None = None) -> dict:
         owner = self._owner(worker)
-        turn = aw.start_turn(self._store, owner, text, delivery_id=delivery_id)
+        options = self._cap_options(None, caps, owner) if caps is not None else {}
+        turn = aw.start_turn(self._store, owner, text, delivery_id=delivery_id, **options)
         reply = note = None
         settled = False
         state = "busy"
@@ -102,6 +116,9 @@ class AgyClient:
                 # A repeated delivery id whose turn a later one replaced.
                 note = ("this delivery's turn is no longer the latest; agy workers "
                         "keep only the latest reply")
+            elif result["status"] == "budget-stopped":
+                raise BudgetStopped(result["error"] or "usage cap reached",
+                                    short=owner.short, reason=result["error"], phase="turn")
             elif result["status"] != "completed":
                 raise TurnIncomplete(
                     f"agy turn {result['status'] or 'did not finish'}"
@@ -116,6 +133,108 @@ class AgyClient:
                 "turn_id": turn["turnId"], "turn_ref": turn["turn_ref"],
                 "client_user_message_id": None, "settled": settled, "state": state,
                 "duplicate": turn.get("duplicate", False)}
+
+    def _cap_options(self, model: str | None, caps, owner) -> dict:
+        """Refuse before the turn if a cap is already reached; else the caps
+        and usage group the turn process watches."""
+        from ccx.agy import usage
+        caps = usage.check_caps(caps)
+        if owner is not None:
+            model = usage.worker_model(self._store.record(owner.worker))
+        data = usage.read_usage()
+        group = usage.model_group(model, data)
+        trip = usage.cap_tripped(group, caps)
+        if trip is not None:
+            window, used, cap = trip
+            reason = (f"usage cap {window} already reached for {group['name']}: "
+                      f"{used:g}% used, cap {cap:g}%")
+            raise BudgetStopped(reason, short=owner.short if owner else None,
+                                reason=reason, phase="before")
+        return {"caps": caps, "cap_group": group["name"]}
+
+    def steer(self, worker, text: str, *, timeout: float | None = None,
+              caps: dict | None = None, delivery_id: str | None = None) -> dict:
+        """Add an instruction to the running turn; refused when none runs."""
+        owner = self._owner(worker)
+        if caps is not None:
+            self._cap_options(None, caps, owner)
+        result = aw.steer(self._store, owner, text, delivery_id=delivery_id)
+        return {**self._ids(owner), "accepted": result["accepted"],
+                "delivery_id": result["deliveryId"],
+                "status": "accepted-current-turn" if result["accepted"] else result["status"],
+                "delivery_status": result["status"], "pending": False, "timed_out": False,
+                "turn_id": result["turnId"], "turn_ref": result["turn_ref"],
+                "client_user_message_id": None, "recommended_action": None,
+                "state": "busy", "duplicate": result["duplicate"]}
+
+    def delivery_status(self, worker, delivery_id: str) -> dict:
+        """A send, steer or compact delivery's status, without sending anything."""
+        owner = self._owner(worker)
+        result = aw.delivery_status(self._store, owner, delivery_id)
+        return {**self._ids(owner), "delivery_id": result["deliveryId"],
+                "kind": result["kind"], "status": result["status"],
+                "turn_id": result["turnId"], "turn_ref": result["turn_ref"],
+                "settled": result["settled"],
+                "state": normalize_native_state(result["state"]),
+                "native_state": result["state"]}
+
+    steer_status = delivery_status
+
+    def compact(self, worker, *, wait: bool = True, timeout: float | None = None,
+                operation_id: str | None = None) -> dict:
+        """A turn that sends agy's ``/compact``.
+
+        agy gives no signal of its own: a completed compact turn counts as
+        compacted, and the new context size shows after the next turn.
+        """
+        owner = self._owner(worker)
+        before = context_view(self._store.record(owner.worker))
+        turn = aw.start_turn(self._store, owner, "/compact", delivery_id=operation_id,
+                             kind="compact")
+        status, compacted, reason = "queued", False, None
+        seen = None
+        if wait:
+            seen = self._wait_turn(owner, turn["turnId"], timeout)
+            result = aw.turn_result(seen, turn["turnId"])
+            if result["status"] != "completed":
+                raise CompactFailed(
+                    f"agy compact turn {result['status'] or 'did not finish'}"
+                    + (f": {result['error']}" if result["error"] else ""),
+                    short=owner.short, operation_id=turn["deliveryId"])
+            status, compacted = "succeeded", True
+            reason = "the compacted size shows after the next turn"
+        seen = seen or aw.observe(self._store, owner)
+        return {**self._ids(owner),
+                "state": normalize_native_state(seen["native_state"]),
+                "native_state": seen["native_state"],
+                "operation_id": turn["deliveryId"], "operation_status": status,
+                "compacted": compacted, "tokens_before": before["tokens_used"],
+                "tokens_after": None, "changed": None,
+                "message": f"agy compact {status}", "reason": reason,
+                "evidence_id": None, "compact_turn_id": turn["turnId"],
+                "duplicate": turn["duplicate"]}
+
+    def compact_status(self, worker, operation_id: str) -> dict:
+        row = self.delivery_status(worker, operation_id)
+        if row["kind"] != "compact":
+            raise InvalidRequest(f"{operation_id} is not a compact operation")
+        owner = self._owner(worker)
+        record = self._store.record(owner.worker)
+        last = record.get("lastTurn") if isinstance(record.get("lastTurn"), dict) else {}
+        done = row["settled"] and last.get("turnId") == row["turn_id"]
+        completed = done and last.get("status") == "completed"
+        status = ("succeeded" if completed else "failed" if done
+                  else "running" if not row["settled"] else "unknown")
+        return {**self._ids(owner), "state": row["state"], "native_state": row["native_state"],
+                "operation_id": operation_id, "operation_status": status,
+                "compacted": completed, "tokens_before": None, "tokens_after": None,
+                "changed": None, "message": f"agy compact {status}", "reason": None,
+                "evidence_id": None, "compact_turn_id": row["turn_id"]}
+
+    @staticmethod
+    def usage(*, max_age: float = 5.0) -> dict:
+        from ccx.agy import usage
+        return usage.usage_view(usage.read_usage(max_age=max_age))
 
     def _wait_turn(self, owner, turn_id: str, timeout: float | None) -> dict:
         seen = aw.wait_turn(self._store, owner, turn_id=turn_id, timeout=timeout)

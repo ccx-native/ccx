@@ -43,11 +43,41 @@ def _guidance(family: str) -> str:
     return "use `--notify-parent` instead of blocking for the worker turn"
 
 
+def _targets_agy(argv: list[str]) -> bool:
+    """True for ``new --engine agy`` and calls whose target is an agy worker.
+
+    agy workers offer no durable continuation (no notifications), so a Codex
+    parent blocks on them like any other caller.
+    """
+    import contextlib
+    import io
+    from ccx.cli.parser import build_parser
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            args = build_parser().parse_args(argv)
+    except SystemExit:
+        return False
+    if getattr(args, "cmd", None) == "new":
+        return getattr(args, "engine", None) == "agy"
+    target = getattr(args, "target", None)
+    if not isinstance(target, str) or target.startswith(("claude:", "codex:")):
+        return False
+    if target.startswith("agy:"):
+        return True
+    try:
+        from ccx.store.discovery import resolve_worker
+        return resolve_worker(target).startswith("agy:")
+    except Exception:
+        return False
+
+
 def reject_codex_blocking_call(argv: list[str]) -> None:
     family = blocking_turn_family(argv)
     if family is None or codex_blocking_override_enabled():
         return
     if not current_caller().supports_parent_notify:
+        return
+    if _targets_agy(argv):
         return
     sys.stderr.write(
         "[ccx] blocking CCX waits are disabled for Codex orchestrators when a durable continuation exists; "

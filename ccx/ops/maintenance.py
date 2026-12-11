@@ -200,6 +200,17 @@ def _stop_notifyd(bound: tuple[int, str] | None) -> str:
     raise CcxError(f"notification supervisor {pid} did not stop")
 
 
+def _running_agy_turns(store) -> list[dict]:
+    """agy workers whose turn process is running right now."""
+    from ccx.agy.worker import turn_running
+    rows = []
+    for row in store.list_workers(engine="agy"):
+        if turn_running(store, row["worker_id"]):
+            rows.append({"worker": row["worker"], "short": row["short"],
+                         "name": row.get("name")})
+    return rows
+
+
 def shutdown(*, dry_run: bool = False, timeout: float | None = KILL_TIMEOUT_DEFAULT_S,
              engine: str | None = None) -> dict:
     """Confirmed CCX-owned shutdown, optionally engine-scoped; timeout per kill."""
@@ -207,27 +218,29 @@ def shutdown(*, dry_run: bool = False, timeout: float | None = KILL_TIMEOUT_DEFA
     from ccx.store.root import GenerationError, require_ccx_active
     from ccx.store.identity import IdentityError
 
-    if engine not in (None, "claude", "codex"):
+    if engine not in (None, "claude", "codex", "agy"):
         raise ValueError(f"unsupported shutdown engine: {engine}")
 
     errors: list[dict] = []
-    claude_rows, codex_rows = [], []
+    claude_rows, codex_rows, agy_rows = [], [], []
     try:
         store = require_ccx_active(CCX_ROOT)
-        if engine != "codex":
+        if engine in (None, "claude"):
             claude_rows, claude_errors = _live_claude_workers(store)
             errors.extend(claude_errors)
+        if engine in (None, "agy"):
+            agy_rows = _running_agy_turns(store)
     except (GenerationError, IdentityError, OSError) as error:
         # An unreadable/non-ACTIVE global owner index never means an empty
         # machine. No runtime control is safe before it is readable.
-        return {"dry_run": dry_run, "claude": [], "codex": [],
-                "codexd": "untouched" if engine == "claude" else "failed",
+        return {"dry_run": dry_run, "claude": [], "codex": [], "agy": [],
+                "codexd": "untouched" if engine in ("claude", "agy") else "failed",
                 "notifyd": "failed" if engine is None else "untouched",
                 "errors": [{"engine": None, "worker": "inventory",
                             "short": "inventory", "error": str(error)}], "ok": False}
     codexd = "untouched"
     older_generation = None
-    if engine != "claude":
+    if engine in (None, "codex"):
         presence, codex_rows, codex_errors, older_generation = _loaded_codex_workers(store)
         errors.extend(codex_errors)
         codexd = ("not-running" if presence == "absent" else
@@ -249,8 +262,10 @@ def shutdown(*, dry_run: bool = False, timeout: float | None = KILL_TIMEOUT_DEFA
     if dry_run:
         for row in claude_rows + codex_rows:
             row.setdefault("action", "would-kill")
+        for row in agy_rows:
+            row.setdefault("action", "would-end-turn")
         return {"dry_run": True, "claude": claude_rows, "codex": codex_rows,
-                "codexd": codexd, "notifyd": notifyd,
+                "agy": agy_rows, "codexd": codexd, "notifyd": notifyd,
                 "errors": errors, "ok": not errors}
 
     from ccx.ops.terminate import confirmed_kill_uuid
@@ -269,6 +284,19 @@ def shutdown(*, dry_run: bool = False, timeout: float | None = KILL_TIMEOUT_DEFA
             row["action"] = "killed" if result["changed"] else "already-down"
             row["state"] = result["state"]
 
+    # agy workers keep nothing running between turns: end any running turn
+    # (its agy process goes with it) and leave the worker idle.
+    from ccx.agy.worker import end_turn_for_shutdown
+    for row in agy_rows:
+        try:
+            row["action"] = end_turn_for_shutdown(
+                store, store.resolve(row["worker"]),
+                timeout=timeout if timeout is not None else 15.0)
+        except (CcxError, GenerationError, IdentityError, OSError) as error:
+            row["action"] = "failed"
+            errors.append({"engine": "agy", "worker": row["worker"],
+                           "short": row["short"], "error": str(error)})
+
     if codexd.startswith("would-stop"):
         try:
             deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
@@ -286,7 +314,7 @@ def shutdown(*, dry_run: bool = False, timeout: float | None = KILL_TIMEOUT_DEFA
             errors.append({"engine": None, "worker": "notifyd",
                            "short": "notifyd", "error": str(error)})
     return {"dry_run": False, "claude": claude_rows, "codex": codex_rows,
-            "codexd": codexd, "notifyd": notifyd,
+            "agy": agy_rows, "codexd": codexd, "notifyd": notifyd,
             "errors": errors, "ok": not errors}
 
 

@@ -1201,7 +1201,7 @@ def _add_control_parsers(sub) -> None:
             "doesn't know about are still loaded."
         ),
     )
-    pshutdown.add_argument("--engine", choices=("claude", "codex"),
+    pshutdown.add_argument("--engine", choices=("claude", "codex", "agy"),
                            help="Stop only this engine's workers.")
     pshutdown.add_argument("--dry-run", action="store_true",
                            help="List what would be stopped without stopping it.")
@@ -1259,7 +1259,7 @@ def _add_observability_parsers(sub) -> None:
             "Codex: account quota and, with --tokens, token activity."
         ),
     )
-    pu.add_argument("--engine", choices=("claude", "codex"),
+    pu.add_argument("--engine", choices=("claude", "codex", "agy"),
                     help="Read only this account (default: both).")
     usage_shape = pu.add_mutually_exclusive_group()
     usage_shape.add_argument("--json", action="store_true", help="Print the full usage data as JSON.")
