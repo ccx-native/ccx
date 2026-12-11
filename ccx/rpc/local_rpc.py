@@ -1482,7 +1482,6 @@ def _full_uuid_pure_reply(request: Any) -> dict[str, Any] | None:
 
 def _refuse_agy_targets(store, params: dict) -> None:
     """The local protocol does not serve agy workers: refuse their handles."""
-    from ccx.agy.client import unsupported
     values = []
     for key in ("target", "targets", "worker", "workers", "handles", "parent", "source"):
         value = params.get(key)
@@ -1492,12 +1491,16 @@ def _refuse_agy_targets(store, params: dict) -> None:
             values.extend(item for item in value if isinstance(item, str))
     for value in values:
         if value.startswith("agy:"):
+            from ccx.agy.client import unsupported
             raise unsupported("the local protocol", value)
+        if value.startswith(("claude:", "codex:")):
+            continue  # no store read for other engines' handles
         try:
             engine = store.resolve(value).engine
         except Exception:
             continue  # the operation reports bad targets itself
         if engine == "agy":
+            from ccx.agy.client import unsupported
             raise unsupported("the local protocol", value)
 
 

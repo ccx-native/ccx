@@ -486,6 +486,11 @@ class GenerationStore:
                             return
                     if claude_recorded_delivery_busy(rec, eligible_receipts()):
                         normalized_state = "busy"
+                if owner["engine"] == "agy" and normalized_state == "busy":
+                    from ccx.agy.worker import turn_running
+                    # A busy record whose turn process is gone reads as idle.
+                    if not turn_running(self, worker_id):
+                        normalized_state = "idle"
                 if state is not None and state != normalized_state:
                     continue
                 born = rec.get("createdAt")

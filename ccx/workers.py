@@ -959,6 +959,11 @@ class WorkerClient:
             if item["error"] is None:
                 rec = self._uuid_store.record(handle)
                 lifecycle = rec.get("lifecycle") or {}
+                if item["engine"] == "agy":
+                    from ccx.agy.worker import observe
+                    seen = observe(self._uuid_store, self._uuid_store.resolve(handle), rec)
+                    rec = seen["record"]
+                    lifecycle = {**(rec.get("lifecycle") or {}), "state": seen["native_state"]}
                 stats = rec.get("stats") or {}
                 args = rec.get("createArgs")
                 args = args if isinstance(args, dict) else {}
@@ -2275,40 +2280,55 @@ _AGY_NEUTRAL = frozenset({"list", "set_name", "summaries", "recap"})
 _AGY_BY_ENGINE = frozenset({"create", "models", "usage", "capabilities"})
 
 
-def _agy_target(self, name: str, args: tuple, kwargs: dict) -> bool:
+def _agy_argument(function, name: str):
+    """(parameter name, positional index after self) holding the target."""
     import inspect
-    try:
-        bound = inspect.signature(getattr(WorkerClient, name)).bind(self, *args, **kwargs)
-    except TypeError:
-        return False  # the original raises its own usage error
-    params = bound.arguments
-    if name in _AGY_BY_ENGINE:
-        engine = params.get("engine")
-        if isinstance(engine, dict):
-            engine = engine.get("worker")
-        if engine == "agy":
-            return True
-        if name != "capabilities" or not isinstance(engine, str) or engine in _ENGINES:
-            return False
-        target = engine
-    else:
-        target = params.get("worker")
-    if isinstance(target, dict):
-        target = target.get("worker")
-    if not isinstance(target, str):
+    wanted = "engine" if name in _AGY_BY_ENGINE else "worker"
+    positional = [
+        parameter.name for parameter in
+        list(inspect.signature(function).parameters.values())[1:]
+        if parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    return wanted, positional.index(wanted) if wanted in positional else None
+
+
+def _agy_target(self, name: str, value) -> bool:
+    """True when ``value`` (the call's worker, or engine) is agy.
+
+    Claude and Codex handles return before any store read; only bare ids
+    are resolved.
+    """
+    if isinstance(value, dict):
+        value = value.get("worker")
+    if not isinstance(value, str):
         return False
-    if target.startswith("agy:"):
+    if name in _AGY_BY_ENGINE:
+        if value == "agy":
+            return True
+        if name != "capabilities" or value in _ENGINES:
+            return False
+    if value.startswith("agy:"):
         return True
+    if value.startswith(("claude:", "codex:")):
+        return False
     try:
-        return self._uuid_store.resolve(target).engine == "agy"
+        return self._uuid_store.resolve(value).engine == "agy"
     except Exception:
         return False  # the original reports unknown or invalid targets
 
 
 def _agy_routed(name: str, function):
+    argument, index = _agy_argument(function, name)
+
     @wraps(function)
     def routed(self, *args, **kwargs):
-        if _agy_target(self, name, args, kwargs):
+        if argument in kwargs:
+            value = kwargs[argument]
+        elif index is not None and index < len(args):
+            value = args[index]
+        else:
+            value = None
+        if value is not None and _agy_target(self, name, value):
             return _agy_call(self, name, args, kwargs)
         return function(self, *args, **kwargs)
     return routed

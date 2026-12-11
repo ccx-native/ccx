@@ -74,8 +74,9 @@ class AgyClient:
         reply = report = None
         if wait and turn:
             seen = self._wait_turn(owner, turn["turnId"], timeout)
-            report = self.report(owner.worker)
-            reply = report["text"] if self._completed(seen, turn["turnId"]) else None
+            result = aw.turn_result(seen, turn["turnId"])
+            report = self.report(owner.worker) if result["latest"] else None
+            reply = result["reply"] if result["status"] == "completed" else None
         seen = aw.observe(self._store, owner)
         return {**self._ids(owner), "state": normalize_native_state(seen["native_state"]),
                 "native_state": seen["native_state"], "report": report, "reply": reply,
@@ -89,22 +90,27 @@ class AgyClient:
              timeout: float | None = None, delivery_id: str | None = None) -> dict:
         owner = self._owner(worker)
         turn = aw.start_turn(self._store, owner, text, delivery_id=delivery_id)
-        reply = None
+        reply = note = None
         settled = False
         state = "busy"
         if wait:
             seen = self._wait_turn(owner, turn["turnId"], timeout)
             settled = True
             state = normalize_native_state(seen["native_state"])
-            last = aw.last_turn_view(seen["record"], seen["interrupted_turn_id"]) or {}
-            if last.get("status") != "completed":
+            result = aw.turn_result(seen, turn["turnId"])
+            if not result["latest"]:
+                # A repeated delivery id whose turn a later one replaced.
+                note = ("this delivery's turn is no longer the latest; agy workers "
+                        "keep only the latest reply")
+            elif result["status"] != "completed":
                 raise TurnIncomplete(
-                    f"agy turn {last.get('status') or 'did not finish'}"
-                    + (f": {last.get('error')}" if last.get("error") else ""),
+                    f"agy turn {result['status'] or 'did not finish'}"
+                    + (f": {result['error']}" if result["error"] else ""),
                     short=owner.short, state=state, turn_id=turn["turnId"],
-                    turn_status=last.get("status"), turn_error=last.get("error"))
-            reply = self.report(owner.worker)["text"]
-        return {**self._ids(owner), "delivery_id": turn["deliveryId"],
+                    turn_status=result["status"], turn_error=result["error"])
+            else:
+                reply = result["reply"] or ""
+        return {**self._ids(owner), "note": note, "delivery_id": turn["deliveryId"],
                 "delivery_status": "settled" if settled else turn["status"],
                 "waited": bool(wait), "queued": False, "reply": reply,
                 "turn_id": turn["turnId"], "turn_ref": turn["turn_ref"],
@@ -118,11 +124,6 @@ class AgyClient:
                 f"agy turn still running after {timeout:g}s", short=owner.short,
                 state="busy", turn_id=turn_id)
         return seen
-
-    @staticmethod
-    def _completed(seen: dict, turn_id: str) -> bool:
-        last = aw.last_turn_view(seen["record"], seen["interrupted_turn_id"]) or {}
-        return last.get("turn_id") == turn_id and last.get("status") == "completed"
 
     # --- wait / read -----------------------------------------------------------
 

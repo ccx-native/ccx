@@ -21,7 +21,7 @@ from ccx.agy.client import AgyClient
 from ccx.agy.turn import Answers, choose_permission
 from ccx.errors import (
     CapabilityUnsupported, DeliveryRejected, InvalidRequest, OperationConflict,
-    TurnIncomplete,
+    SessionUnavailable, TurnIncomplete,
 )
 from ccx.store.root import require_ccx_active
 from test_generation_store import fixture_root
@@ -74,7 +74,7 @@ def test_worker_env_drops_caller_identity_and_shell_hooks(agy):
         "CCX_SELF_WORKER_ID": "11111111-1111-4111-8111-111111111111",
         "CCX_SELF_ENGINE": "claude", "CCX_SELF_SHORT": "11111111",
         "CLAUDE_CODE_SESSION_ID": "s", "CODEX_THREAD_ID": "t", "CLAUDECODE": "1",
-        "BASH_ENV": "/home/x/.ccx/run/claude-bridge.sh",
+        "BASH_ENV": "/home/x/.ccx/g/variables/env/claude/11111111-1111-4111-8111-111111111111.sh",
         "CCX_CALLER_PYTHONPATH": "/user/lib", "PYTHONPATH": "/ccx/pkg:/user/lib",
     }
     worker_id = "22222222-2222-4222-8222-222222222222"
@@ -84,8 +84,11 @@ def test_worker_env_drops_caller_identity_and_shell_hooks(agy):
     assert env["CCX_ROOT"] == str(constants.CCX_ROOT)
     for gone in ("CCX_SELF_SHORT", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID",
                  "CLAUDECODE", "BASH_ENV", "CCX_CALLER_PYTHONPATH"):
-        assert gone not in env
+        assert gone not in env  # a caller's ccx shell bridge is not the user's
     assert env["PYTHONPATH"] == "/user/lib"
+    # A user's own BASH_ENV stays, as for Claude workers' commands.
+    own = runtime.worker_env({"BASH_ENV": "/home/x/.bashenv"}, worker_id=worker_id)
+    assert own["BASH_ENV"] == "/home/x/.bashenv"
     assert env["PATH"] == "/usr/bin" and env["HOME"] == "/home/x"
     assert "PYTHONPATH" not in runtime.user_env({"CCX_CALLER_PYTHONPATH": "", "PYTHONPATH": "/ccx"})
 
@@ -224,7 +227,8 @@ def test_session_resumes_across_turn_processes(agy):
 
 
 def test_agy_child_gets_its_own_identity_not_the_callers(agy, monkeypatch):
-    monkeypatch.setenv("BASH_ENV", "/home/someone/.ccx/run/bridge.sh")
+    bridge = "/home/someone/.ccx/g/variables/env/codex/11111111-1111-4111-8111-111111111111.sh"
+    monkeypatch.setenv("BASH_ENV", bridge)
     monkeypatch.setenv("CCX_SELF_ENGINE", "codex")
     monkeypatch.setenv("CCX_SELF_WORKER_ID", "not-a-uuid")
     monkeypatch.setenv("CODEX_THREAD_ID", "foreign-thread")
@@ -377,6 +381,222 @@ def test_prompt_text_stays_out_of_argv(agy):
     agy.client.send(worker, "secret prompt")
     start_files = list(paths.turns_dir(owner.worker_id, agy.store).glob("*.start.json"))
     assert all("secret" not in path.read_text() for path in start_files)
+
+
+# --- CP1 review fixes ---------------------------------------------------------
+
+def _turn_pid(agy, worker, turn_id):
+    owner = agy.store.resolve(worker)
+    for event in aw.turn_events(agy.store, owner, turn_id):
+        if event.get("type") == "turn-start":
+            return event["pid"]
+    return None
+
+
+def test_send_right_after_a_settled_turn_is_not_refused(agy, monkeypatch):
+    monkeypatch.setenv("FAKE_AGY_SLOW_EXIT", "1")
+    worker = _new(agy)["worker"]
+    # agy takes a second to exit; the record turns idle only after it has,
+    # right before the lock is released, so the next send is not "busy".
+    assert agy.client.send(worker, "one")["reply"] == "echo: one"
+    assert agy.client.send(worker, "two")["reply"] == "echo: two"
+
+
+def test_a_reply_is_never_another_turns(agy):
+    worker = _new(agy)["worker"]
+    agy.client.send(worker, "old text", delivery_id="d-old")
+    assert agy.client.send(worker, "silent")["reply"] == ""
+    assert agy.client.report(worker)["text"] == ""
+    agy.client.send(worker, "newer")
+    again = agy.client.send(worker, "old text", delivery_id="d-old")
+    assert again["duplicate"] and again["reply"] is None
+    assert "no longer the latest" in again["note"]
+
+
+def test_a_delivery_that_never_reached_agy_runs_on_retry(agy, monkeypatch):
+    worker = _new(agy)["worker"]
+    with monkeypatch.context() as patched:
+        patched.setattr(aw, "_launch", lambda store, owner, turn_id, lock_fd: None)
+        queued = agy.client.send(worker, "retry me", delivery_id="d-r", wait=False)
+    assert queued["delivery_status"] == "queued"
+    # The turn never ran: the record is busy, nothing holds the lock.
+    assert agy.client.status(worker)["state"] == "idle"
+    again = agy.client.send(worker, "retry me", delivery_id="d-r")
+    assert again["duplicate"] is False and again["reply"] == "echo: retry me"
+    assert again["turn_id"] != queued["turn_id"]
+    owner = agy.store.resolve(worker)
+    lost = aw.read_delivery(agy.store, owner, "d-r")
+    assert lost["previousTurnIds"] == [queued["turn_id"]] and lost["status"] == "resolved"
+    assert agy.store.record(worker)["stats"]["turns"] == 1
+
+
+def test_a_launch_failure_leaves_the_delivery_not_delivered(agy, monkeypatch):
+    worker = _new(agy)["worker"]
+    with monkeypatch.context() as patched:
+        patched.setattr(aw, "_turn_process_argv",
+                        lambda *a: [sys.executable, "-c", "raise SystemExit(3)"])
+        with pytest.raises(SessionUnavailable, match="failed to start"):
+            agy.client.send(worker, "never", delivery_id="d-n")
+    owner = agy.store.resolve(worker)
+    assert aw.read_delivery(agy.store, owner, "d-n")["status"] == "not-delivered"
+    assert agy.store.record(worker)["lifecycle"]["state"] == "idle"
+    assert agy.client.send(worker, "never", delivery_id="d-n")["reply"] == "echo: never"
+
+
+def test_a_delivery_lost_after_it_was_written_is_never_resent(agy):
+    worker = _new(agy)["worker"]
+    owner = agy.store.resolve(worker)
+    with pytest.raises(TurnIncomplete):
+        agy.client.send(worker, "crash", delivery_id="d-c", timeout=20)
+    assert aw.read_delivery(agy.store, owner, "d-c")["status"] == "unknown"
+    with pytest.raises(DeliveryRejected) as refused:
+        agy.client.send(worker, "crash", delivery_id="d-c")
+    assert refused.value.delivery_status == "unknown"
+    # A turn process that died outright: the next writer settles its delivery.
+    turn_id = "77777777-7777-4777-8777-777777777777"
+    aw.write_json_atomic(paths.delivery_path(owner.worker_id, "d-s", agy.store), {
+        "deliveryId": "d-s", "turnId": turn_id, "text": "x",
+        "textSha256": aw._text_sha("x"), "status": "sent"})
+    aw.write_json_atomic(paths.turns_dir(owner.worker_id, agy.store) / f"{turn_id}.start.json",
+                         {"turnId": turn_id, "deliveryId": "d-s"})
+    agy.store.mutate_record(worker, patches={"lifecycle.state": "busy",
+                                             "lifecycle.activeTurnId": turn_id})
+    with pytest.raises(DeliveryRejected):
+        agy.client.send(worker, "x", delivery_id="d-s")
+    assert aw.read_delivery(agy.store, owner, "d-s")["status"] == "unknown"
+    last = agy.store.record(worker)["lastTurn"]
+    assert last["status"] == "interrupted"
+    assert last["deliveries"] == [{"deliveryId": "d-s", "status": "unknown"}]
+
+
+@pytest.mark.parametrize("op", ["stop", "kill"])
+def test_stop_or_kill_during_startup_never_sends_the_prompt(agy, monkeypatch, op):
+    monkeypatch.setenv("FAKE_AGY_SLOW_INIT", "3")
+    worker = _new(agy)["worker"]
+    sent = agy.client.send(worker, "too late", wait=False)
+    started = time.monotonic()
+    if op == "stop":
+        assert agy.client.stop(worker)["accepted"]
+        result = agy.client.wait(worker, timeout=20)
+        assert result["last_turn"]["status"] == "cancelled"
+    else:
+        agy.client.kill(worker, timeout=15)
+        assert time.monotonic() - started < 6
+        assert agy.store.record(worker)["lifecycle"]["state"] == "dead"
+    owner = agy.store.resolve(worker)
+    assert aw.read_delivery(agy.store, owner, sent["delivery_id"])["status"] == "not-delivered"
+    assert not any(e.get("method") == "session/prompt" for e in agy.fake_log())
+    assert agy.store.record(worker)["stats"]["turns"] == 0
+
+
+def test_the_turn_process_is_not_the_senders_child(agy):
+    worker = _new(agy)["worker"]
+    sent = agy.client.send(worker, "sleep:2", wait=False)
+    assert _wait_until(lambda: _turn_pid(agy, worker, sent["turn_id"]) is not None)
+    pid = _turn_pid(agy, worker, sent["turn_id"])
+    with open(f"/proc/{pid}/stat") as handle:
+        parent = int(handle.read().rsplit(")", 1)[1].split()[1])
+    assert parent != os.getpid()
+    agy.client.wait(worker, timeout=20)
+
+
+def test_the_turn_process_refuses_a_lock_it_does_not_hold(agy, tmp_path):
+    from ccx.agy import turn
+    worker = _new(agy)["worker"]
+    owner = agy.store.resolve(worker)
+    os.close(aw._open_lock(agy.store, owner.worker_id, create=True))
+    other = os.open(tmp_path / "not-the-lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        assert "not this worker's turn.lock" in turn.holds_worker_lock(agy.store, owner, other)
+    finally:
+        os.close(other)
+    held = aw._open_lock(agy.store, owner.worker_id, create=True)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        mine = aw._open_lock(agy.store, owner.worker_id, create=False)
+        try:
+            assert "held elsewhere" in turn.holds_worker_lock(agy.store, owner, mine)
+        finally:
+            os.close(mine)
+        assert turn.holds_worker_lock(agy.store, owner, held) is None
+    finally:
+        os.close(held)
+    revision = agy.store.record(worker)["recordRevision"]
+    assert turn.main(["--root", str(constants.CCX_ROOT), "--worker", owner.worker_id,
+                      "--turn", "88888888-8888-4888-8888-888888888888"]) == 3
+    assert agy.store.record(worker)["recordRevision"] == revision
+
+
+def test_reports_are_bounded_in_the_record(agy):
+    from ccx.agy.turn import ANSWERS_MAX_SERIALIZED, bounded_report
+    kept = bounded_report(["a" * 600_000, "b" * 600_000, "c"])
+    assert kept["text"] == "c" and kept["earlierAnswers"] == ["b" * 600_000]
+    assert kept["answersDropped"] == 1
+    cut = bounded_report(["\u00e9" * 400_000])
+    assert cut["textTruncated"] and len(json.dumps(cut["text"])) <= ANSWERS_MAX_SERIALIZED
+    worker = _new(agy)["worker"]
+    assert len(agy.client.send(worker, "big:5000000")["reply"]) < ANSWERS_MAX_SERIALIZED
+    assert agy.client.report(worker)["status"] == "completed"
+
+
+def test_list_and_recap_show_a_vanished_turn_as_idle(agy):
+    from ccx.workers import WorkerClient
+    worker = _new(agy)["worker"]
+    agy.store.mutate_record(worker, patches={
+        "lifecycle.state": "busy",
+        "lifecycle.activeTurnId": "99999999-9999-4999-8999-999999999999"})
+    rows = {row["worker"]: row for row in agy.store.list_workers(engine="agy")}
+    assert rows[worker]["state"] == "idle"
+    assert WorkerClient().recap([worker])["workers"][0]["state"] == "idle"
+    assert agy.store.record(worker)["lifecycle"]["state"] == "busy"  # nothing written
+
+
+def test_a_turn_that_finishes_as_a_stop_arrives_is_completed(agy):
+    worker = _new(agy)["worker"]
+    agy.client.send(worker, "ignore-cancel:1.5", wait=False)
+    assert _wait_until(lambda: any(e.get("type") == "prompt-sent" for e in aw.turn_events(
+        agy.store, agy.store.resolve(worker), agy.store.record(worker)["lifecycle"]["activeTurnId"] or "-")))
+    agy.client.stop(worker)
+    result = agy.client.wait(worker, timeout=20)
+    assert result["last_turn"]["status"] == "completed"
+    assert agy.client.report(worker)["text"] == "ignored the cancel"
+
+
+def test_a_dead_agy_whose_pipe_stays_open_still_settles(agy):
+    worker = _new(agy)["worker"]
+    started = time.monotonic()
+    try:
+        with pytest.raises(TurnIncomplete) as incomplete:
+            agy.client.send(worker, "orphan-crash", timeout=20)
+        assert incomplete.value.turn_status == "interrupted"
+        assert time.monotonic() - started < 10
+    finally:
+        for entry in agy.fake_log():
+            if entry.get("event") == "orphan":
+                try:
+                    os.kill(entry["pid"], 9)
+                except ProcessLookupError:
+                    pass
+
+
+def test_claude_and_codex_handles_never_touch_the_store_in_the_router(agy):
+    from ccx.rpc.local_rpc import _refuse_agy_targets
+    from ccx.workers import WorkerClient, _agy_target
+    client = WorkerClient()
+    client._uuid_store = _Tripwire("store")
+    for handle in ("claude:11111111-1111-4111-8111-111111111111",
+                   "codex:11111111-1111-4111-8111-111111111111"):
+        assert _agy_target(client, "status", handle) is False
+        _refuse_agy_targets(_Tripwire("store"), {"target": handle})
+
+
+def test_small_review_items(agy):
+    worker = _new(agy)["worker"]
+    agy.client.send(worker, "permission")
+    assert agy.store.record(worker)["lastTurn"]["permissionsGranted"] == 1
+    agy.client.set_model(worker, "gemini-4-carbon-medium")
+    agy.client.set_model(worker, None)
+    assert agy.store.record(worker)["createArgs"] == {"model": None, "effort": "medium"}
 
 
 # --- the guard: agy never reaches a Claude or Codex path ---------------------

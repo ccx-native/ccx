@@ -27,6 +27,9 @@ from ccx.errors import (
 ENGINE = "agy"
 TURN_REF_PREFIX = "ccx-turn:agy:v1:"
 CONTROL_TIMEOUT_S = 10.0
+# A turn that just settled releases its lock right after writing the record.
+LOCK_RETRY_S = 2.0
+LAUNCH_TIMEOUT_S = 30.0
 _POLL_S = 0.2
 
 
@@ -111,7 +114,7 @@ def create(*, cwd: str, name: str | None = None, model: str | None = None,
         "fingerprintVersion": 2, "createSha256": fingerprint, "forkAnchor": None,
         "createArgs": create_args, "native": {}, "agySession": None,
         "lifecycle": {"state": "idle", "since": now, "activeTurnId": None,
-                      "turnPid": None, "lastError": None},
+                      "lastError": None},
         "lastTurn": None, "lastReport": None, "lastTurnAt": None,
         "context": None, "resolvedModel": None,
         "stats": {"turns": 0, "inputTokens": 0, "outputTokens": 0},
@@ -165,32 +168,69 @@ def observe(store, owner, record: dict | None = None) -> dict:
     active = lifecycle.get("activeTurnId")
     interrupted = None
     if native == "busy" and not turn_running(store, owner.worker_id):
-        # Re-read once: the turn may have settled between the two reads.
+        # Re-read both: the turn may have settled, or a new one started,
+        # between the two looks.
         record = store.record(owner.worker)
         lifecycle = record.get("lifecycle") if isinstance(record.get("lifecycle"), dict) else {}
         native, active = lifecycle.get("state"), lifecycle.get("activeTurnId")
-        if native == "busy":
+        if native == "busy" and not turn_running(store, owner.worker_id):
             interrupted = active
             native = "idle"
     return {"record": record, "native_state": native, "active_turn_id":
             None if interrupted else active, "interrupted_turn_id": interrupted}
 
 
+def turn_delivery_ids(store, owner, turn_id: str) -> list[str]:
+    """The deliveries a turn carried: its start prompt, then any steers."""
+    ids: list[str] = []
+    try:
+        with open(paths.turns_dir(owner.worker_id, store) / f"{turn_id}.start.json",
+                  encoding="utf-8") as handle:
+            start = json.load(handle)
+        if isinstance(start, dict) and isinstance(start.get("deliveryId"), str):
+            ids.append(start["deliveryId"])
+    except (OSError, ValueError):
+        pass
+    for event in turn_events(store, owner, turn_id):
+        delivery_id = event.get("deliveryId")
+        if event.get("type") == "prompt-sent" and isinstance(delivery_id, str) \
+                and delivery_id not in ids:
+            ids.append(delivery_id)
+    return ids
+
+
+def _settle_lost_deliveries(store, owner, turn_id: str) -> list[dict]:
+    """A dead turn's deliveries: never written is not delivered, written is unknown."""
+    settled = []
+    for delivery_id in turn_delivery_ids(store, owner, turn_id):
+        doc = read_delivery(store, owner, delivery_id)
+        if doc is None or doc.get("turnId") != turn_id:
+            continue
+        status = {"queued": "not-delivered", "sent": "unknown"}.get(doc.get("status"))
+        if status is not None:
+            doc.update(status=status, updatedAtMs=_now_ms())
+            write_json_atomic(paths.delivery_path(owner.worker_id, delivery_id, store), doc)
+        settled.append({"deliveryId": delivery_id, "status": doc.get("status")})
+    return settled
+
+
 def _record_interrupted(store, owner, turn_id: str | None) -> None:
-    """A writer found a busy record without its turn process: settle it."""
+    """A writer holding the lock found a busy record: settle the dead turn."""
     now = _now_ms()
+    error = "the turn process exited without settling the turn"
     patches: dict[str, Any] = {
         "lifecycle.state": "idle", "lifecycle.since": now,
-        "lifecycle.activeTurnId": None, "lifecycle.turnPid": None,
-        "lifecycle.lastError": "the turn process exited without settling the turn",
+        "lifecycle.activeTurnId": None, "lifecycle.lastError": error,
     }
     if turn_id:
         patches["lastTurn"] = {
             "turnId": turn_id, "status": "interrupted", "completedAtMs": now,
-            "error": "the turn process exited without settling the turn",
-            "deliveries": None,
+            "error": error, "deliveries": _settle_lost_deliveries(store, owner, turn_id),
         }
         patches["lastTurnAt"] = now
+        patches["lastReport"] = {"turnId": turn_id, "completedAt": now,
+                                 "status": "interrupted", "text": "",
+                                 "earlierAnswers": []}
     store.mutate_record(owner.worker, patches=patches,
                         expect={"lifecycle.state": "busy",
                                 "lifecycle.activeTurnId": turn_id})
@@ -247,17 +287,39 @@ def _turn_process_env() -> dict[str, str]:
     from ccx.codex.runtime import package_env
     from ccx.codex.worker_environment import scrub_shared_codex_identity
     env = scrub_shared_codex_identity(package_env())
-    env.pop("BASH_ENV", None)
     env["CCX_ROOT"] = str(constants.CCX_ROOT)
     return env
+
+
+def _take_lock(store, owner, lock_fd: int) -> bool:
+    """Take the worker's turn lock; wait briefly unless the record says busy."""
+    deadline = time.monotonic() + LOCK_RETRY_S
+    while True:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            pass
+        lifecycle = store.record(owner.worker).get("lifecycle") or {}
+        if lifecycle.get("state") == "busy" or time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def _duplicate(doc: dict) -> dict:
+    return {**_public_delivery(doc), "duplicate": True,
+            "turn_ref": turn_ref(doc.get("turnId"))}
 
 
 def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
                kind: str = "prompt") -> dict:
     """Start one turn for an idle worker, or report this delivery if it exists.
 
-    Refused while another turn runs. The prompt text goes to the delivery file,
-    never to argv or the environment.
+    Refused while another turn runs. Under the worker's lock: a delivery id
+    already used for this text is reported, not sent again, unless it provably
+    never reached agy (``queued`` or ``not-delivered``), when it starts now; one
+    that may have reached agy and was lost (``unknown``) is refused. The prompt
+    text goes to the delivery file, never to argv or the environment.
     """
     if not isinstance(text, str) or not text.strip():
         raise InvalidRequest("prompt text is required")
@@ -267,29 +329,46 @@ def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
     worker_id = owner.worker_id
     for directory_path in (paths.turns_dir(worker_id, store), paths.deliveries_dir(worker_id, store)):
         directory_path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    existing = read_delivery(store, owner, delivery_id)
-    if existing is not None:
-        if existing.get("textSha256") != _text_sha(text):
+
+    def same_text(doc):
+        if doc.get("textSha256") != _text_sha(text):
             raise OperationConflict(
                 f"delivery_id {delivery_id} was already used for a different prompt",
                 short=owner.short, reason="delivery_id_reused")
-        return {**_public_delivery(existing), "duplicate": True,
-                "turn_ref": turn_ref(existing.get("turnId"))}
+        return doc
+
     lock_fd = _open_lock(store, worker_id, create=True)
     try:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        if not _take_lock(store, owner, lock_fd):
+            existing = read_delivery(store, owner, delivery_id)
+            active = (store.record(owner.worker).get("lifecycle") or {}).get("activeTurnId")
+            if existing is not None and (
+                    same_text(existing).get("turnId") == active
+                    or existing.get("status") not in ("queued", "not-delivered", "sent", "unknown")):
+                return _duplicate(existing)  # the running turn's, or long settled
             raise DeliveryRejected(
                 f"agy worker {owner.short} is busy; steer it, or wait and send again",
                 short=owner.short, reason="busy", state="busy", refusal="busy",
-                delivery_id=delivery_id, delivery_status="prepared") from None
+                delivery_id=delivery_id, delivery_status="prepared")
         record = store.record(owner.worker)
         lifecycle = record.get("lifecycle") or {}
         if lifecycle.get("state") == "busy":
             _record_interrupted(store, owner, lifecycle.get("activeTurnId"))
             record = store.record(owner.worker)
             lifecycle = record.get("lifecycle") or {}
+        existing = read_delivery(store, owner, delivery_id)
+        if existing is not None:
+            status = same_text(existing).get("status")
+            if status in ("sent", "unknown"):
+                raise DeliveryRejected(
+                    f"delivery {delivery_id} may have reached agy before its turn was "
+                    "lost; it is not sent twice. Check the worker, then send with a "
+                    "new delivery id",
+                    short=owner.short, reason="delivery_unknown", state="idle",
+                    refusal="delivery_unknown", delivery_id=delivery_id,
+                    delivery_status="unknown")
+            if status not in ("queued", "not-delivered"):
+                return _duplicate(existing)
         previous_state = lifecycle.get("state")
         turn_id = str(uuid.uuid4())
         now = _now_ms()
@@ -297,6 +376,8 @@ def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
             "deliveryId": delivery_id, "turnId": turn_id, "kind": kind,
             "text": text, "textSha256": _text_sha(text),
             "status": "queued", "createdAtMs": now,
+            **({"previousTurnIds": [*(existing.get("previousTurnIds") or []),
+                                    existing.get("turnId")]} if existing else {}),
         }
         write_json_atomic(paths.delivery_path(worker_id, delivery_id, store), delivery)
         write_json_atomic(paths.turns_dir(worker_id, store) / f"{turn_id}.start.json",
@@ -305,49 +386,62 @@ def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
         store.mutate_record(
             owner.worker,
             patches={"lifecycle.state": "busy", "lifecycle.since": now,
-                     "lifecycle.activeTurnId": turn_id, "lifecycle.lastError": None,
-                     "lifecycle.turnPid": None},
+                     "lifecycle.activeTurnId": turn_id, "lifecycle.lastError": None},
             expect={"lifecycle.state": previous_state})
-        log = open(paths.process_log_path(worker_id, store), "ab")
-        try:
-            subprocess.Popen(
-                _turn_process_argv(store, owner, turn_id, lock_fd),
-                stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                env=_turn_process_env(), cwd="/", start_new_session=True,
-                pass_fds=(lock_fd,),
-            )
-        except OSError as exc:
+        failure = _launch(store, owner, turn_id, lock_fd)
+        if failure is not None:
+            # The turn never ran, and we still hold the lock: undo it.
             store.mutate_record(owner.worker, patches={
                 "lifecycle.state": previous_state or "idle", "lifecycle.since": _now_ms(),
-                "lifecycle.activeTurnId": None,
-                "lifecycle.lastError": f"could not start the agy turn process: {exc}"})
-            delivery["status"] = "not-delivered"
+                "lifecycle.activeTurnId": None, "lifecycle.lastError": failure},
+                expect={"lifecycle.activeTurnId": turn_id})
+            delivery.update(status="not-delivered", updatedAtMs=_now_ms())
             write_json_atomic(paths.delivery_path(worker_id, delivery_id, store), delivery)
-            raise SessionUnavailable(f"could not start the agy turn process: {exc}") from exc
-        finally:
-            log.close()
+            raise SessionUnavailable(failure)
     finally:
         os.close(lock_fd)
     return {**_public_delivery(delivery), "duplicate": False, "turn_ref": turn_ref(turn_id)}
+
+
+def _launch(store, owner, turn_id: str, lock_fd: int) -> str | None:
+    """Start the turn process; None once it has detached with the lock."""
+    log = open(paths.process_log_path(owner.worker_id, store), "ab")
+    try:
+        process = subprocess.Popen(
+            _turn_process_argv(store, owner, turn_id, lock_fd),
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            env=_turn_process_env(), cwd="/", start_new_session=True,
+            pass_fds=(lock_fd,),
+        )
+    except OSError as exc:
+        return f"could not start the agy turn process: {exc}"
+    finally:
+        log.close()
+    try:
+        # The first process exits as soon as the turn has forked away.
+        code = process.wait(LAUNCH_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return None  # slow to start, but it holds the lock: let it run
+    if code != 0:
+        return (f"the agy turn process failed to start (exit {code}); see "
+                f"{paths.process_log_path(owner.worker_id, store)}")
+    return None
 
 
 # --- wait --------------------------------------------------------------------
 
 def wait_turn(store, owner, *, turn_id: str | None = None,
               timeout: float | None = None) -> dict:
-    """Until the worker is not busy (or the given turn has settled)."""
+    """Until the worker is not busy, or (given ``turn_id``) that turn is not
+    the running one: settled, interrupted, or never this worker's active turn."""
     deadline = None if timeout is None else time.monotonic() + timeout
     while True:
         seen = observe(store, owner)
-        record = seen["record"]
-        last = record.get("lastTurn") if isinstance(record.get("lastTurn"), dict) else None
-        if seen["native_state"] != "busy":
-            if turn_id is None or seen["interrupted_turn_id"] == turn_id or (
-                    last and last.get("turnId") == turn_id):
-                return {**seen, "timed_out": False}
+        if turn_id is not None:
             if seen["active_turn_id"] != turn_id:
-                # The turn already settled and a later one replaced it.
                 return {**seen, "timed_out": False}
+        elif seen["native_state"] != "busy":
+            return {**seen, "timed_out": False}
         if deadline is not None and time.monotonic() >= deadline:
             return {**seen, "timed_out": True}
         time.sleep(_POLL_S)
@@ -366,6 +460,25 @@ def last_turn_view(record: dict, interrupted_turn_id: str | None = None) -> dict
             "stop_reason": last.get("stopReason"),
             "completed_at_ms": last.get("completedAtMs"),
             "deliveries": last.get("deliveries")}
+
+
+def turn_result(seen: dict, turn_id: str) -> dict:
+    """One turn's outcome and reply, only if that turn is the one recorded.
+
+    agy workers keep the latest turn only; an older turn reads as
+    ``superseded`` with no reply, never as a later turn's text.
+    """
+    record = seen["record"]
+    last = record.get("lastTurn") if isinstance(record.get("lastTurn"), dict) else {}
+    rep = record.get("lastReport") if isinstance(record.get("lastReport"), dict) else {}
+    if seen.get("interrupted_turn_id") == turn_id:
+        return {"latest": True, "status": "interrupted", "reply": None,
+                "error": "the turn process exited without settling the turn"}
+    if last.get("turnId") != turn_id:
+        return {"latest": False, "status": None, "reply": None, "error": None}
+    reply = rep.get("text") if rep.get("turnId") == turn_id else None
+    return {"latest": True, "status": last.get("status"), "error": last.get("error"),
+            "reply": reply}
 
 
 # --- reads -------------------------------------------------------------------
@@ -486,23 +599,34 @@ def peek_view(store, owner, *, limit: int = 400) -> dict:
 # --- control -----------------------------------------------------------------
 
 def control(store, owner, request: dict, *, timeout: float = CONTROL_TIMEOUT_S) -> dict:
-    """One request to the running turn process; SessionUnavailable if none."""
+    """One request to the running turn process; SessionUnavailable if none.
+
+    A turn binds its socket first thing, but a just-started one may not have
+    yet: retry the connection until ``timeout`` while its lock is held.
+    """
     from ccx.rpc.transport import plan_transport
     path = os.fspath(plan_transport(store, target=owner.worker).final)
     payload = (json.dumps({**request, "workerId": owner.worker_id}) + "\n").encode("utf-8")
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-            conn.settimeout(timeout)
-            conn.connect(path)
-            conn.sendall(payload)
-            data = b""
-            while not data.endswith(b"\n"):
-                chunk = conn.recv(65536)
-                if not chunk:
-                    break
-                data += chunk
-    except OSError as exc:
-        raise SessionUnavailable(f"agy turn process unreachable: {exc}") from exc
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                conn.settimeout(max(1.0, deadline - time.monotonic()))
+                conn.connect(path)
+                conn.sendall(payload)
+                data = b""
+                while not data.endswith(b"\n"):
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+            break
+        except (FileNotFoundError, ConnectionRefusedError) as exc:
+            if time.monotonic() >= deadline or not turn_running(store, owner.worker_id):
+                raise SessionUnavailable(f"agy turn process unreachable: {exc}") from exc
+            time.sleep(0.05)
+        except OSError as exc:
+            raise SessionUnavailable(f"agy turn process unreachable: {exc}") from exc
     try:
         reply = json.loads(data.decode("utf-8"))
     except ValueError as exc:
@@ -526,13 +650,13 @@ def kill(store, owner, *, timeout: float = 15.0) -> dict:
     """Cancel a running turn, then end its agy process; mark the worker stopped."""
     seen = observe(store, owner)
     killed_turn = None
+    deadline = time.monotonic() + timeout
     if seen["native_state"] == "busy" and turn_running(store, owner.worker_id):
         try:
-            reply = control(store, owner, {"op": "kill"})
+            reply = control(store, owner, {"op": "kill"}, timeout=timeout)
             killed_turn = reply.get("turnId")
         except SessionUnavailable:
             pass
-        deadline = time.monotonic() + timeout
         while turn_running(store, owner.worker_id) and time.monotonic() < deadline:
             time.sleep(_POLL_S)
         if turn_running(store, owner.worker_id):
@@ -577,7 +701,7 @@ def set_config(store, owner, key: str, value: str | None) -> dict:
     if key == "model":
         model, effort = resolve_model(value, None) if value is not None else (None, None)
         current_effort = args.get("effort")
-        if value is not None and effort is None and current_effort is not None:
+        if effort is None and current_effort is not None:
             # keep the effort if the new model offers it
             try:
                 _, effort = resolve_model(model, current_effort)

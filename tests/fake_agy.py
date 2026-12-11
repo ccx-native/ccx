@@ -17,11 +17,19 @@ Prompts are scripted by their text:
   ``crash``         exit mid-turn without answering
   ``history``       answer with this session's earlier prompts, joined by |
   ``two-answers``   answer, run a tool, answer again
+  ``orphan-crash``  start a child that keeps stdout open, then exit mid-turn
+  ``silent``        end the turn without any text
+  ``big:N``         answer with N characters
+  ``ignore-cancel:S`` sleep S seconds whatever a cancel says, then answer
   anything else     answer ``echo: <text>``
+
+``FAKE_AGY_SLOW_INIT`` (seconds) delays ``initialize``; ``FAKE_AGY_SLOW_EXIT``
+delays the exit after stdin closes.
 """
 
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -178,6 +186,21 @@ class Turn:
         elif text == "crash":
             log({"event": "crash"})
             os._exit(3)
+        elif text == "orphan-crash":
+            child = subprocess.Popen(["sleep", "30"], stdin=subprocess.DEVNULL,
+                                     stdout=sys.stdout, start_new_session=True)
+            log({"event": "orphan", "pid": child.pid})
+            os._exit(3)
+        elif text == "silent":
+            session["history"].extend(entry["texts"])
+            save(session)
+            self.finish(entry, {"stopReason": "end_turn", "usage": usage})
+            return
+        elif text.startswith("big:"):
+            answer = "x" * int(text.split(":", 1)[1])
+        elif text.startswith("ignore-cancel:"):
+            time.sleep(float(text.split(":", 1)[1]))
+            answer = "ignored the cancel"
         elif text == "history":
             answer = "|".join(session["history"])
         elif text == "two-answers":
@@ -212,6 +235,7 @@ def handle(message):
         send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": text}})
 
     if method == "initialize":
+        time.sleep(float(os.environ.get("FAKE_AGY_SLOW_INIT") or 0))
         reply({"protocolVersion": 1, "agentInfo": {"name": "fake-agy", "version": "0"},
                "agentCapabilities": {"loadSession": True,
                                      "sessionCapabilities": {"resume": {}, "close": {}}}})
@@ -292,6 +316,7 @@ def main():
             continue
         threading.Thread(target=handle, args=(message,), daemon=True).start()
     log({"event": "eof"})
+    time.sleep(float(os.environ.get("FAKE_AGY_SLOW_EXIT") or 0))
     return 0
 
 

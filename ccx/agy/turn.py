@@ -5,15 +5,18 @@
 The launcher (``ccx.agy.worker.start_turn``) takes the worker's ``turn.lock``
 flock, records the turn as busy, and hands the locked descriptor to this
 process. Holding it for the whole life of this process is what makes this the
-worker's single writer. This process starts its own ``agy acp``, resumes (or
-creates) the worker's session, sends the prompt, appends every
-``session/update`` to the turn's JSONL, serves a small socket for steer, stop,
-kill and status, writes the settled turn into the record, and exits.
+worker's single writer. This process checks that it holds that lock, forks
+once so it is no child of the sender, binds a small socket for steer, stop,
+kill and status, starts its own ``agy acp``, resumes (or creates) the worker's
+session, sends the prompt, appends every ``session/update`` to the turn's
+JSONL, shuts agy down, writes the settled turn into the record as its last
+act, and exits (which releases the lock).
 """
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import signal
@@ -33,6 +36,15 @@ CONFIG_TIMEOUT_S = 30.0
 CLOSE_TIMEOUT_S = 5.0
 KILL_GRACE_S = 5.0
 CONTEXT_PATCH_INTERVAL_S = 2.0
+AGENT_EXIT_GRACE_S = 1.0
+# Text plus earlier answers, as JSON, kept in the record (the full text stays
+# in the turn's JSONL). Same budget as Codex reports, well inside the 4 MiB
+# record limit.
+ANSWERS_MAX_SERIALIZED = 1024 * 1024
+
+
+class TurnCancelled(Exception):
+    """A stop or kill arrived before the prompt reached agy."""
 
 
 def _now_ms() -> int:
@@ -97,6 +109,27 @@ class Answers:
         return list(self.done)
 
 
+def bounded_report(answers: list[str]) -> dict:
+    """The record's reply: the last answer, then the newest earlier answers
+    that fit with it in :data:`ANSWERS_MAX_SERIALIZED` bytes of JSON."""
+    text = answers[-1] if answers else ""
+    truncated = False
+    size = len(json.dumps(text))
+    while size > ANSWERS_MAX_SERIALIZED:
+        # Cut in proportion until the JSON fits (escapes make chars uneven).
+        text = text[:len(text) * ANSWERS_MAX_SERIALIZED // size - 1]
+        size, truncated = len(json.dumps(text)), True
+    budget = ANSWERS_MAX_SERIALIZED - len(json.dumps(text))
+    kept: list[str] = []
+    for answer in reversed(answers[:-1]):
+        budget -= len(json.dumps(answer)) + 1
+        if budget < 0:
+            break
+        kept.insert(0, answer)
+    return {"text": text, "earlierAnswers": kept, "textTruncated": truncated,
+            "answersDropped": max(0, len(answers) - 1 - len(kept))}
+
+
 class TurnRun:
     def __init__(self, store, owner, turn_id: str, lock_fd: int | None):
         self.store = store
@@ -109,10 +142,13 @@ class TurnRun:
         self.started_ms = _now_ms()
         self._lock = threading.RLock()
         self._wake = threading.Condition(self._lock)
+        # Serializes prompt writes; never held with _lock across a pipe write.
+        self._send_lock = threading.Lock()
         self.answers = Answers()
-        # requestId -> {"deliveryId", "pending", "sentAtMs"}
+        # requestId -> {"deliveryId", "pending", "kind", "sentAtMs"}
         self.outstanding: dict[int, dict] = {}
         self.deliveries: dict[str, dict] = {}  # deliveryId -> outcome facts
+        self.sending = 0
         self.usage_totals = {"inputTokens": 0, "outputTokens": 0}
         self.last_usage: dict | None = None
         self.context: dict | None = None
@@ -124,7 +160,9 @@ class TurnRun:
         self.agent_closed = False
         self.cancel_requested = False
         self.kill_requested = False
+        self.terminated = False  # we ended agy ourselves (kill)
         self.settling = False
+        self.start_error: str | None = None
         self.server: socket.socket | None = None
         self.socket_path = None
         self.permissions: list[dict] = []
@@ -193,9 +231,12 @@ class TurnRun:
         if method == "session/request_permission":
             option = choose_permission(params.get("options"))
             tool = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
-            self.mark("permission", decision="allow" if option else "cancelled",
-                      option=option, toolCallId=tool.get("toolCallId"),
-                      title=tool.get("title"))
+            decision = "allow" if option else "cancelled"
+            with self._lock:
+                self.permissions.append({"toolCallId": tool.get("toolCallId"),
+                                         "decision": decision})
+            self.mark("permission", decision=decision, option=option,
+                      toolCallId=tool.get("toolCallId"), title=tool.get("title"))
             if option is None:
                 return {"outcome": {"outcome": "cancelled"}}
             return {"outcome": {"outcome": "selected", "optionId": option["optionId"]}}
@@ -208,21 +249,36 @@ class TurnRun:
 
     # --- agent lifecycle ---------------------------------------------------
 
+    def check_cancel(self) -> None:
+        with self._lock:
+            if self.cancel_requested:
+                raise TurnCancelled()
+
     def start_agent(self) -> None:
         from ccx.agy.runtime import agy_command, worker_env
         log = open(paths.process_log_path(self.owner.worker_id, self.store), "ab")
         try:
-            self.process = subprocess.Popen(
-                agy_command("acp", "--dangerously-skip-permissions"),
-                cwd=self.cwd, env=worker_env(os.environ, worker_id=self.owner.worker_id),
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
-                start_new_session=True, close_fds=True,
-            )
+            with self._lock:
+                self.check_cancel()
+                self.process = subprocess.Popen(
+                    agy_command("acp", "--dangerously-skip-permissions"),
+                    cwd=self.cwd, env=worker_env(os.environ, worker_id=self.owner.worker_id),
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
+                    start_new_session=True, close_fds=True,
+                )
         finally:
             log.close()
         self.client = AcpClient(self.process, on_update=self.on_update,
                                 on_request=self.on_request, on_close=self.on_close)
+        threading.Thread(target=self._watch_agent, daemon=True).start()
         self.mark("agent-started", pid=self.process.pid)
+
+    def _watch_agent(self) -> None:
+        """agy may exit while a command it started still holds its stdout:
+        don't wait for an EOF that never comes."""
+        self.process.wait()
+        time.sleep(AGENT_EXIT_GRACE_S)  # let the reader take what agy wrote
+        self.client.abandon()
 
     def open_session(self) -> dict:
         from ccx.version import ccx_version
@@ -232,13 +288,15 @@ class TurnRun:
         agent = (info or {}).get("agentInfo") if isinstance(info, dict) else None
         self.mark("initialized", agentInfo=agent,
                   protocolVersion=(info or {}).get("protocolVersion"))
+        self.check_cancel()
         binding = self.record.get("agySession")
         session_id = binding.get("sessionId") if isinstance(binding, dict) else None
         if session_id:
             response = client.call("session/resume", {
                 "sessionId": session_id, "cwd": self.cwd, "mcpServers": []},
                 timeout=SESSION_TIMEOUT_S) or {}
-            self.session_id = session_id
+            with self._lock:
+                self.session_id = session_id
             self.mark("session-resumed", sessionId=session_id)
         else:
             response = client.call("session/new", {"cwd": self.cwd, "mcpServers": []},
@@ -246,7 +304,8 @@ class TurnRun:
             session_id = response.get("sessionId")
             if not isinstance(session_id, str) or not session_id:
                 raise AcpError("session/new", {"message": "no sessionId in reply"})
-            self.session_id = session_id
+            with self._lock:
+                self.session_id = session_id
             self.store.mutate_record(
                 self.handle,
                 patches={"agySession": {"sessionId": session_id, "boundAtMs": _now_ms(),
@@ -271,6 +330,7 @@ class TurnRun:
                                   ("thought_level", args.get("effort"))):
             if wanted is None or current(config_id) == wanted:
                 continue
+            self.check_cancel()
             reply = self.client.call("session/set_config_option", {
                 "sessionId": self.session_id, "configId": config_id, "value": wanted,
             }, timeout=CONFIG_TIMEOUT_S) or {}
@@ -288,20 +348,37 @@ class TurnRun:
     # --- prompts -----------------------------------------------------------
 
     def send_prompt(self, delivery_id: str, text: str, *, kind: str) -> int:
-        with self._lock:
-            if self.settling or self.agent_closed:
-                raise AcpClosed("turn is settling")
-            pending = self.client.request("session/prompt", {
-                "sessionId": self.session_id,
-                "prompt": [{"type": "text", "text": text}],
-            })
-            self.outstanding[pending.id] = {
-                "deliveryId": delivery_id, "pending": pending, "kind": kind,
-                "sentAtMs": _now_ms(),
-            }
-            self.deliveries[delivery_id] = {"requestId": pending.id, "status": "sent"}
-            self.mark("prompt-sent", deliveryId=delivery_id, requestId=pending.id, kind=kind)
-        self._update_delivery(delivery_id, status="sent", turnId=self.turn_id)
+        """Write one prompt to agy. Its delivery reads ``sent`` (may have
+        reached agy) before the write starts; a stop that arrived first means
+        it is never written."""
+        with self._send_lock:
+            with self._lock:
+                if self.cancel_requested:
+                    raise TurnCancelled()
+                if self.settling or self.agent_closed:
+                    raise AcpClosed("turn is ending")
+                self.deliveries[delivery_id] = {"status": "sent", "kind": kind}
+                self.sending += 1
+            try:
+                self._update_delivery(delivery_id, status="sent", turnId=self.turn_id)
+                self.mark("prompt-sent", deliveryId=delivery_id, kind=kind)
+                pending = self.client.request("session/prompt", {
+                    "sessionId": self.session_id,
+                    "prompt": [{"type": "text", "text": text}],
+                })
+                with self._lock:
+                    self.outstanding[pending.id] = {
+                        "deliveryId": delivery_id, "pending": pending, "kind": kind,
+                        "sentAtMs": _now_ms(),
+                    }
+                    self.deliveries[delivery_id]["requestId"] = pending.id
+                    cancel = self.cancel_requested
+            finally:
+                with self._lock:
+                    self.sending -= 1
+                    self._wake.notify_all()
+        if cancel:
+            self._send_cancel()  # the stop raced the write
         return pending.id
 
     def _resolve_done(self) -> None:
@@ -315,16 +392,17 @@ class TurnRun:
                 try:
                     result = pending.wait(0) or {}
                     error = None
+                    closed = False
                 except AcpClosed:
-                    result, error = None, "agy exited before the prompt finished"
+                    result, error, closed = None, "agy exited before the prompt finished", True
                 except AcpError as exc:
-                    result, error = None, str(exc)
+                    result, error, closed = None, str(exc), False
                 usage = result.get("usage") if isinstance(result, dict) else None
                 stop = result.get("stopReason") if isinstance(result, dict) else None
                 superseded = (result is not None and usage is None
                               and bool(self.outstanding))
-                outcome = ("superseded" if superseded else
-                           "error" if result is None else "resolved")
+                outcome = ("unknown" if closed else "error" if result is None
+                           else "superseded" if superseded else "resolved")
                 if isinstance(usage, dict):
                     self.last_usage = usage
                     self.usage_totals["inputTokens"] += int(usage.get("inputTokens") or 0)
@@ -336,14 +414,14 @@ class TurnRun:
                           outcome=outcome, error=error)
 
     def wait_until_settled(self) -> None:
+        """Until no prompt is outstanding or being written."""
         while True:
             self._resolve_done()
             with self._lock:
-                if not self.outstanding:
+                if not self.outstanding and not self.sending:
                     return
-                if self.agent_closed:
-                    # The reader closed every pending request; record them.
-                    continue
+                if self.agent_closed and not self.sending:
+                    continue  # the client closed every pending request
                 self._wake.wait(0.1)
 
     # --- control socket ----------------------------------------------------
@@ -367,10 +445,23 @@ class TurnRun:
         self.server, self.socket_path = server, path
         threading.Thread(target=self._serve, daemon=True).start()
 
+    def close_socket(self) -> None:
+        server, self.server = self.server, None
+        if server is None:
+            return
+        try:
+            server.close()
+        finally:
+            try:
+                os.unlink(self.socket_path)
+            except OSError:
+                pass
+
     def _serve(self) -> None:
+        server = self.server
         while True:
             try:
-                conn, _ = self.server.accept()
+                conn, _ = server.accept()
             except OSError:
                 return
             threading.Thread(target=self._serve_one, args=(conn,), daemon=True).start()
@@ -402,7 +493,8 @@ class TurnRun:
             with self._lock:
                 return {"ok": True, "turnId": self.turn_id, "settling": self.settling,
                         "outstanding": len(self.outstanding),
-                        "deliveries": dict(self.deliveries),
+                        "deliveries": {key: {k: v for k, v in value.items()}
+                                       for key, value in self.deliveries.items()},
                         "sessionId": self.session_id}
         if op == "steer":
             delivery_id, text = request.get("deliveryId"), request.get("text")
@@ -416,44 +508,52 @@ class TurnRun:
                         or self.session_id is None or not self.outstanding):
                     return {"ok": True, "accepted": False, "reason": "turn is ending",
                             "turnId": self.turn_id}
-                try:
-                    request_id = self.send_prompt(delivery_id, text, kind="steer")
-                except AcpClosed:
-                    return {"ok": True, "accepted": False, "reason": "turn is ending",
-                            "turnId": self.turn_id}
+            try:
+                request_id = self.send_prompt(delivery_id, text, kind="steer")
+            except (AcpClosed, TurnCancelled):
+                return {"ok": True, "accepted": False, "reason": "turn is ending",
+                        "turnId": self.turn_id}
             return {"ok": True, "accepted": True, "requestId": request_id,
                     "turnId": self.turn_id}
         if op in ("stop", "kill"):
             with self._lock:
+                ending = self.settling
                 self.cancel_requested = True
                 if op == "kill":
                     self.kill_requested = True
-                session_id = self.session_id
                 self._wake.notify_all()
-            if session_id and self.client is not None and not self.agent_closed:
-                try:
-                    self.client.notify("session/cancel", {"sessionId": session_id})
-                except AcpClosed:
-                    pass
             self.mark("control", op=op)
+            self._send_cancel()
             if op == "kill":
                 threading.Thread(target=self._kill_after_grace, daemon=True).start()
-            return {"ok": True, "accepted": True, "turnId": self.turn_id}
+            return {"ok": True, "accepted": not ending or op == "kill",
+                    "turnId": self.turn_id}
         return {"ok": False, "error": f"unknown op {op!r}"}
+
+    def _send_cancel(self) -> None:
+        with self._lock:
+            session_id, client = self.session_id, self.client
+        if session_id and client is not None and not self.agent_closed:
+            try:
+                client.notify("session/cancel", {"sessionId": session_id})
+            except AcpClosed:
+                pass
 
     def _kill_after_grace(self) -> None:
         deadline = time.monotonic() + KILL_GRACE_S
         while time.monotonic() < deadline:
             with self._lock:
-                if not self.outstanding or self.agent_closed:
+                if (not self.outstanding and not self.sending) or self.agent_closed:
                     break
             time.sleep(0.1)
         self.terminate_agent()
 
     def terminate_agent(self) -> None:
-        process = self.process
-        if process is None or process.poll() is not None:
-            return
+        with self._lock:
+            process = self.process
+            if process is None or process.poll() is not None:
+                return
+            self.terminated = True
         try:
             os.killpg(process.pid, signal.SIGTERM)
         except OSError:
@@ -468,15 +568,44 @@ class TurnRun:
 
     # --- settle ------------------------------------------------------------
 
-    def settle(self, status: str, *, error: str | None = None,
-               delivery_status: str | None = None) -> None:
+    def outcome(self) -> tuple[str, str | None]:
+        """The turn's status, from evidence: what agy answered or what we did."""
+        facts = list(self.deliveries.values())
+        statuses = [fact.get("status") for fact in facts]
+        stops = [fact.get("stopReason") for fact in facts]
+        if self.start_error is not None:
+            if "sent" in statuses:  # the prompt write itself failed
+                return "interrupted", self.start_error
+            if self.cancel_requested:
+                return "cancelled", None
+            return "failed", self.start_error
+        if not any(status not in ("queued", "not-delivered") for status in statuses):
+            return "cancelled", None  # stopped before the prompt was written
+        if "cancelled" in stops or (self.terminated and "unknown" in statuses):
+            return "cancelled", None
+        if "unknown" in statuses or "sent" in statuses:
+            return "interrupted", "agy exited before the turn finished"
+        if "error" in statuses:
+            errors = [fact.get("error") for fact in facts if fact.get("error")]
+            return "failed", errors[-1] if errors else "agy prompt failed"
+        return "completed", None
+
+    def settle(self, status: str, error: str | None = None) -> None:
+        """Write the settled turn. The caller has already shut agy down."""
         with self._lock:
             self.settling = True
-        answers = self.answers.all()
+            for facts in self.deliveries.values():
+                if facts.get("status") == "queued":
+                    facts["status"] = "not-delivered"
+                elif facts.get("status") == "sent":
+                    facts["status"] = "unknown"
         now = _now_ms()
-        for delivery_id, facts in self.deliveries.items():
-            if delivery_status is not None and facts.get("status") in ("queued", "sent"):
-                facts["status"] = delivery_status
+        delivered = any(facts.get("status") != "not-delivered"
+                        for facts in self.deliveries.values())
+        answers = self.answers.all()
+        report = bounded_report(answers)
+        deliveries = [{"deliveryId": key, "status": value.get("status")}
+                      for key, value in self.deliveries.items()]
         last_turn = {
             "turnId": self.turn_id, "status": status, "error": error,
             "startedAtMs": self.started_ms, "completedAtMs": now,
@@ -484,42 +613,57 @@ class TurnRun:
             "stopReason": next((facts.get("stopReason") for facts in
                                 reversed(list(self.deliveries.values()))
                                 if facts.get("stopReason")), None),
-            "usage": self.last_usage,
-            "deliveries": [
-                {"deliveryId": key, "status": value.get("status")}
-                for key, value in self.deliveries.items()
-            ],
+            "usage": self.last_usage, "deliveries": deliveries,
             "sessionId": self.session_id,
-            "permissionsGranted": len(self.permissions),
+            "permissionsGranted": sum(1 for item in self.permissions
+                                      if item["decision"] == "allow"),
         }
         final_state = "dead" if self.kill_requested else "idle"
-        patches: dict[str, Any] = {
+        lifecycle = {
             "lifecycle.state": final_state, "lifecycle.since": now,
-            "lifecycle.activeTurnId": None, "lifecycle.turnPid": None,
-            "lifecycle.lastError": error,
-            "lastTurn": last_turn, "lastTurnAt": now,
+            "lifecycle.activeTurnId": None, "lifecycle.lastError": error,
         }
-        if answers:
-            patches["lastReport"] = {
-                "turnId": self.turn_id, "text": answers[-1],
-                "earlierAnswers": answers[:-1], "completedAt": now,
-                "status": status,
-            }
+        patches: dict[str, Any] = {
+            **lifecycle, "lastTurn": last_turn, "lastTurnAt": now,
+            # Always this turn's reply, even empty: no reader may take an
+            # earlier turn's text for this one.
+            "lastReport": {"turnId": self.turn_id, "completedAt": now,
+                           "status": status, **report},
+        }
         if self.context is not None:
             patches["context"] = {**self.context, "state": "idle"}
         if self.resolved_model:
             patches["resolvedModel"] = self.resolved_model
-        increments = {"stats.turns": 1} if self.deliveries else {}
+        increments = {"stats.turns": 1} if delivered else {}
         for key, value in self.usage_totals.items():
             if value:
                 increments[f"stats.{key}"] = value
-        self.mark("turn-end", status=status, error=error, answers=len(answers))
-        self.patch(patches, increments)
+        self.mark("turn-end", status=status, error=error, answers=len(answers),
+                  text="".join(answers[-1:]) if report["textTruncated"] else None)
         for delivery_id, facts in self.deliveries.items():
-            self._update_delivery(delivery_id, status=facts.get("status"),
-                                  turnId=self.turn_id, settledAtMs=now)
+            try:
+                self._update_delivery(delivery_id, status=facts.get("status"),
+                                      turnId=self.turn_id, settledAtMs=now)
+            except OSError:
+                pass
+        try:
+            self.patch(patches, increments)
+        except Exception as exc:
+            # Leave a settled record whatever happened to the full one.
+            self.mark("settle-write-failed", error=repr(exc))
+            note = f"the turn's record could not be written in full: {exc}"
+            self.patch({
+                **lifecycle, "lifecycle.lastError": error or note, "lastTurnAt": now,
+                "lastTurn": {"turnId": self.turn_id, "status": status,
+                             "error": error or note, "completedAtMs": now,
+                             "deliveries": deliveries},
+                "lastReport": {"turnId": self.turn_id, "completedAt": now,
+                               "status": status, "text": "", "earlierAnswers": [],
+                               "note": note},
+            })
 
     def shutdown(self) -> None:
+        """End agy; the socket stays up so a kill can still hurry it."""
         client, process = self.client, self.process
         if client is not None and not self.agent_closed and self.session_id:
             try:
@@ -534,14 +678,13 @@ class TurnRun:
                 process.wait(CLOSE_TIMEOUT_S)
             except subprocess.TimeoutExpired:
                 self.terminate_agent()
-        if self.server is not None:
+
+    def release(self) -> None:
+        if self.lock_fd is not None:
             try:
-                self.server.close()
+                os.close(self.lock_fd)
             finally:
-                try:
-                    os.unlink(self.socket_path)
-                except OSError:
-                    pass
+                self.lock_fd = None
 
     # --- main --------------------------------------------------------------
 
@@ -551,52 +694,54 @@ class TurnRun:
         delivery_id = start["deliveryId"]
         delivery = _read_json(self._delivery_file(delivery_id))
         text, kind = delivery["text"], start.get("kind", "prompt")
-        self.deliveries[delivery_id] = {"status": "queued"}
+        self.start_socket()
+        with self._lock:
+            self.deliveries[delivery_id] = {"status": "queued", "kind": kind}
         self.mark("turn-start", turnId=self.turn_id, pid=os.getpid(),
                   deliveryId=delivery_id, kind=kind)
-        try:
-            self.patch({"lifecycle.turnPid": os.getpid()})
-        except Exception:
-            pass
         from ccx.agy.runtime import session_open_in_agy
         binding = self.record.get("agySession")
         session_id = binding.get("sessionId") if isinstance(binding, dict) else None
-        if session_id and session_open_in_agy(session_id):
-            self.settle("failed", delivery_status="not-delivered", error=(
-                f"agy session {session_id} is open in another agy process "
-                "(TUI or CLI); close it there, then send again"))
-            return 0
         try:
-            self.start_agent()
-            response = self.open_session()
-            self.apply_config(response)
-            self.start_socket()
-            self.send_prompt(delivery_id, text, kind=kind)
+            if session_id and session_open_in_agy(session_id):
+                self.start_error = (
+                    f"agy session {session_id} is open in another agy process "
+                    "(TUI or CLI); close it there, then send again")
+            else:
+                self.start_agent()
+                response = self.open_session()
+                self.apply_config(response)
+                self.send_prompt(delivery_id, text, kind=kind)
+                self.wait_until_settled()
+        except TurnCancelled:
+            pass
         except (AcpError, AcpClosed, TimeoutError, OSError) as exc:
-            sent = self.deliveries[delivery_id].get("status") == "sent"
-            self.settle("failed", error=f"agy turn could not start: {exc}",
-                        delivery_status="unknown" if sent else "not-delivered")
-            if not sent:
-                self.deliveries[delivery_id]["status"] = "not-delivered"
-            self.shutdown()
-            return 0
-        self.wait_until_settled()
-        statuses = [facts.get("status") for facts in self.deliveries.values()]
-        stops = [facts.get("stopReason") for facts in self.deliveries.values()]
-        if self.cancel_requested or "cancelled" in stops:
-            # A kill may end agy before it answers the cancel: still cancelled.
-            self.settle("cancelled", delivery_status="unknown")
-        elif self.agent_closed and "error" in statuses:
-            self.settle("interrupted", error="agy exited before the turn finished",
-                        delivery_status="unknown")
-        elif "error" in statuses:
-            errors = [facts.get("error") for facts in self.deliveries.values()
-                      if facts.get("error")]
-            self.settle("failed", error=errors[-1] if errors else "agy prompt failed")
-        else:
-            self.settle("completed")
+            self.start_error = f"agy turn could not start: {exc}"
+        status, error = self.outcome()
         self.shutdown()
+        self.close_socket()
+        self.settle(status, error)
+        self.release()
         return 0
+
+
+def holds_worker_lock(store, owner, lock_fd: int | None) -> str | None:
+    """None when ``lock_fd`` is this worker's turn.lock and holds its flock."""
+    if lock_fd is None:
+        return "no lock descriptor was passed"
+    try:
+        held = os.fstat(lock_fd)
+        on_disk = os.stat(paths.turn_lock_path(owner.worker_id, store), follow_symlinks=False)
+    except OSError as exc:
+        return f"lock check failed: {exc}"
+    if (held.st_dev, held.st_ino) != (on_disk.st_dev, on_disk.st_ino):
+        return "the passed descriptor is not this worker's turn.lock"
+    try:
+        # Succeeds on our own lock; fails if another process holds it.
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        return f"the worker's turn lock is held elsewhere: {exc}"
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -611,21 +756,38 @@ def main(argv: list[str] | None = None) -> int:
     from ccx.store.root import require_ccx_active
     store = require_ccx_active(constants.CCX_ROOT)
     owner = store.resolve(f"agy:{args.worker}")
+    problem = holds_worker_lock(store, owner, args.lock_fd)
+    if problem is None:
+        lifecycle = store.record(owner.worker).get("lifecycle") or {}
+        if lifecycle.get("activeTurnId") != args.turn:
+            problem = f"the worker's active turn is {lifecycle.get('activeTurnId')}, not {args.turn}"
+    if problem is not None:
+        print(f"[agy turn {args.turn}] {problem}", file=sys.stderr, flush=True)
+        return 3
+    # Fork once: the sender reaps this first process at once, and the turn
+    # (reparented to init) keeps the lock descriptor.
+    if os.fork() > 0:
+        os._exit(0)
     run = TurnRun(store, owner, args.turn, args.lock_fd)
     try:
         return run.run()
     except BaseException as error:
         # Last resort: never leave the record busy behind a dead process.
         try:
-            if not run.settling:
-                run.settle("interrupted", error=f"turn process failed: {error!r}",
-                           delivery_status="unknown")
+            run.mark("turn-process-error", error=repr(error))
         except Exception:
             pass
         try:
-            run.shutdown()
+            run.terminate_agent()
+            run.close_socket()
         except Exception:
             pass
+        try:
+            if not run.settling:
+                run.settle("interrupted", f"turn process failed: {error!r}")
+        except Exception:
+            pass
+        run.release()
         raise
 
 

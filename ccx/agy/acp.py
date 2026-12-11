@@ -80,6 +80,7 @@ class AcpClient:
         self._next_id = 1
         self._pending: dict[int, Pending] = {}
         self._closed = False
+        self._abandoned = False
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
 
@@ -197,10 +198,22 @@ class AcpClient:
                     if pending is not None:
                         pending._resolve(message)
         finally:
-            with self._state_lock:
-                self._closed = True
-                pending_all = list(self._pending.values())
-                self._pending.clear()
-            for pending in pending_all:
-                pending._close()
-            self._on_close()
+            self.abandon()
+
+    def abandon(self) -> None:
+        """Treat the agent as gone: fail every pending request, once.
+
+        The reader calls this at EOF. Call it directly when the agent process
+        has exited but its stdout stays open (a child it left behind holds
+        the pipe), so nothing waits for an EOF that may never come.
+        """
+        with self._state_lock:
+            if self._abandoned:
+                return
+            self._abandoned = True
+            self._closed = True
+            pending_all = list(self._pending.values())
+            self._pending.clear()
+        for pending in pending_all:
+            pending._close()
+        self._on_close()

@@ -158,13 +158,13 @@ def user_env(base) -> dict[str, str]:
     """The caller's environment without any worker's identity or shell hooks.
 
     Same scrub the other engines use: no ``CCX_SELF_*``, no Claude/Codex
-    session identity, no inherited Bash/zsh/Python bridge, no ``BASH_ENV``,
-    and the caller's own ``PYTHONPATH`` restored.
+    session identity, no inherited ccx Bash/zsh bridge (a user's own
+    ``BASH_ENV`` stays, as for Claude workers), and the caller's own
+    ``PYTHONPATH`` restored.
     """
     from ccx.codex.worker_environment import scrub_shared_codex_identity
     from ccx.codex.runtime import CALLER_PYTHONPATH_ENV
     env = scrub_shared_codex_identity(dict(base))
-    env.pop("BASH_ENV", None)
     if CALLER_PYTHONPATH_ENV in env:
         original = env.pop(CALLER_PYTHONPATH_ENV)
         if original:
