@@ -505,10 +505,12 @@ def wait_full_uuid_event_page(
     from ccx.store.runtime_presence import GONE, RuntimeObserver
     if (type(wait) not in (int, float) or not math.isfinite(wait) or wait < 0):
         raise InvalidRequest("event wait must be nonnegative finite seconds")
-    try:
-        engine = store.resolve(target).engine
-    except Exception:
-        engine = None  # the page read reports a bad target its own way
+    engine = None
+    if isinstance(target, str) and not target.startswith(("claude:", "codex:")):
+        try:
+            engine = store.resolve(target).engine
+        except Exception:
+            pass  # the page read reports a bad target its own way
 
     def settle_dead_turn() -> None:
         # agy has no host to settle a turn whose process died; a read does.
