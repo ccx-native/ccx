@@ -357,17 +357,22 @@ def cmd_history(args):
     for target in args.targets:
         try:
             owner = store.resolve(target)
-            name = store.record(owner.worker).get("name")
-            doc = client.conversation(
-                owner.worker,
-                max_tool_result_bytes=None if opts.needs_full_results() else 4096,
-                _codex_history_db=True)
+            record = store.record(owner.worker)
+            if owner.engine == "claude":
+                from ccx.ops.claude_history import read_claude_history
+                history = read_claude_history(store, owner, record, opts)
+            else:
+                doc = client.conversation(
+                    owner.worker,
+                    max_tool_result_bytes=None if opts.needs_full_results() else 4096,
+                    _codex_history_db=True)
+                history = hist.project(doc, name=record.get("name"))
             store.revalidate()
         except (CcxError, GenerationError, IdentityError, OSError) as exc:
             failed += 1
             print(f"ccx history {target}: cannot read the conversation: {exc}", file=sys.stderr)
             continue
-        hint = hist.render_history(hist.project(doc, name=name), opts, sys.stdout,
+        hint = hist.render_history(history, opts, sys.stdout,
                                    many=many, zone=zone) or hint
         sys.stdout.flush()
     if hint is not None:

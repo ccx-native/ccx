@@ -18,8 +18,11 @@ from ccx.store.identity import (
     WorkerOwner, canonical_worker_id, parse_managed_target,
 )
 from ccx.store.root import (
-    CreationConflict, CreationIndeterminate, GenerationError, GenerationPointer, GenerationUnavailable, NativeActionDenied, NativeEffectIndeterminate, RecordConflict, StaleGeneration, StorageIntegrityError, _CLAIM_SCHEMA, _FAMILIES, _FILE_FLAGS, _HASH, _NATIVE_WRITES, _OWNER_SCHEMA, _RECEIPT_SCHEMA, _flock_at, _open_child_dir, _open_dir, _read_json, _write_json, inspect_generation
+    CreationConflict, CreationIndeterminate, GenerationError, GenerationPointer, GenerationUnavailable, NativeActionDenied, NativeEffectIndeterminate, RecordConflict, StaleGeneration, StorageIntegrityError, _CLAIM_SCHEMA, _FAMILIES, _FILE_FLAGS, _HASH, _NATIVE_WRITES, _OWNER_SCHEMA, _RECEIPT_SCHEMA, _flock_at, _open_child_dir, _open_dir, _read_json, _replace_json, _write_json, inspect_generation
 )
+
+
+HISTORY_CHECKPOINT = "history-checkpoint.json"
 
 
 @dataclass(frozen=True)
@@ -686,12 +689,20 @@ class GenerationStore:
         """
         if filename not in ("record.json", "settings.json",
                             "statusline.json", "compact.json",
-                            "context-observation.json", "hook-relay.json"):
+                            "context-observation.json", "hook-relay.json", HISTORY_CHECKPOINT):
             raise StorageIntegrityError("unsupported CCX-owned JSON worker sidecar")
         with self.lease():
             owner, _record = self._owned(target)
             with self._gen("workers", owner.engine, owner.worker_id) as dir_fd:
                 return _read_json(dir_fd, filename)
+
+    def write_history_checkpoint(self, target: str, value: Mapping) -> None:
+        with self.lease():
+            owner, _record = self._owned(target)
+            if owner.engine != "claude":
+                raise EngineMismatch("history checkpoints require Claude")
+            with self._gen("workers", owner.engine, owner.worker_id) as dir_fd:
+                _replace_json(dir_fd, HISTORY_CHECKPOINT, value, durable=False)
 
     def worker_path(self, target: str, filename: str = "record.json") -> Path:
         if filename not in ("record.json", "settings.json",

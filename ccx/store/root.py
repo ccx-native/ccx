@@ -303,6 +303,10 @@ def _write_json(fd: int, name: str, value: Mapping) -> None:
 
     Every owned JSON file is compact and bounded to 4 MiB.
     """
+    _replace_json(fd, name, value, durable=True)
+
+
+def _replace_json(fd: int, name: str, value: Mapping, *, durable: bool) -> None:
     if not name or "/" in name or name in (".", ".."):
         raise StorageIntegrityError("unsafe owned output basename")
     raw = (json.dumps(value, sort_keys=True, separators=(",", ":"),
@@ -317,8 +321,9 @@ def _write_json(fd: int, name: str, value: Mapping) -> None:
     try:
         with os.fdopen(output_fd, "wb") as out:
             out.write(raw)
-            out.flush()
-            os.fsync(out.fileno())
+            if durable:
+                out.flush()
+                os.fsync(out.fileno())
         # No symlink/unknown owner should be overwritten. Existing targets must
         # already be regular owner-private files on same pinned filesystem.
         try:
@@ -330,7 +335,8 @@ def _write_json(fd: int, name: str, value: Mapping) -> None:
                     or prior.st_mode & 0o077):
                 raise StorageIntegrityError("refuse replacement of unsafe owned JSON target")
         os.replace(name_tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
-        os.fsync(fd)
+        if durable:
+            os.fsync(fd)
     finally:
         try:
             os.unlink(name_tmp, dir_fd=fd)

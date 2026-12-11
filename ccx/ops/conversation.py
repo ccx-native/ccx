@@ -511,6 +511,7 @@ class _ClaudeTurnStart:
     uuid: str | None
     fingerprint: str
     safe: bool
+    prefix_clean: bool
     min_start: str | None
     max_end: str | None
     last_gap_time: str | None
@@ -548,15 +549,17 @@ class _ClaudeObservations:
 
     def item(self, turn: dict, item: dict) -> None:
         # Match history.project, including hidden rows between a fire and its prompt.
+        native = item.get("native")
         if item["kind"] == "user-text":
             self.pending_cron = False
-        elif item["kind"] == "other" and item["native"].get("subtype") == "scheduled_task_fire":
+        elif (item["kind"] == "other" and isinstance(native, dict)
+              and native.get("subtype") == "scheduled_task_fire"):
             self.pending_cron = True
         elif item["kind"] == "system-text" and item["nativeType"] == "compact_boundary":
             self.latest_compact = (turn["sequence"], item["ordinal"])
 
     def opened(self, sequence: int, index: int, evt: dict, previous: dict | None, awaiting: dict,
-               fingerprint: str | None) -> _ClaudeTurnStart:
+               fingerprint: str | None, counters: _Counters) -> _ClaudeTurnStart:
         # A group straddles the cut iff an earlier member has a peer at or after it.
         while self.cursor < len(self.links) and self.links[self.cursor][0] < index:
             key = self.links[self.cursor][1]
@@ -584,10 +587,16 @@ class _ClaudeObservations:
                 and isinstance((evt.get("message") or {}).get("content"), str)
                 and isinstance(uuid, str) and bool(uuid) and type(offset) is int and offset >= 0
                 and not awaiting and not self.pending_cron and index > self.group_end)
+        if fingerprint is None:
+            try:
+                fingerprint = _claude_fingerprint(evt)
+            except (UnicodeError, RecursionError):
+                # An unencodable native field cannot anchor a checkpoint.
+                fingerprint, safe = "", False
         return _ClaudeTurnStart(
-            sequence=sequence, offset=offset, uuid=uuid,
-            fingerprint=fingerprint or _claude_fingerprint(evt),
-            safe=safe, min_start=self.min_start, max_end=self.max_end,
+            sequence=sequence, offset=offset, uuid=uuid, fingerprint=fingerprint,
+            safe=safe, prefix_clean=not (counters.warnings or counters.omitted or counters.malformed),
+            min_start=self.min_start, max_end=self.max_end,
             last_gap_time=self.last_gap_time, latest_compact=self.latest_compact,
             pending_cron=self.pending_cron, prefix_max_ms=self.prefix_max_ms,
             _links=self.links, _link_count=self.cursor,
@@ -818,7 +827,7 @@ def _normalize_claude_events(
         sequence = len(turns) + 1
         if observations is not None:
             on_turn(observations.opened(sequence, event_index, evt, current, awaiting,
-                                        record["_ccx_fingerprint"]))
+                                        record["_ccx_fingerprint"], counters))
         current = running = _turn(sequence)
         turns.append(current)
         return current
@@ -1115,7 +1124,8 @@ def _normalize_claude_events(
 def build_claude(rec: dict, *, state: str | None, worker: str,
                  max_tool_result_bytes: int | None = None,
                  before_offset: int | None = None,
-                 after_offset: int = 0) -> dict:
+                 after_offset: int = 0,
+                 on_turn: Callable[[_ClaudeTurnStart], None] | None = None) -> dict:
     """Normalize a managed Claude worker's raw JSONL transcript.
 
     ``after_offset`` starts at a turn boundary to read only the newest turns.
@@ -1146,7 +1156,7 @@ def build_claude(rec: dict, *, state: str | None, worker: str,
         )
 
     turns, observed_model, _records = _normalize_claude_events(
-        events, counters, max_tool_result_bytes, fingerprints=False,
+        events, counters, max_tool_result_bytes, fingerprints=False, on_turn=on_turn,
     )
 
     artifact = {

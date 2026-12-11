@@ -504,9 +504,10 @@ def test_codex_steer_mid_turn_is_u_plus():
 
 @pytest.fixture
 def cli_worker(short_root, monkeypatch, tmp_path):  # noqa: F811
-    add_worker(short_root, A, "claude", terminal=True)
+    add_worker(short_root, A, "codex", terminal=True)
     monkeypatch.setattr(constants, "CCX_ROOT", short_root)
     doc = claude_doc(tmp_path)
+    doc["worker"]["engine"] = "codex"
     reads = []
 
     def conversation(_self, worker, *, max_tool_result_bytes=None, **kwargs):
@@ -521,8 +522,8 @@ def test_cli_reads_each_worker_once_through_the_history_db_option(cli_worker, ca
     _doc, reads = cli_worker
     cli._main(["history", A[:8], "--grep", "pars", "--limit", "1"])
     out = capsys.readouterr().out
-    assert out.startswith("claude:966a8a1b") and "newest 1 shown" in out and "next:" in out
-    assert reads == [(f"claude:{A}", 4096, {"_codex_history_db": True})]
+    assert out.startswith("codex:966a8a1b") and "newest 1 shown" in out and "next:" in out
+    assert reads == [(f"codex:{A}", 4096, {"_codex_history_db": True})]
     cli._main(["history", A[:8], "--turns", "1.0"])
     assert reads[-1][1] is None                     # one message prints whole
 

@@ -68,6 +68,15 @@ class Turn:
     messages: list[Message] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class HistoryPrefix:
+    count: int = 0
+    min_start: float | None = None
+    max_end: float | None = None
+    last_gap_time: float | None = None
+    latest_compact: tuple[int, int] | None = None
+
+
 @dataclass
 class History:
     engine: str
@@ -76,6 +85,11 @@ class History:
     cwd: str | None
     turns: list[Turn]
     notes: list[str] = field(default_factory=list)
+    prefix: HistoryPrefix = field(default_factory=HistoryPrefix)
+
+    @property
+    def turn_count(self) -> int:
+        return self.prefix.count + len(self.turns)
 
     def messages(self) -> list[Message]:
         return [m for t in self.turns for m in t.messages]
@@ -782,9 +796,9 @@ def tool_digest(turn: Turn) -> str:
             + ", ".join(f"{k}×{v}" if v > 1 else k for k, v in top) + "]")
 
 
-def idle_gaps(turns: list[Turn]) -> dict[int, float]:
+def idle_gaps(turns: list[Turn], last: float | None = None) -> dict[int, float]:
     """Idle time before each turn, on the whole history (not a selection)."""
-    gaps, last = {}, None
+    gaps = {}
     for t in turns:
         if last and t.start:
             gaps[t.seq] = t.start - last
@@ -922,12 +936,17 @@ def snippet(m: Message, rx: re.Pattern | None, width: int = 220) -> str:
 def header(h: History, zone: str) -> str:
     starts = [t.start for t in h.turns if t.start]
     ends = [t.end or t.start for t in h.turns if t.end or t.start]
+    if h.prefix.min_start:
+        starts.append(h.prefix.min_start)
+    if h.prefix.max_end:
+        ends.append(h.prefix.max_end)
     span = f"{_clock(min(starts), True)} → {_clock(max(ends), True)}" if starts else "no times"
-    compacts = [m for m in h.messages() if m.role == "compact"]
-    latest = f" · latest compaction #{compacts[-1].turn}.{compacts[-1].n}" if compacts else ""
+    compact = next(((m.turn, m.n) for t in reversed(h.turns) for m in reversed(t.messages)
+                    if m.role == "compact"), h.prefix.latest_compact)
+    latest = f" · latest compaction #{compact[0]}.{compact[1]}" if compact else ""
     cwd = (h.cwd or "").replace(os.path.expanduser("~"), "~", 1)
     name = f" {h.name!r}" if h.name else ""
-    return (f"{h.engine}:{h.short}{name} {cwd} · {len(h.turns)} turns · {span}{latest} · "
+    return (f"{h.engine}:{h.short}{name} {cwd} · {h.turn_count} turns · {span}{latest} · "
             f"local times ({zone})")
 
 
@@ -956,7 +975,7 @@ def render_history(h: History, opts: Options, out: TextIO, *, many: bool,
     keep = matcher(opts, lambda m: span.get(m.turn, (None, None)))
     view = opts.view or ("chat" if (opts.turns or opts.roles or opts.context is not None)
                          else "outline")
-    gaps = idle_gaps(h.turns)
+    gaps = idle_gaps(h.turns, h.prefix.last_gap_time)
     turns = [t for t in h.turns if sel.turns is None or t.seq in sel.turns]
     if view == "map":
         if keep is not None:
@@ -973,8 +992,8 @@ def render_history(h: History, opts: Options, out: TextIO, *, many: bool,
         turns = [t for i, t in enumerate(turns) if i in show]
     elif sel.turns is None:
         window = DEFAULT_MANY_WINDOW if many else DEFAULT_WINDOW
-        if len(turns) > window:
-            print(f"(last {window} of {len(turns)} turns; --turns 1- for all, "
+        if h.turn_count > window:
+            print(f"(last {window} of {h.turn_count} turns; --turns 1- for all, "
                   "--view map for an overview)", file=out)
             turns = turns[-window:]
     if not turns:
