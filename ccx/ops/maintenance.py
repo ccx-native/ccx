@@ -228,8 +228,6 @@ def shutdown(*, dry_run: bool = False, timeout: float | None = KILL_TIMEOUT_DEFA
         if engine in (None, "claude"):
             claude_rows, claude_errors = _live_claude_workers(store)
             errors.extend(claude_errors)
-        if engine in (None, "agy"):
-            agy_rows = _running_agy_turns(store)
     except (GenerationError, IdentityError, OSError) as error:
         # An unreadable/non-ACTIVE global owner index never means an empty
         # machine. No runtime control is safe before it is readable.
@@ -238,6 +236,14 @@ def shutdown(*, dry_run: bool = False, timeout: float | None = KILL_TIMEOUT_DEFA
                 "notifyd": "failed" if engine is None else "untouched",
                 "errors": [{"engine": None, "worker": "inventory",
                             "short": "inventory", "error": str(error)}], "ok": False}
+    if engine in (None, "agy"):
+        # Kept apart: an unreadable agy record is an agy error, never a reason
+        # to leave Claude or Codex running.
+        try:
+            agy_rows = _running_agy_turns(store)
+        except (CcxError, GenerationError, IdentityError, OSError) as error:
+            errors.append({"engine": "agy", "worker": "agy inventory",
+                           "short": "agy", "error": str(error)})
     codexd = "untouched"
     older_generation = None
     if engine in (None, "codex"):

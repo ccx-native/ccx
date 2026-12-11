@@ -149,7 +149,9 @@ class TurnRun:
         # requestId -> {"deliveryId", "pending", "kind", "sentAtMs"}
         self.outstanding: dict[int, dict] = {}
         self.deliveries: dict[str, dict] = {}  # deliveryId -> outcome facts
-        self.sending = 0
+        self.sending = 0  # prompts reserved but not yet registered
+        self.first_registered = False  # the turn's own prompt is out
+        self.closing = False  # no prompt is out: steers are refused from here
         self.usage_totals = {"inputTokens": 0, "outputTokens": 0}
         self.last_usage: dict | None = None
         self.context: dict | None = None
@@ -163,6 +165,7 @@ class TurnRun:
         self.kill_requested = False
         self.shutdown_requested = False  # ccx shutdown: end the turn, keep the worker
         self.cap_trip: tuple | None = None  # (window, used, cap, group)
+        self.cancel_cause: str | None = None  # the first stop/kill/shutdown/cap
         self.terminated = False  # we ended agy ourselves (kill)
         self.settling = False
         self.start_error: str | None = None
@@ -245,6 +248,11 @@ class TurnRun:
             return {"outcome": {"outcome": "selected", "optionId": option["optionId"]}}
         raise NotImplementedError(method)
 
+    def on_response(self, pending) -> None:
+        if pending.method == "session/prompt":
+            with self._lock:
+                self.answers.boundary()  # a merged turn's answers stay apart
+
     def on_close(self) -> None:
         with self._lock:
             self.agent_closed = True
@@ -272,7 +280,8 @@ class TurnRun:
         finally:
             log.close()
         self.client = AcpClient(self.process, on_update=self.on_update,
-                                on_request=self.on_request, on_close=self.on_close)
+                                on_request=self.on_request, on_close=self.on_close,
+                                on_response=self.on_response)
         threading.Thread(target=self._watch_agent, daemon=True).start()
         self.mark("agent-started", pid=self.process.pid)
 
@@ -350,36 +359,62 @@ class TurnRun:
 
     # --- prompts -----------------------------------------------------------
 
-    def send_prompt(self, delivery_id: str, text: str, *, kind: str) -> int:
+    def _reserve(self, delivery_id: str, kind: str) -> None:
+        """Count a prompt as going out (caller holds ``_lock``): the turn
+        doesn't settle while it is reserved."""
+        self.deliveries[delivery_id] = {"status": "queued", "kind": kind}
+        self.sending += 1
+
+    def send_prompt(self, delivery_id: str, text: str, *, kind: str,
+                    reserved: bool = False) -> int:
         """Write one prompt to agy. Its delivery reads ``sent`` (may have
-        reached agy) before the write starts; a stop that arrived first means
-        it is never written."""
+        reached agy) before the write starts, and the request is registered
+        before it is written, so it can't be answered unseen. A stop that
+        arrived first means it is never written."""
+        counted = reserved
         with self._send_lock:
-            with self._lock:
-                if self.cancel_requested:
-                    raise TurnCancelled()
-                if self.settling or self.agent_closed:
-                    raise AcpClosed("turn is ending")
-                self.deliveries[delivery_id] = {"status": "sent", "kind": kind}
-                self.sending += 1
             try:
-                self._update_delivery(delivery_id, status="sent", turnId=self.turn_id)
-                self.mark("prompt-sent", deliveryId=delivery_id, kind=kind)
-                pending = self.client.request("session/prompt", {
-                    "sessionId": self.session_id,
-                    "prompt": [{"type": "text", "text": text}],
-                })
                 with self._lock:
+                    if self.cancel_requested:
+                        raise TurnCancelled()
+                    if self.agent_closed or (not reserved and (self.closing or self.settling)):
+                        raise AcpClosed("turn is ending")
+                    if not reserved:
+                        self._reserve(delivery_id, kind)
+                        counted = True
+                self._update_delivery(delivery_id, status="sent", turnId=self.turn_id)
+                with self._lock:
+                    self.deliveries[delivery_id]["status"] = "sent"
+                    pending = self.client.prepare("session/prompt")
                     self.outstanding[pending.id] = {
                         "deliveryId": delivery_id, "pending": pending, "kind": kind,
                         "sentAtMs": _now_ms(),
                     }
                     self.deliveries[delivery_id]["requestId"] = pending.id
-                    cancel = self.cancel_requested
-            finally:
-                with self._lock:
+                    if kind != "steer":
+                        self.first_registered = True
                     self.sending -= 1
+                    counted = False
                     self._wake.notify_all()
+                self.mark("prompt-sent", deliveryId=delivery_id, requestId=pending.id,
+                          kind=kind)
+                self.client.start(pending, {
+                    "sessionId": self.session_id,
+                    "prompt": [{"type": "text", "text": text}],
+                })
+            except (TurnCancelled, AcpClosed):
+                with self._lock:
+                    facts = self.deliveries.get(delivery_id)
+                    if facts is not None and facts.get("status") == "queued":
+                        facts["status"] = "not-delivered"
+                raise
+            finally:
+                if counted:
+                    with self._lock:
+                        self.sending -= 1
+                        self._wake.notify_all()
+        with self._lock:
+            cancel = self.cancel_requested
         if cancel:
             self._send_cancel()  # the stop raced the write
         return pending.id
@@ -409,6 +444,8 @@ class TurnRun:
                 outcome = ("unknown" if closed else "error" if result is None
                            else "superseded" if superseded else "resolved")
                 if isinstance(usage, dict):
+                    # Informational: agy may count a superseded prompt's
+                    # tokens again in the prompt that carried the turn on.
                     self.last_usage = usage
                     self.usage_totals["inputTokens"] += int(usage.get("inputTokens") or 0)
                     self.usage_totals["outputTokens"] += int(usage.get("outputTokens") or 0)
@@ -419,14 +456,14 @@ class TurnRun:
                           outcome=outcome, error=error)
 
     def wait_until_settled(self) -> None:
-        """Until no prompt is outstanding or being written."""
+        """Until no prompt is outstanding or reserved; then steers are refused."""
         while True:
             self._resolve_done()
             with self._lock:
                 if not self.outstanding and not self.sending:
+                    self.closing = True
+                    self._wake.notify_all()
                     return
-                if self.agent_closed and not self.sending:
-                    continue  # the client closed every pending request
                 self._wake.wait(0.1)
 
     # --- control socket ----------------------------------------------------
@@ -505,28 +542,46 @@ class TurnRun:
             delivery_id, text = request.get("deliveryId"), request.get("text")
             if not isinstance(delivery_id, str) or not isinstance(text, str) or not text.strip():
                 return {"ok": False, "error": "steer needs deliveryId and text"}
+            wait_s = request.get("waitS")
+            deadline = time.monotonic() + (min(float(wait_s), 30.0)
+                                           if isinstance(wait_s, (int, float)) else 0.0)
             with self._lock:
                 if delivery_id in self.deliveries:
-                    return {"ok": True, "accepted": True, "duplicate": True,
+                    status = self.deliveries[delivery_id].get("status")
+                    return {"ok": True, "accepted": status not in ("not-delivered", "error"),
+                            "duplicate": True, "status": status, "turnId": self.turn_id}
+                # Starting up: hold the steer until the turn's prompt is out.
+                while not (self.first_registered or self.closing or self.settling
+                           or self.cancel_requested or self.agent_closed):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return {"ok": True, "accepted": False, "retry": True,
+                                "reason": "the turn is starting", "turnId": self.turn_id}
+                    self._wake.wait(min(remaining, 0.5))
+                if (self.closing or self.settling or self.cancel_requested
+                        or self.agent_closed):
+                    return {"ok": True, "accepted": False, "reason": "the turn is ending",
                             "turnId": self.turn_id}
-                if (self.settling or self.agent_closed or self.cancel_requested
-                        or self.session_id is None or not self.outstanding):
-                    return {"ok": True, "accepted": False, "reason": "turn is ending",
-                            "turnId": self.turn_id}
-                self.deliveries[delivery_id] = {"status": "queued", "kind": "steer"}
+                self._reserve(delivery_id, "steer")
             import hashlib
-            write_json_atomic(self._delivery_file(delivery_id), {
-                "deliveryId": delivery_id, "turnId": self.turn_id, "kind": "steer",
-                "text": text, "textSha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
-                "status": "queued", "createdAtMs": _now_ms()})
-            self.mark("steer-accepted", deliveryId=delivery_id)
             try:
-                request_id = self.send_prompt(delivery_id, text, kind="steer")
-            except (AcpClosed, TurnCancelled):
+                write_json_atomic(self._delivery_file(delivery_id), {
+                    "deliveryId": delivery_id, "turnId": self.turn_id, "kind": "steer",
+                    "text": text,
+                    "textSha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                    "status": "queued", "createdAtMs": _now_ms()})
+                self.mark("steer-accepted", deliveryId=delivery_id)
+            except BaseException:
                 with self._lock:
                     self.deliveries[delivery_id]["status"] = "not-delivered"
+                    self.sending -= 1
+                    self._wake.notify_all()
+                raise
+            try:
+                request_id = self.send_prompt(delivery_id, text, kind="steer", reserved=True)
+            except (AcpClosed, TurnCancelled):
                 self._update_delivery(delivery_id, status="not-delivered")
-                return {"ok": True, "accepted": False, "reason": "turn is ending",
+                return {"ok": True, "accepted": False, "reason": "the turn is ending",
                         "turnId": self.turn_id}
             return {"ok": True, "accepted": True, "requestId": request_id,
                     "turnId": self.turn_id}
@@ -534,6 +589,7 @@ class TurnRun:
             with self._lock:
                 ending = self.settling
                 self.cancel_requested = True
+                self.cancel_cause = self.cancel_cause or op
                 if op == "kill":
                     self.kill_requested = True
                 elif op == "shutdown":
@@ -550,7 +606,8 @@ class TurnRun:
     def _watch_caps(self, caps: dict, group_name: str) -> None:
         """Poll agy's usage; cancel the turn when a cap on its group trips.
 
-        Missing or unreadable usage fails open, as for the other engines.
+        A usage read that fails here lets the turn go on (the cap was checked
+        before it started); the next poll tries again.
         """
         from ccx.agy import usage
         while True:
@@ -570,10 +627,11 @@ class TurnRun:
             if trip is None:
                 continue
             with self._lock:
-                if self.settling:
-                    return
+                if self.settling or self.cancel_requested:
+                    return  # something else already ended the turn
                 self.cap_trip = (*trip, group_name)
                 self.cancel_requested = True
+                self.cancel_cause = "cap"
             self.mark("cap-tripped", window=trip[0], used=trip[1], cap=trip[2],
                       group=group_name)
             self._send_cancel()
@@ -618,7 +676,11 @@ class TurnRun:
     # --- settle ------------------------------------------------------------
 
     def outcome(self) -> tuple[str, str | None]:
-        """The turn's status, from evidence: what agy answered or what we did."""
+        """The turn's status, from evidence: what agy answered or what we did.
+
+        A steer agy rejected marks only its own delivery; the turn's status
+        comes from the prompts that ran.
+        """
         facts = list(self.deliveries.values())
         statuses = [fact.get("status") for fact in facts]
         stops = [fact.get("stopReason") for fact in facts]
@@ -631,16 +693,16 @@ class TurnRun:
         if not any(status not in ("queued", "not-delivered") for status in statuses):
             return "cancelled", None  # stopped before the prompt was written
         if "cancelled" in stops or (self.terminated and "unknown" in statuses):
-            if self.cap_trip is not None:
+            if self.cancel_cause == "cap" and self.cap_trip is not None:
                 window, used, cap, group = self.cap_trip
                 return "budget-stopped", (f"usage cap {window} reached for {group}: "
                                           f"{used:g}% used, cap {cap:g}%")
-            if self.shutdown_requested:
+            if self.cancel_cause == "shutdown":
                 return "cancelled", "ended by ccx shutdown"
             return "cancelled", None
         if "unknown" in statuses or "sent" in statuses:
             return "interrupted", "agy exited before the turn finished"
-        if "error" in statuses:
+        if not any(status in ("resolved", "superseded") for status in statuses):
             errors = [fact.get("error") for fact in facts if fact.get("error")]
             return "failed", errors[-1] if errors else "agy prompt failed"
         return "completed", None
@@ -698,7 +760,8 @@ class TurnRun:
         for delivery_id, facts in self.deliveries.items():
             try:
                 self._update_delivery(delivery_id, status=facts.get("status"),
-                                      turnId=self.turn_id, settledAtMs=now)
+                                      turnId=self.turn_id, settledAtMs=now,
+                                      turnStatus=status)
             except OSError:
                 pass
         try:
@@ -776,6 +839,9 @@ class TurnRun:
             pass
         except (AcpError, AcpClosed, TimeoutError, OSError) as exc:
             self.start_error = f"agy turn could not start: {exc}"
+        with self._lock:
+            self.closing = True  # a steer still waiting for startup is refused
+            self._wake.notify_all()
         status, error = self.outcome()
         self.shutdown()
         self.close_socket()

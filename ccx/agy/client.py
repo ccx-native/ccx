@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from ccx.agy import worker as aw
 from ccx.errors import (
-    BudgetStopped, CapabilityUnsupported, CompactFailed, InvalidRequest, TurnIncomplete,
+    BudgetStopped, CapabilityUnsupported, CompactFailed, CompactIndeterminate,
+    InvalidRequest, SessionUnavailable, TurnIncomplete,
 )
 from ccx.store.worker_state import normalize_native_state
 
@@ -141,8 +142,16 @@ class AgyClient:
         caps = usage.check_caps(caps)
         if owner is not None:
             model = usage.worker_model(self._store.record(owner.worker))
-        data = usage.read_usage()
+        try:
+            data = usage.read_usage()
+        except SessionUnavailable as error:
+            # Refuse: an unchecked cap is no cap. (During the turn a failed
+            # read lets it go on; the cap was checked here first.)
+            raise SessionUnavailable(
+                f"usage caps can't be checked, so nothing was sent: {error}",
+                short=owner.short if owner else None) from error
         group = usage.model_group(model, data)
+        usage.check_group_caps(group, caps)
         trip = usage.cap_tripped(group, caps)
         if trip is not None:
             window, used, cap = trip
@@ -158,7 +167,7 @@ class AgyClient:
         owner = self._owner(worker)
         if caps is not None:
             self._cap_options(None, caps, owner)
-        result = aw.steer(self._store, owner, text, delivery_id=delivery_id)
+        result = aw.steer(self._store, owner, text, delivery_id=delivery_id, timeout=timeout)
         return {**self._ids(owner), "accepted": result["accepted"],
                 "delivery_id": result["deliveryId"],
                 "status": "accepted-current-turn" if result["accepted"] else result["status"],
@@ -196,6 +205,16 @@ class AgyClient:
         if wait:
             seen = self._wait_turn(owner, turn["turnId"], timeout)
             result = aw.turn_result(seen, turn["turnId"])
+            if not result["latest"]:
+                # A repeated operation id whose turn a later one replaced:
+                # its delivery keeps the turn's recorded outcome.
+                doc = aw.read_delivery(self._store, owner, turn["deliveryId"]) or {}
+                result = {**result, "status": doc.get("turnStatus")}
+                if result["status"] is None:
+                    raise CompactIndeterminate(
+                        f"compact {turn['deliveryId']} has no recorded outcome",
+                        short=owner.short, operation_id=turn["deliveryId"],
+                        operation_status="unknown")
             if result["status"] != "completed":
                 raise CompactFailed(
                     f"agy compact turn {result['status'] or 'did not finish'}"

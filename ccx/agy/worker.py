@@ -22,6 +22,7 @@ from ccx.agy import paths
 from ccx.agy.turn import write_json_atomic
 from ccx.errors import (
     DeliveryRejected, InvalidRequest, OperationConflict, SessionUnavailable,
+    SteerIndeterminate,
 )
 
 ENGINE = "agy"
@@ -388,11 +389,20 @@ def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
                           {"turnId": turn_id, "deliveryId": delivery_id, "kind": kind,
                            "createdAtMs": now,
                            **({"caps": caps, "capGroup": cap_group} if caps else {})})
-        store.mutate_record(
-            owner.worker,
-            patches={"lifecycle.state": "busy", "lifecycle.since": now,
-                     "lifecycle.activeTurnId": turn_id, "lifecycle.lastError": None},
-            expect={"lifecycle.state": previous_state})
+        from ccx.store.root import RecordConflict
+        try:
+            store.mutate_record(
+                owner.worker,
+                patches={"lifecycle.state": "busy", "lifecycle.since": now,
+                         "lifecycle.activeTurnId": turn_id, "lifecycle.lastError": None},
+                expect={"lifecycle.state": previous_state})
+        except RecordConflict as exc:
+            delivery.update(status="not-delivered", updatedAtMs=_now_ms())
+            write_json_atomic(paths.delivery_path(worker_id, delivery_id, store), delivery)
+            raise OperationConflict(
+                f"agy worker {owner.short} changed while the turn was starting; "
+                f"nothing was sent, send again: {exc}",
+                short=owner.short, reason="record_conflict") from exc
         failure = _launch(store, owner, turn_id, lock_fd)
         if failure is not None:
             # The turn never ran, and we still hold the lock: undo it.
@@ -641,45 +651,73 @@ def control(store, owner, request: dict, *, timeout: float = CONTROL_TIMEOUT_S) 
     return reply
 
 
-def steer(store, owner, text: str, *, delivery_id: str | None = None) -> dict:
+STEER_TIMEOUT_S = 60.0
+
+
+def steer(store, owner, text: str, *, delivery_id: str | None = None,
+          timeout: float | None = None) -> dict:
     """Add ``text`` to the running turn (a second ``session/prompt``).
 
     agy merges it into the turn: the earlier prompt resolves as superseded
-    and the turn goes on with both. Refused when no turn is running.
+    and the turn goes on with both. A turn still starting holds the steer
+    until its prompt is out. Refused when no turn is running.
     """
     if not isinstance(text, str) or not text.strip():
         raise InvalidRequest("steer text is required")
     delivery_id = delivery_id or str(uuid.uuid4())
     if not _valid_delivery_id(delivery_id):
         raise InvalidRequest("delivery_id is missing or unsafe")
+
+    def accepted(status):
+        return status not in ("queued", "not-delivered", "error")
+
     existing = read_delivery(store, owner, delivery_id)
     if existing is not None:
         if existing.get("textSha256") != _text_sha(text):
             raise OperationConflict(
                 f"delivery_id {delivery_id} was already used for a different prompt",
                 short=owner.short, reason="delivery_id_reused")
-        return {**_duplicate(existing), "accepted": existing.get("status") not in (
-            "not-delivered", "queued")}
-    seen = observe(store, owner)
-    refusal = None
-    if seen["native_state"] != "busy" or not turn_running(store, owner.worker_id):
-        refusal = "no turn is running; send instead"
-    else:
+        return {**_duplicate(existing), "accepted": accepted(existing.get("status"))}
+    deadline = time.monotonic() + (STEER_TIMEOUT_S if timeout is None else timeout)
+    reason = "no turn is running"
+    while turn_running(store, owner.worker_id):
         try:
-            reply = control(store, owner, {"op": "steer", "deliveryId": delivery_id,
-                                           "text": text})
-        except SessionUnavailable:
-            reply = {"accepted": False, "reason": "the turn is ending"}
+            reply = control(store, owner, {
+                "op": "steer", "deliveryId": delivery_id, "text": text,
+                "waitS": max(0.0, min(5.0, deadline - time.monotonic()))},
+                timeout=max(1.0, min(CONTROL_TIMEOUT_S, deadline - time.monotonic() + 5)))
+        except SessionUnavailable as error:
+            doc = read_delivery(store, owner, delivery_id)
+            if doc is not None and doc.get("status") in ("sent", "unknown"):
+                raise SteerIndeterminate(
+                    f"steer {delivery_id} may have reached agy, but its turn did not "
+                    f"confirm it ({error}); check it with the same delivery id, never "
+                    "a new one", short=owner.short, state="busy",
+                    delivery_id=delivery_id, delivery_status="unknown") from error
+            if doc is None and turn_running(store, owner.worker_id) \
+                    and time.monotonic() < deadline:
+                time.sleep(_POLL_S)
+                continue
+            reason = "the turn ended"
+            break
         if reply.get("accepted"):
             doc = read_delivery(store, owner, delivery_id) or {
                 "deliveryId": delivery_id, "turnId": reply.get("turnId"),
                 "kind": "steer", "status": "sent"}
             return {**_public_delivery(doc), "duplicate": bool(reply.get("duplicate")),
                     "accepted": True, "turn_ref": turn_ref(reply.get("turnId"))}
-        refusal = f"{reply.get('reason') or 'the turn is ending'}; send instead"
+        if reply.get("duplicate"):
+            doc = read_delivery(store, owner, delivery_id) or {"deliveryId": delivery_id}
+            return {**_duplicate(doc), "accepted": False}
+        if reply.get("retry") and time.monotonic() < deadline:
+            continue
+        reason = reply.get("reason") or "the turn is ending"
+        break
+    state = observe(store, owner)["native_state"]
     raise DeliveryRejected(
-        f"agy worker {owner.short}: {refusal}", short=owner.short,
-        reason="not_busy", state=seen["native_state"], refusal="not-busy",
+        f"agy worker {owner.short}: {reason}; nothing was steered. Send it as a new "
+        "turn once the worker is idle", short=owner.short,
+        reason="not_busy", state=state, refusal="not-busy",
         delivery_id=delivery_id, delivery_status="not-delivered")
 
 
@@ -730,37 +768,61 @@ def stop(store, owner) -> dict:
     if seen["native_state"] != "busy" or not turn_running(store, owner.worker_id):
         return {"requested": False, "accepted": False, "turn_id": None,
                 "state": seen["native_state"], "reason": "no turn is running"}
-    reply = control(store, owner, {"op": "stop"})
+    try:
+        reply = control(store, owner, {"op": "stop"})
+    except SessionUnavailable:
+        if turn_running(store, owner.worker_id):
+            raise
+        # The turn settled on its own meanwhile.
+        return {"requested": False, "accepted": False, "turn_id": None,
+                "state": observe(store, owner)["native_state"],
+                "reason": "no turn is running"}
     return {"requested": True, "accepted": bool(reply.get("accepted")),
             "turn_id": reply.get("turnId"), "state": "busy", "reason": None}
 
 
 def kill(store, owner, *, timeout: float = 15.0) -> dict:
-    """Cancel a running turn, then end its agy process; mark the worker stopped."""
-    seen = observe(store, owner)
-    killed_turn = None
+    """Cancel a running turn, then end its agy process; mark the worker stopped.
+
+    Writes only while holding the worker's turn lock, as a send does, so it
+    can never settle a turn that is still running.
+    """
     deadline = time.monotonic() + timeout
-    if seen["native_state"] == "busy" and turn_running(store, owner.worker_id):
-        try:
-            reply = control(store, owner, {"op": "kill"}, timeout=timeout)
-            killed_turn = reply.get("turnId")
-        except SessionUnavailable:
-            pass
-        while turn_running(store, owner.worker_id) and time.monotonic() < deadline:
+    killed_turn = None
+    asked: set = set()
+    lock_fd = _open_lock(store, owner.worker_id, create=True)
+    try:
+        while True:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                pass
+            if time.monotonic() >= deadline:
+                raise SessionUnavailable(
+                    f"agy turn for {owner.short} still running {timeout:g}s after kill")
+            lifecycle = store.record(owner.worker).get("lifecycle") or {}
+            active = lifecycle.get("activeTurnId")
+            if lifecycle.get("state") == "busy" and active not in asked:
+                asked.add(active)  # once per turn
+                try:
+                    reply = control(store, owner, {"op": "kill"},
+                                    timeout=max(1.0, deadline - time.monotonic()))
+                    killed_turn = killed_turn or reply.get("turnId")
+                except SessionUnavailable:
+                    pass
             time.sleep(_POLL_S)
-        if turn_running(store, owner.worker_id):
-            raise SessionUnavailable(
-                f"agy turn for {owner.short} still running {timeout:g}s after kill")
-    record = store.record(owner.worker)
-    lifecycle = record.get("lifecycle") or {}
-    if lifecycle.get("state") == "busy":
-        _record_interrupted(store, owner, lifecycle.get("activeTurnId"))
         record = store.record(owner.worker)
         lifecycle = record.get("lifecycle") or {}
-    if lifecycle.get("state") != "dead":
-        store.mutate_record(owner.worker, patches={
-            "lifecycle.state": "dead", "lifecycle.since": _now_ms()},
-            expect={"lifecycle.state": lifecycle.get("state")})
+        if lifecycle.get("state") == "busy":
+            _record_interrupted(store, owner, lifecycle.get("activeTurnId"))
+            lifecycle = store.record(owner.worker).get("lifecycle") or {}
+        if lifecycle.get("state") != "dead":
+            store.mutate_record(owner.worker, patches={
+                "lifecycle.state": "dead", "lifecycle.since": _now_ms()},
+                expect={"lifecycle.state": lifecycle.get("state")})
+    finally:
+        os.close(lock_fd)
     return {"killed_turn_id": killed_turn, "state": "dead"}
 
 

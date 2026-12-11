@@ -70,11 +70,15 @@ class AcpClient:
     def __init__(self, process: subprocess.Popen, *,
                  on_update: Callable[[dict], None] | None = None,
                  on_request: Callable[[str, dict], Any] | None = None,
-                 on_close: Callable[[], None] | None = None):
+                 on_close: Callable[[], None] | None = None,
+                 on_response: Callable[[Pending], None] | None = None):
         self.process = process
         self._on_update = on_update or (lambda params: None)
         self._on_request = on_request
         self._on_close = on_close or (lambda: None)
+        # Called on the reader thread as each response arrives, so it is
+        # ordered with the session/update notifications around it.
+        self._on_response = on_response or (lambda pending: None)
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._next_id = 1
@@ -100,7 +104,9 @@ class AcpClient:
             except (BrokenPipeError, ValueError, OSError) as error:
                 raise AcpClosed(f"agent stdin write failed: {error}") from error
 
-    def request(self, method: str, params: dict) -> Pending:
+    def prepare(self, method: str) -> Pending:
+        """Allocate and register a request without writing it (see ``start``),
+        so a caller can record the id before the request can be answered."""
         with self._state_lock:
             if self._closed:
                 raise AcpClosed(f"{method}: agent already exited")
@@ -108,13 +114,22 @@ class AcpClient:
             self._next_id += 1
             pending = Pending(method, request_id)
             self._pending[request_id] = pending
+        return pending
+
+    def start(self, pending: Pending, params: dict) -> None:
+        """Write a prepared request. If the write fails, ``pending`` closes."""
         try:
-            self._write({"jsonrpc": "2.0", "id": request_id,
-                         "method": method, "params": params})
+            self._write({"jsonrpc": "2.0", "id": pending.id,
+                         "method": pending.method, "params": params})
         except AcpClosed:
             with self._state_lock:
-                self._pending.pop(request_id, None)
+                self._pending.pop(pending.id, None)
+            pending._close()
             raise
+
+    def request(self, method: str, params: dict) -> Pending:
+        pending = self.prepare(method)
+        self.start(pending, params)
         return pending
 
     def call(self, method: str, params: dict, *, timeout: float | None = None) -> Any:
@@ -197,6 +212,7 @@ class AcpClient:
                         pending = self._pending.pop(message["id"], None)
                     if pending is not None:
                         pending._resolve(message)
+                        self._on_response(pending)
         finally:
             self.abandon()
 

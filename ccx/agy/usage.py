@@ -113,12 +113,14 @@ def model_group(model: str | None, data: dict) -> dict:
         raise InvalidRequest(
             "usage caps need the worker's model: set one (ccx set --model), "
             "or run one turn so agy reports it")
-    names = {entry["id"]: entry["name"] for entry in list_models()}
-    family = model
-    if family not in names:
-        family = next((entry_id for entry_id in names
-                       if model.startswith(entry_id + "-")), model)
-    display = names.get(family)
+    entries = list_models()
+    entry = next((entry for entry in entries
+                  if model == entry["id"] or model in (entry.get("ids") or {}).values()),
+                 None)
+    if entry is None:  # an id agy no longer lists: its longest known model prefix
+        prefixed = [entry for entry in entries if model.startswith(entry["id"] + "-")]
+        entry = max(prefixed, key=lambda entry: len(entry["id"]), default=None)
+    display = entry["name"] if entry is not None else None
     for group in groups(data):
         if display is not None and display in group["models"]:
             return group
@@ -141,6 +143,15 @@ def check_caps(caps) -> dict:
                 or not 0 <= value <= 100:
             raise InvalidRequest(f"caps[{key!r}] must be a number between 0 and 100")
     return dict(caps)
+
+
+def check_group_caps(group: dict, caps: dict) -> None:
+    """Refuse a cap on a window agy doesn't report for this group."""
+    missing = sorted(key for key in caps if key not in group["windows"])
+    if missing:
+        raise InvalidRequest(
+            f"agy reports no {', '.join(missing)} limit for {group['name']}; "
+            "that cap can't be enforced")
 
 
 def cap_tripped(group: dict, caps: dict) -> tuple[str, float, float] | None:

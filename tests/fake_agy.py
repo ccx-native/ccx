@@ -24,11 +24,12 @@ Prompts are scripted by their text:
   anything else     answer ``echo: <text>``
 
   ``/compact``       end the turn without text (agy's compact gives no signal)
+  ``reject-me``     rejected with a JSON-RPC error; a running turn goes on
 
 ``FAKE_AGY_SLOW_INIT`` (seconds) delays ``initialize``; ``FAKE_AGY_SLOW_EXIT``
 delays the exit after stdin closes. ``agy usage --json`` reports the remaining
 fractions in ``FAKE_AGY_USAGE`` (JSON ``{"<group>": {"weekly"|"5h": f}}``),
-read on every call; 1.0 when absent.
+read on every call; 1.0 when absent. ``FAKE_AGY_USAGE_FAIL=1`` makes it fail.
 """
 
 import json
@@ -297,6 +298,9 @@ def handle(message):
             error("unknown session")
             return
         text = "".join(block.get("text", "") for block in params.get("prompt") or [])
+        if text == "reject-me":
+            error("prompt rejected")
+            return
         TURN.start(rid, session, text)
     elif method == "session/cancel":
         TURN.cancel()
@@ -318,6 +322,9 @@ def main():
         for model_id, name in MODELS:
             print(f"{model_id}\t{name}")
         return 0
+    if args[:2] == ["usage", "--json"] and os.environ.get("FAKE_AGY_USAGE_FAIL"):
+        print("usage unavailable", file=sys.stderr)
+        return 1
     if args[:2] == ["usage", "--json"]:
         print(json.dumps(usage_payload()))
         return 0

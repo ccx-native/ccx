@@ -230,13 +230,20 @@ def cmd_peek(args) -> None:
 def cmd_steer(args) -> None:
     text = _prompt(args, required=True)
     result = _run("steer", lambda: _client().steer(
-        args.target, text, delivery_id=args.delivery_id, caps=_caps(args)))
+        args.target, text, delivery_id=args.delivery_id, caps=_caps(args),
+        timeout=args.timeout))
     if args.json:
         _emit(result)
         return
     print(result["worker"])
     print(f"delivery_id: {result['delivery_id']}")
-    print("steered into the running turn" + (" (already sent)" if result["duplicate"] else ""))
+    if not result["accepted"]:
+        _fail(f"ccx steer: delivery {result['delivery_id']} was not steered "
+              f"(status: {result['delivery_status']})", 5)
+    if result["duplicate"]:
+        print(f"already steered (delivery {result['delivery_status']})")
+    else:
+        print("steered into the running turn")
 
 
 def cmd_compact(args) -> None:

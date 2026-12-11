@@ -748,6 +748,288 @@ def test_codex_parents_may_block_on_agy_workers(agy, monkeypatch):
         policy.reject_codex_blocking_call(["new", "--engine", "codex", "--wait", "hi"])
 
 
+# --- CP2 review fixes ---------------------------------------------------------
+
+def test_an_accepted_steer_is_never_dropped_at_the_turn_end(agy):
+    worker = _new(agy)["worker"]
+    owner = agy.store.resolve(worker)
+    for attempt in range(12):
+        sent = agy.client.send(worker, "sleep:0.15", wait=False)
+        assert _wait_until(lambda: any(e.get("type") == "prompt-sent" for e in
+                                       aw.turn_events(agy.store, owner, sent["turn_id"])))
+        time.sleep(0.01 * attempt)
+        try:
+            steered = agy.client.steer(worker, f"late {attempt}", delivery_id=f"race-{attempt}")
+        except DeliveryRejected:
+            steered = None
+        agy.client.wait(worker, timeout=20)
+        doc = aw.read_delivery(agy.store, owner, f"race-{attempt}")
+        if steered is not None and steered["accepted"]:
+            assert doc["status"] in ("resolved", "superseded"), (attempt, doc)
+        else:
+            assert doc is None or doc["status"] == "not-delivered", (attempt, doc)
+
+
+def test_a_steer_during_startup_waits_for_the_prompt(agy, monkeypatch):
+    monkeypatch.setenv("FAKE_AGY_SLOW_INIT", "2")
+    worker = _new(agy)["worker"]
+    agy.client.send(worker, "sleep:1", wait=False)
+    steered = agy.client.steer(worker, "second")
+    assert steered["accepted"]
+    agy.client.wait(worker, timeout=20)
+    assert agy.client.report(worker)["text"] == "echo: sleep:1 + second"
+
+
+def test_answers_of_back_to_back_prompts_stay_apart(agy):
+    from types import SimpleNamespace
+    run = _turn_run(agy, _new(agy)["worker"])
+
+    def chunk(text):
+        run.on_update({"update": {"sessionUpdate": "agent_message_chunk",
+                                  "content": {"type": "text", "text": text}}})
+
+    chunk("echo: first")
+    run.on_response(SimpleNamespace(method="session/prompt"))  # on the reader thread
+    chunk("echo: second")
+    assert run.answers.all() == ["echo: first", "echo: second"]
+
+
+def test_a_steer_agy_rejects_fails_only_itself(agy):
+    worker = _new(agy)["worker"]
+    agy.client.send(worker, "sleep:1", wait=False)
+    assert _wait_until(_tool_running(agy, worker))
+    assert agy.client.steer(worker, "reject-me", delivery_id="bad")["accepted"]
+    result = agy.client.wait(worker, timeout=20)
+    assert result["last_turn"]["status"] == "completed"
+    assert agy.client.report(worker)["text"] == "slept"
+    assert agy.client.delivery_status(worker, "bad")["status"] == "error"
+
+
+def test_a_steer_lost_after_it_was_sent_is_indeterminate(agy, monkeypatch):
+    from ccx.errors import SteerIndeterminate
+    worker = _new(agy)["worker"]
+    owner = agy.store.resolve(worker)
+    agy.client.send(worker, "sleep:3", wait=False)
+    assert _wait_until(_tool_running(agy, worker))
+
+    def lost(store, owner_, request, timeout=None):
+        aw.write_json_atomic(paths.delivery_path(owner.worker_id, "lost", agy.store), {
+            "deliveryId": "lost", "turnId": "t", "text": "x",
+            "textSha256": aw._text_sha("x"), "status": "sent"})
+        raise SessionUnavailable("socket closed")
+
+    monkeypatch.setattr(aw, "control", lost)
+    with pytest.raises(SteerIndeterminate) as indeterminate:
+        agy.client.steer(worker, "x", delivery_id="lost")
+    assert indeterminate.value.delivery_status == "unknown"
+    monkeypatch.undo()
+    agy.client.stop(worker)
+
+
+def test_a_compact_repeated_after_a_later_turn_keeps_its_outcome(agy):
+    worker = _new(agy, "hello", wait=True, timeout=30)["worker"]
+    agy.client.compact(worker, operation_id="op-again")
+    agy.client.send(worker, "later")
+    again = agy.client.compact(worker, operation_id="op-again")
+    assert again["compacted"] and again["duplicate"]
+
+
+def test_caps_map_models_exactly_and_refuse_what_they_cannot_check(agy, monkeypatch):
+    from ccx.agy import usage
+    monkeypatch.setattr(runtime, "list_models", lambda **kw: [
+        {"id": "gemini-4", "name": "Gemini 4", "efforts": ["x"], "ids": {"x": "gemini-4-x"}},
+        {"id": "gemini-4-neon", "name": "Gemini 4 Neon", "efforts": ["high"],
+         "ids": {"high": "gemini-4-neon-high"}},
+    ])
+    data = {"groups": [
+        {"name": "Old", "description": "Models within this group: Gemini 4",
+         "buckets": [{"window": "5h", "remaining_fraction": 0.5}]},
+        {"name": "New", "description": "Models within this group: Gemini 4 Neon",
+         "buckets": [{"window": "weekly", "remaining_fraction": 0.5}]},
+    ]}
+    assert usage.model_group("gemini-4-neon-high", data)["name"] == "New"
+    assert usage.model_group("gemini-4-neon-ultra", data)["name"] == "New"
+    assert usage.model_group("gemini-4-x", data)["name"] == "Old"
+    with pytest.raises(InvalidRequest, match="no 5h limit"):
+        usage.check_group_caps(usage.model_group("gemini-4-neon", data), {"5h": 50})
+
+
+def test_a_cap_that_cannot_be_read_refuses_the_turn(agy, monkeypatch):
+    monkeypatch.setenv("FAKE_AGY_USAGE_FAIL", "1")
+    worker = _new(agy, model="gemini-4-neon-high")["worker"]
+    with pytest.raises(SessionUnavailable, match="can't be checked"):
+        agy.client.send(worker, "hi", caps={"5h": 90})
+    assert agy.store.record(worker)["stats"]["turns"] == 0
+
+
+def _turn_run(agy, worker):
+    from ccx.agy.turn import TurnRun
+    owner = agy.store.resolve(worker)
+    paths.turns_dir(owner.worker_id, agy.store).mkdir(parents=True, exist_ok=True)
+    return TurnRun(agy.store, owner, "abababab-abab-4bab-8bab-abababababab", None)
+
+
+def test_a_user_stop_is_not_labelled_a_cap_stop(agy, monkeypatch):
+    from ccx.agy import turn
+    worker = _new(agy)["worker"]
+    run = _turn_run(agy, worker)
+    run.deliveries = {"d": {"status": "resolved", "stopReason": "cancelled"}}
+    run.cancel_requested, run.cancel_cause = True, "stop"
+    monkeypatch.setattr(turn, "CAP_POLL_S", 0.01)
+    run._watch_caps({"5h": 1}, "Gemini Models")  # returns: the turn is already ending
+    assert run.cap_trip is None
+    assert run.outcome() == ("cancelled", None)
+    run.cap_trip, run.cancel_cause = ("5h", 99.0, 1.0, "Gemini Models"), "cap"
+    assert run.outcome()[0] == "budget-stopped"
+
+
+def test_a_failed_settle_write_still_settles(agy, monkeypatch):
+    worker = _new(agy)["worker"]
+    agy.store.mutate_record(worker, patches={
+        "lifecycle.state": "busy", "lifecycle.activeTurnId": "abababab-abab-4bab-8bab-abababababab"})
+    run = _turn_run(agy, worker)
+    run.deliveries = {"d": {"status": "resolved"}}
+    real = agy.store.mutate_record
+    calls = []
+
+    def flaky(handle, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise OSError("disk full")
+        return real(handle, **kwargs)
+
+    monkeypatch.setattr(agy.store, "mutate_record", flaky)
+    run.settle("completed")
+    record = agy.store.record(worker)
+    assert record["lifecycle"]["state"] == "idle"
+    assert record["lastTurn"]["status"] == "completed"
+    assert "could not be written in full" in record["lastReport"]["note"]
+
+
+def test_kill_never_writes_while_a_turn_may_be_starting(agy):
+    import threading
+    worker = _new(agy)["worker"]
+    owner = agy.store.resolve(worker)
+    held = aw._open_lock(agy.store, owner.worker_id, create=True)
+    fcntl.flock(held, fcntl.LOCK_EX)  # a launcher between its lock and its CAS
+    revision = agy.store.record(worker)["recordRevision"]
+    try:
+        with pytest.raises(SessionUnavailable, match="still running"):
+            agy.client.kill(worker, timeout=0.5)
+        assert agy.store.record(worker)["recordRevision"] == revision
+        done = []
+        thread = threading.Thread(target=lambda: done.append(agy.client.kill(worker, timeout=10)))
+        thread.start()
+        time.sleep(0.3)
+    finally:
+        os.close(held)
+    thread.join(15)
+    assert done and agy.store.record(worker)["lifecycle"]["state"] == "dead"
+
+
+def test_a_record_conflict_at_launch_is_a_ccx_error(agy, monkeypatch):
+    from ccx.store.root import RecordConflict
+    worker = _new(agy)["worker"]
+    real = agy.store.mutate_record
+
+    def racing(handle, **kwargs):
+        if (kwargs.get("patches") or {}).get("lifecycle.state") == "busy":
+            raise RecordConflict("changed")
+        return real(handle, **kwargs)
+
+    monkeypatch.setattr(agy.store, "mutate_record", racing)
+    with pytest.raises(OperationConflict, match="nothing was sent"):
+        agy.client.send(worker, "hi", delivery_id="d-conflict")
+    owner = agy.store.resolve(worker)
+    assert aw.read_delivery(agy.store, owner, "d-conflict")["status"] == "not-delivered"
+
+
+def test_stop_racing_a_natural_settle_is_not_an_error(agy, monkeypatch):
+    worker = _new(agy)["worker"]
+    agy.client.send(worker, "sleep:0.5", wait=False)
+    assert _wait_until(_tool_running(agy, worker))
+
+    def settled_meanwhile(store, owner, request, timeout=None):
+        agy.client.wait(worker, timeout=20)
+        raise SessionUnavailable("socket gone")
+
+    monkeypatch.setattr(aw, "control", settled_meanwhile)
+    assert agy.client.stop(worker)["requested"] is False
+
+
+def test_cli_reports_a_duplicate_steers_real_status(agy, capsys):
+    from ccx.cli.main import main
+    worker = _new(agy)["worker"]
+    owner = agy.store.resolve(worker)
+    aw.write_json_atomic(paths.delivery_path(owner.worker_id, "s-dup", agy.store), {
+        "deliveryId": "s-dup", "turnId": "t", "kind": "steer", "text": "x",
+        "textSha256": aw._text_sha("x"), "status": "not-delivered"})
+    with pytest.raises(SystemExit) as exited:
+        main(["steer", worker, "x", "--delivery-id", "s-dup"])
+    assert exited.value.code == 5
+    assert "was not steered (status: not-delivered)" in capsys.readouterr().err
+
+
+def test_a_turn_process_that_dies_after_the_fork(agy, monkeypatch):
+    monkeypatch.setenv("FAKE_AGY_SLOW_INIT", "3")
+    worker = _new(agy)["worker"]
+    sent = agy.client.send(worker, "after death", wait=False, delivery_id="d-death")
+    assert _wait_until(lambda: _turn_pid(agy, worker, sent["turn_id"]) is not None)
+    os.kill(_turn_pid(agy, worker, sent["turn_id"]), 9)
+    owner = agy.store.resolve(worker)
+    assert _wait_until(lambda: not aw.turn_running(agy.store, owner.worker_id))
+    assert agy.client.status(worker)["state"] == "idle"
+    assert agy.client.delivery_status(worker, "d-death")["status"] == "not-delivered"
+    monkeypatch.delenv("FAKE_AGY_SLOW_INIT")
+    assert agy.client.send(worker, "after death", delivery_id="d-death")["reply"] == "echo: after death"
+
+
+def test_default_shutdown_with_agy_rows_and_a_broken_agy_inventory(agy, monkeypatch):
+    from ccx.ops import maintenance, terminate
+    killed = []
+    claude_row = {"engine": "claude", "worker": "claude:11111111-1111-4111-8111-111111111111",
+                  "worker_id": "11111111-1111-4111-8111-111111111111", "short": "11111111",
+                  "name": "c", "state": "idle"}
+    monkeypatch.setattr(maintenance, "_live_claude_workers", lambda store: ([dict(claude_row)], []))
+    monkeypatch.setattr(maintenance, "_loaded_codex_workers",
+                        lambda store: ("absent", [], [], None))
+    monkeypatch.setattr(maintenance, "_bound_notifyd_pid", lambda store: None)
+    monkeypatch.setattr(terminate, "confirmed_kill_uuid",
+                        lambda store, worker, timeout=None: killed.append(worker) or
+                        {"changed": True, "state": "dead"})
+    busy = _new(agy)["worker"]
+    agy.client.send(busy, "sleep:60", wait=False)
+    assert _wait_until(_tool_running(agy, busy))
+    result = maintenance.shutdown(timeout=15)
+    assert result["ok"] and killed == [claude_row["worker"]]
+    assert result["agy"][0]["action"] == "ended-turn"
+    killed.clear()
+
+    def broken(store):
+        raise OSError("bad agy record")
+
+    monkeypatch.setattr(maintenance, "_running_agy_turns", broken)
+    result = maintenance.shutdown(timeout=15)
+    assert killed == [claude_row["worker"]] and result["claude"][0]["action"] == "killed"
+    assert not result["ok"] and result["errors"][0]["engine"] == "agy"
+
+
+def test_codex_guard_with_bare_claude_and_codex_ids_and_compact(agy, monkeypatch):
+    from types import SimpleNamespace
+    from ccx.controllers import policy
+    from ccx.ops.creation_steps import prepare_worker
+    claude_id = "cccccccc-1234-4000-8000-000000000001"
+    prepare_worker(agy.store, engine="claude", cwd=agy.cwd, worker_id=claude_id)
+    worker = _new(agy)["worker"]
+    monkeypatch.setattr(policy, "current_caller",
+                        lambda: SimpleNamespace(supports_parent_notify=True))
+    policy.reject_codex_blocking_call(["compact", worker])
+    for argv in (["send", claude_id, "hi"], ["wait", claude_id[:8]],
+                 ["compact", claude_id], ["send", "dddddddd-1234-4000-8000-000000000001", "x"]):
+        with pytest.raises(SystemExit):
+            policy.reject_codex_blocking_call(argv)
+
+
 # --- the guard: agy never reaches a Claude or Codex path ---------------------
 
 class _Tripwire:
@@ -891,7 +1173,7 @@ def test_cli_steer_compact_usage_shutdown(agy, capsys, monkeypatch):
     with pytest.raises(SystemExit) as refused:
         main(["steer", worker, "nothing runs"])
     assert refused.value.code == 5
-    assert "send instead" in capsys.readouterr().err
+    assert "nothing was steered" in capsys.readouterr().err
     main(["compact", worker[4:12]])
     assert "compact succeeded" in capsys.readouterr().out
     monkeypatch.setattr(maintenance, "_live_claude_workers", _Tripwire("claude workers"))
