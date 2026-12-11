@@ -233,14 +233,14 @@ See [Python and controllers](../variables/python.md) for examples and
 ## Antigravity workers
 
 `WorkerClient` drives `agy:` workers with `create`, `send`, `steer`, `wait`,
-`report`, `status`, `list`, `answer`, `conversation`, `conversation_page`,
-`context`, `events`, `follow`, `compact`, `compact_status`, `stop`, `kill`,
-`resume`, `set_name`, `set_model`, `set_effort`, and `models("agy")`,
-`usage("agy")` and `capabilities("agy")`.
+`report`, `status`, `list`, `summaries`, `recap`, `answer`, `conversation`,
+`conversation_page`, `context`, `events`, `follow`, `compact`, `compact_status`,
+`stop`, `kill`, `resume`, `set_name`, `set_model`, `set_effort`, and
+`models("agy")`, `usage("agy")` and `capabilities("agy")`.
 
 Everything else raises `CapabilityUnsupported`: `fork`, `approve`, `reject`,
 `respond_elicitation`, `telemetry`, variables, restricted permissions, the
-`next_turn`, `after_turn` and `known_input` waits, and any use inside a
+`next_turn`, `after_turn` and `known_input` waits, and use inside a
 controller. `models()` and `usage()` without an engine cover Claude and Codex
 only. [Antigravity workers](../agy.md) explains how these workers behave.
 

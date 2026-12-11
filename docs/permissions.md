@@ -12,7 +12,7 @@ MCP forms, and Antigravity workers for questions.
 | `--permissions restricted` | Claude Code's normal permission prompts, sent to ccx | sandbox `workspace-write`, approval policy `on-request` |
 
 Antigravity workers always run with full permissions (`agy` is started with
-`--dangerously-skip-permissions`, and ccx allows any request agy still makes).
+`--dangerously-skip-permissions`, and ccx approves the requests agy still makes).
 `--permissions restricted` is refused for them.
 
 With full permissions a worker can read, write and run anything your user can,

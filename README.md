@@ -169,7 +169,7 @@ You need:
 - Linux, macOS or WSL2, with Python 3.11 or newer
 - [Claude Code](https://docs.claude.com/en/docs/claude-code),
   [Codex](https://github.com/openai/codex) or both, installed and signed in
-- Optionally Google's Antigravity CLI (`agy`), for
+- Or Google's Antigravity CLI (`agy`), alone or with the others, for
   [Antigravity workers](docs/agy.md) running Gemini
 
 Install ccx with whichever tool you like:

@@ -55,7 +55,7 @@ ccx send "$W" "Now add a regression test."
 |---|---|
 | idle or stopped | `send`; stopped workers revive with their history. |
 | busy | `steer TARGET "..."`, or let it settle before `send`. |
-| waiting for input | `peek`, then `approve`/`reject` a permission request; `answer` a question (Claude, Antigravity) or `respond` to an MCP form (Claude). `send` is refused. |
+| waiting for input | `peek`, then `approve`/`reject` a permission request; `answer` a question (Claude, Antigravity) or `respond` to an MCP form (Claude). `send` is refused, except on Antigravity, where it answers the question. |
 | going the wrong way | `stop` cancels the turn, not background work it started. `kill` stops the runtime; `send` revives it with its history. |
 
 ## Reading results
@@ -115,10 +115,9 @@ differs:
 - **Wait with `ccx wait`,** whoever you are. They send no notifications and
   `--notify-parent` is refused. A Codex parent waits in short calls
   (`ccx wait TARGET --timeout 45`), repeating while the worker is busy.
-- **Questions end the turn.** `answer` starts a new turn; a `send` to a waiting
-  worker also counts as the answer.
-- **Compact** keeps the last reply, and the smaller context shows only after
-  the next turn. No cache rules apply.
+- **Questions end the turn,** and `answer` starts a new one.
+- **Compact** keeps the last reply, and the new context size shows only after
+  the next turn.
 - **Not available:** `attach`, `fork`, `import`, `history`, `logs`, variables,
   controllers, images, restricted permissions and `approve`/`reject`. Read
   results with `peek` and `report`.

@@ -7,7 +7,7 @@ on your plan.
 
 You need Python 3.11+, Linux, macOS or WSL2, and Claude Code or Codex (or both)
 installed and logged in. Check that `claude` or `codex` starts on its own first.
-Google's Antigravity CLI (`agy`) is optional.
+Google's Antigravity CLI (`agy`) works too, alone or with the others.
 
 ```bash
 uv tool install ccx-native
@@ -75,8 +75,7 @@ G=$(ccx new --engine agy --model gemini-4-neon --cwd ~/myproject \
 ccx wait "$G" && ccx report "$G"
 ```
 
-These workers support the core commands and fewer extras.
-[Antigravity workers](agy.md) covers what's different.
+[Antigravity workers](agy.md) lists the supported commands and differences.
 
 ## When a worker needs you
 
@@ -138,4 +137,5 @@ ccx completely.
   `ccx new --wait` a `worker:` line. In scripts, read replies with `ccx report`
   or use `--json`.
 - Every turn spends your Claude, Codex or Antigravity quota, including turns
-  nobody watches. `ccx usage` shows where you stand.
+  nobody watches. `ccx usage` shows where you stand (`--engine agy` for
+  Antigravity).

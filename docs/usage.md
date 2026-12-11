@@ -59,7 +59,8 @@ running turn the message joins. Every engine supports caps; `--cap-opus` limits
 Claude's 7-day Opus window.
 
 On an Antigravity worker a cap applies to the group of the worker's model, and
-the worker stays idle after a cap stops its turn.
+the worker stays idle after a cap stops its turn. A cap on a `steer` there
+is only checked before the steer is delivered.
 
 ## Known limitations
 

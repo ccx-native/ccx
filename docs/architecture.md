@@ -34,8 +34,8 @@ ccx CLI / Python API / ccx rpc
 - **Antigravity:** nothing runs between turns. Each turn is one detached
   process that holds the worker's `turn.lock`, starts `agy acp` (Agent Client
   Protocol over stdio), resumes the conversation, and serves a socket for
-  `steer`, `stop` and `kill`. It writes the settled record last and releases the
-  lock. A reader that finds a busy record with a free lock settles the turn as
+  `steer`, `stop` and `kill`. It writes the settled record, then the turn's
+  events, and releases the lock. A reader that finds a busy record with a free lock settles the turn as
   interrupted.
 - **Controllers:** `ccx controller run SCRIPT` starts a separate Python process
   that drives workers through the Python API and saves each `@task` result.
@@ -68,8 +68,9 @@ Where to add things:
 - **An RPC operation:** `rpc/local_rpc.py`, calling the same `ops/` function.
 - **Engine behavior:** `claude/` or `codex/`, behind an `ops/` function.
   Antigravity is routed differently: a wrapper at the end of `workers.py` sends
-  every public `WorkerClient` method with an `agy:` target to `AgyClient`, or
-  refuses it. A new method is refused for Antigravity until it is routed there.
+  public `WorkerClient` methods with an `agy:` target to `AgyClient`, or refuses
+  them. A few engine-neutral ones (`list`, `events`, `summaries`...) run the
+  shared code. A new method is refused for Antigravity until it is routed.
 
 ## State on disk
 
