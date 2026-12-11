@@ -1217,6 +1217,16 @@ def _kinds(page):
     return [event["kind"] for event in page["events"]]
 
 
+def _after_settle(client, worker, ended=1, **kwargs):
+    """The event page once ``ended`` turns have their events: they follow the record."""
+    def ready():
+        events = client.events(worker, limit=200)["events"]
+        return (sum(event["kind"] == "turn.ended" for event in events) >= ended
+                and events[-1]["kind"] == "state")
+    assert _wait_until(ready, 10)
+    return client.events(worker, limit=200, **kwargs)
+
+
 def test_a_turn_ending_on_a_question_waits_for_an_answer(agy):
     from ccx.errors import DeliveryRejected
     from ccx.workers import WorkerClient
@@ -1286,7 +1296,7 @@ def test_event_feed_reads_the_agy_journal(agy):
     from ccx.workers import WorkerClient
     client = WorkerClient()
     worker = _new(agy, "two-answers", wait=True, timeout=30)["worker"]
-    page = client.events(worker, limit=200)
+    page = _after_settle(client, worker)
     events = page["events"]
     kinds = _kinds(page)
     for kind in ("state", "turn.started", "tool.started", "tool.finished",
@@ -1304,6 +1314,7 @@ def test_event_feed_reads_the_agy_journal(agy):
     woke = client.events(worker, after=cursor, wait=20)
     assert woke["events"] and woke["events"][0]["kind"] == "state"
     agy.client.wait(worker, timeout=30)
+    _after_settle(client, worker, ended=2)
     rest = client.events(worker, after=cursor, limit=200)
     assert "turn.ended" in _kinds(rest)
     assert _kinds(client.events(worker, kinds=["turn.ended"], limit=200)) == ["turn.ended"] * 2
