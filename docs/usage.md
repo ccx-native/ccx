@@ -1,7 +1,7 @@
 # Usage and caps
 
-Workers spend your Claude and Codex plan quota. `ccx usage` shows where you
-stand, and caps stop work at a limit you choose.
+Workers spend your Claude, Codex and Antigravity plan quota. `ccx usage` shows
+where you stand, and caps stop work at a limit you choose.
 
 ## Seeing usage
 
@@ -9,6 +9,7 @@ stand, and caps stop work at a limit you choose.
 ccx usage                      # both accounts: 5-hour and 7-day windows, reset times
 ccx usage --engine claude      # also per-model windows, such as Opus
 ccx usage --engine codex --tokens   # Codex token activity
+ccx usage --engine agy         # Antigravity: one set of windows per model group
 ccx usage --json               # everything, as JSON
 ```
 
@@ -27,6 +28,9 @@ account, not only ccx. Reset times are in your local time zone.
   using the same store.
 - **Codex:** the Codex app-server, from the running daemon or a short
   connection. It needs no worker and starts no turn.
+- **Antigravity:** `agy usage`, which starts no turn. agy meters its models in
+  groups, each with its own windows; plain `ccx usage` shows Claude and Codex,
+  so ask for it with `--engine agy`.
 
 Claude usage is cached across ccx processes and read at most once a minute.
 Workers with caps check every two minutes; OAuth reads may be less frequent.
@@ -51,8 +55,11 @@ it above the current reading), and applies to that one message:
   next `send` continues either one.
 
 A later message without a cap runs uncapped. A cap on a `steer` applies to the
-running turn the message joins. Both engines support caps; `--cap-opus` limits
+running turn the message joins. Every engine supports caps; `--cap-opus` limits
 Claude's 7-day Opus window.
+
+On an Antigravity worker a cap applies to the group of the worker's model, and
+the worker stays idle after a cap stops its turn.
 
 ## Known limitations
 
@@ -60,7 +67,8 @@ Claude's 7-day Opus window.
   two samples before it's stopped.
 - **Caps fail open.** If usage can't be read (unavailable, held, stale or
   unparseable), the cap isn't checked and ccx warns. It never stops a worker on
-  old numbers.
+  old numbers. Antigravity differs before a turn: a capped message is refused
+  if usage can't be read then.
 - **The Claude source is unofficial either way.** Claude Code's usage reply and
   Anthropic's usage endpoint are both undocumented and can change.
 - **No OAuth source on macOS:** Claude Code keeps its token in the Keychain

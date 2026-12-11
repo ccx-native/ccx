@@ -20,6 +20,9 @@ Start with the exit code and `ccx peek`.
   [Claude workers say "Not logged in"](#claude-workers-say-not-logged-in).
   Codex workers that aren't signed in fail their first turn with
   `401 Unauthorized`; run `codex login`.
+- **`agy (Antigravity CLI) is not installed or not on PATH`:** Antigravity
+  workers need Google's `agy`, signed in; run `agy` once to check. Set `CCX_AGY_BIN` to choose a
+  specific one.
 
 ## What the exit code means
 
@@ -108,8 +111,8 @@ interrupted isn't resumed or resent: check `ccx report`, then send what's left.
 
 ## After upgrading Claude Code or Codex
 
-ccx drives parts of both tools that aren't stable APIs, so an upgrade can break
-it. Typical signs:
+ccx drives parts of these tools that aren't stable APIs, so an upgrade can break
+it. The same goes for Antigravity's `agy`. Typical signs:
 
 - **Claude:** sends fail or land late, slash commands like `/compact` don't run,
   or prompts show up wrapped in `<pasted_content>` tags. These usually mean Claude
@@ -122,18 +125,23 @@ it. Typical signs:
   python scripts/check_codex_protocol.py --generated /tmp/codex-schema   # from a ccx checkout
   ```
 
+- **Antigravity:** turns fail at once or never settle. ccx talks to `agy acp`;
+  it was tested with agy 1.5.29.
+
 Check the [issues](https://github.com/ccx-native/ccx/issues), or open one with the
-two versions (`claude --version`, `codex --version`, `ccx --version`).
+versions (`claude --version`, `codex --version`, `agy --version`,
+`ccx --version`).
 
 ## Looking deeper
 
 - `ccx peek "$W" --full`: messages and tool errors without truncation.
 - `ccx logs "$W"`: the whole conversation as JSON. For Claude, `--jsonl` gives
-  the raw transcript.
+  the raw transcript. Not available for Antigravity workers.
 - `ccx events "$W" --follow`: lifecycle events as they happen.
 - Logs: each Claude worker's `host.log` is in its folder in the store; the Codex
   daemon writes `runtime-metadata/codexd.log` there, and the notification daemon
-  writes `~/.ccx/notify/notifyd.log`.
+  writes `~/.ccx/notify/notifyd.log`. An Antigravity worker's folder has
+  `turn.log` and, per turn, `turns/<turn-id>.jsonl` with what agy sent.
 
 ## Known limitations
 

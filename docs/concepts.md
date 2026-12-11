@@ -5,13 +5,13 @@ Use `ccx help COMMAND` for flags.
 
 ## Workers and engines
 
-A **worker** is a Claude Code session or a Codex thread that ccx runs for you.
-The **engine** is which of the two it is. Both are the real native tools, logged
-in with your own accounts: ccx starts them, sends them prompts and reads their
-replies.
+A **worker** is a Claude Code session, a Codex thread or an Antigravity (`agy`)
+conversation that ccx runs for you. The **engine** is which one it is. All are
+the real native tools, logged in with your own accounts: ccx starts them, sends
+them prompts and reads their replies.
 
-- A worker's **handle** is `claude:<uuid>` or `codex:<uuid>`, printed by
-  `ccx new`. Worker commands take the handle or the bare UUID. The CLI also
+- A worker's **handle** is `claude:<uuid>`, `codex:<uuid>` or `agy:<uuid>`,
+  printed by `ccx new`. Worker commands take the handle or the bare UUID. The CLI also
   accepts a unique prefix of at least 8 lowercase hex characters.
 - A worker's **name** (`ccx new -n`, `ccx set --name`) is a label for lists and the
   dashboard. It is never used to pick a worker.
@@ -22,6 +22,8 @@ replies.
   history. A Claude Code session moves into ccx, so stop using it in the old
   terminal. A Codex thread is copied into a new worker, and the original stays
   as it was.
+- Antigravity workers have no `attach` or `import`.
+  [Antigravity workers](agy.md) lists what they leave out.
 
 ## States
 
@@ -42,7 +44,8 @@ For example `stopped` covers `idle-killed` (unloaded after idling), `dead`
 ## Talking to a worker
 
 - `send` starts a new turn on an idle worker. A busy worker or one waiting for
-  input is refused, never queued.
+  input is refused, never queued. (An Antigravity worker waiting on a question
+  takes a `send` as the answer.)
 - `steer` adds a message to the turn that is running.
 - `answer`, `approve`/`reject` and `respond` reply to whatever the turn is waiting
   for.
@@ -61,7 +64,8 @@ A line becomes an image when it is only the absolute path of an existing .png,
 a sentence, a `~/` or relative path, and a path to a missing file. You can send
 several images, with or without text; the worker gets them in order, before the
 text. Keep the files until ccx confirms delivery. On Claude, a message whose
-image doesn't load within 15 seconds is rejected.
+image doesn't load within 15 seconds is rejected. Antigravity workers take
+text only.
 
 Each `send` or `steer` has a **delivery id**, generated unless you pass
 `--delivery-id`. Repeating the same message with that id never delivers twice.
@@ -80,11 +84,14 @@ For structured results shared between workers, see [Variables](variables/README.
 
 How you wait depends on who you are:
 
-- **A person, a script or a Claude Code parent:** `ccx wait` blocks until the
-  worker is idle, needs input or stops; `send` waits by default.
+- **A person, a script, or a Claude Code or Antigravity parent:** `ccx wait`
+  blocks until the worker is idle, needs input or stops; `send` waits by
+  default.
 - **A Codex parent:** Codex moves a long command to the background after about
   a minute, so it can't block on `ccx wait`. Use `--notify-parent` on `send` (or
   `ccx notify`); ccx wakes the parent with a new turn when the worker finishes.
+  Antigravity workers send no notifications, so for those a Codex parent waits
+  with `ccx wait` too.
 
 Then read the reply with `ccx report`, or check on a worker with `ccx peek`.
 
@@ -136,21 +143,26 @@ status again. Prefer events to periodic status reads, which can be older.
 
 ## Engine differences
 
-Most commands work the same on both engines. The differences:
+Most commands work the same on every engine. The differences:
 
-| | Claude | Codex |
-|---|---|---|
-| Answer questions (`answer`) and MCP forms (`respond`) | yes | no |
-| Approve or reject a permission request | yes | yes |
-| `steer` can return `accepted-pending` | yes, for up to 20 minutes | no: placement is confirmed before success |
-| `wait --next-turn` (a turn started by a background task) | yes | no |
-| `--settle` (also wait for the workers it started) | no | yes |
-| Context window percentage in `peek` | no: tokens only | yes |
-| Usage caps, compaction, fork, attach | yes | yes |
+| | Claude | Codex | Antigravity |
+|---|---|---|---|
+| Answer questions (`answer`) | yes | no | yes |
+| Answer MCP forms (`respond`) | yes | no | no |
+| Approve or reject a permission request | yes | yes | no: full permissions only |
+| `steer` can return `accepted-pending` | yes, for up to 20 minutes | no: placement is confirmed before success | no |
+| `wait --next-turn` (a turn started by a background task) | yes | no | no |
+| `--settle` (also wait for the workers it started) | no | yes | no |
+| `--notify-parent` | yes | yes | no |
+| Context window percentage in `peek` | no: tokens only | yes | yes |
+| Usage caps and compaction | yes | yes | yes |
+| Fork, attach, import, history, variables, controllers, RPC | yes | yes | no |
 
 Permissions are covered in [Permissions](permissions.md), and caps and account
-usage in [Usage and caps](usage.md). For Python, [`WorkerClient.capabilities()`](python/workers.md#account)
-lists what differs between the engines.
+usage in [Usage and caps](usage.md). [Codex workers](codex.md) and
+[Antigravity workers](agy.md) cover each engine. For Python,
+[`WorkerClient.capabilities()`](python/workers.md#account) lists what differs
+between the engines.
 
 ## Known limitations
 

@@ -13,9 +13,9 @@ view of the same facts is in [SECURITY.md](../SECURITY.md).
 | `~/.claude/skills/ccx`, `~/.agents/skills/ccx` | The agent skill, only if you ran `ccx skills install`. Copies carry a `.ccx-skill.json` marker; ordinary `ccx` commands refresh them after an upgrade. | `ccx skills uninstall` |
 | `$XDG_RUNTIME_DIR/ccx-live-vars-<uid>/` (or under `/tmp`) | Short-lived sockets for variables passed from a running controller. | Removed when unused; safe to delete. |
 
-ccx doesn't change your `~/.claude/settings.json` or Codex's configuration.
-Claude Code and Codex keep their own sessions in `~/.claude` and `~/.codex` as
-usual; ccx reads Claude Code's transcripts there.
+ccx doesn't change your `~/.claude/settings.json`, Codex's configuration or
+agy's. Claude Code, Codex and agy keep their own sessions in `~/.claude`,
+`~/.codex` and `~/.gemini` as usual; ccx reads Claude Code's transcripts there.
 
 ## Inside a worker
 
@@ -43,17 +43,18 @@ usual; ccx reads Claude Code's transcripts there.
 | Process | Its command line contains | Stops |
 |---|---|---|
 | One host per running Claude worker, plus its `claude` child | `ccx host` | On `ccx kill`, or after 30 minutes idle (not while a background task in the worker is still running). |
+| One process per running Antigravity turn, plus its `agy` child | `ccx.agy.turn` | When the turn ends, or on `ccx stop` or `ccx kill`. |
 | One Codex daemon per store, plus one `codex app-server` child | `ccx.codex.daemon` | 15 minutes after its last worker is unloaded (`CCX_CODEXD_LINGER`, in seconds). |
 | One notification daemon per store | `ccx.notify` | After no `--notify-parent` / `ccx notify` notifications remain pending. |
 | Controllers you started | `ccx controller` | When the script ends, or `ccx controller stop`. |
 
-`ccx shutdown` stops the first three; `--dry-run` lists what it would stop. It
+`ccx shutdown` stops the first four; `--dry-run` lists what it would stop. It
 leaves controllers and Claude sessions outside ccx alone.
 
 ## Network and credentials
 
-All model traffic comes from `claude` and `codex` themselves, billed to your
-plan. ccx makes no network calls of its own, except where noted:
+All model traffic comes from `claude`, `codex` and `agy` themselves, billed to
+your plan. ccx makes no network calls of its own, except where noted:
 
 - **Claude usage (default).** `ccx usage` and caps ask Claude Code for usage
   through a promptless `claude -p` probe. ccx reads no credentials.
@@ -63,6 +64,7 @@ plan. ccx makes no network calls of its own, except where noted:
   endpoint directly. It may run `claude auth login --claudeai` to refresh an
   expired token. `--set-source get_usage` switches back.
 - **Codex usage** comes from the Codex app-server, which handles its own login.
+- **Antigravity usage** comes from `agy usage`, which handles its own login.
 - **Five-hour reset (Python only, off by default).**
   `CcxClient.reset_five_hour_limit()` claims the five-hour limit reset that
   Claude Code offers to eligible accounts (a limited rollout), through the same
@@ -88,7 +90,8 @@ Controller worktrees are registered in their Git repositories. After deleting
 `~/.ccx`, run `git worktree prune` in those repositories, and delete the
 `ccx/...` branches you don't need.
 
-Claude Code and Codex conversations stay in `~/.claude` and `~/.codex`.
+Claude Code, Codex and agy conversations stay in `~/.claude`, `~/.codex` and
+`~/.gemini`.
 
 ## Known limitations
 

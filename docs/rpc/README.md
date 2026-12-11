@@ -41,3 +41,5 @@ process uses it. See [getting started](../getting-started.md) for setup.
 - RPC is local and uses the current user's ccx store.
 - RPC has no operations for shared variables or usage caps. Use the CLI or
   [Python API](../python/README.md) for those features.
+- RPC doesn't serve [Antigravity workers](../agy.md): `worker.create` takes
+  `claude` or `codex`, and an `agy:` target is refused as `unsupported`.

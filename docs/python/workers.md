@@ -1,6 +1,6 @@
 # WorkerClient
 
-`WorkerClient` drives both engines and returns dicts. This page lists the
+`WorkerClient` drives every engine and returns dicts. This page lists the
 main arguments and result fields; see [Python API](README.md) for handles,
 timeouts and errors.
 
@@ -15,14 +15,14 @@ workers = WorkerClient()
 
 | Argument | Default | |
 |---|---|---|
-| `engine` | required | `"claude"` or `"codex"` |
+| `engine` | required | `"claude"`, `"codex"` or `"agy"` |
 | `cwd` | required | The folder it works in. |
 | `prompt` | `None` | First message. Without one the worker starts idle. |
 | `wait` | `False` | Wait for the first turn and include its reply. |
 | `timeout` | `None` | Seconds to wait for that turn; `None` is unbounded. |
-| `model`, `effort` | engine default | Claude: `sonnet`, `opus`, `haiku` or a full id; Codex: full ids such as `gpt-6.1-sol`. |
+| `model`, `effort` | engine default | Claude: `sonnet`, `opus`, `haiku` or a full id; Codex: full ids such as `gpt-6.1-sol`; Antigravity: ids from `models("agy")`. |
 | `permissions` | `"full"` | `"restricted"` enables approval requests; see [Permissions](../permissions.md). |
-| `name` | `ccx-<short>` / `codex-<short>` | Display name. |
+| `name` | `ccx-<short>` / `codex-<short>` / `agy-<short>` | Display name. |
 | `worker_id` | random | A UUID you chose, for example from `new_worker_id()`. Retrying with the same one never creates a second worker. |
 | `idle_timeout` | 1800 | Seconds idle before the worker is unloaded; `0` keeps it loaded. |
 | `start_timeout` | engine default | Seconds to wait for the engine to start. |
@@ -179,11 +179,11 @@ several requests pending, pass `request_id` from `status(w)["pending_input"]`.
 
 ### `answer(worker, text=None, *, options=None, text_answers=None, request_id=None, ...)` and `respond_elicitation(worker, action, content=None, *, request_id=None, ...)`
 
-Claude only. `answer` replies to a pending question: `text` for a single free-text
-answer, or `options`/`text_answers` as `(question_index, value)` pairs.
-`respond_elicitation` resolves an MCP form with `action` `accept`, `decline` or
-`cancel` (and `content` for `accept`). Both take `wait`, `timeout` and a
-`response_id` you saved to retry safely. For typed results, see
+`answer` (Claude and Antigravity) replies to a pending question: `text` for a
+single free-text answer, or `options`/`text_answers` as `(question_index, value)`
+pairs. `respond_elicitation` (Claude only) resolves an MCP form with `action`
+`accept`, `decline` or `cancel` (and `content` for `accept`). Both take `wait`,
+`timeout` and, on Claude, a `response_id` you saved to retry safely. For typed results, see
 [Engine clients](engines.md#ccxclient-claude).
 
 ## Controlling workers
@@ -212,8 +212,8 @@ answer, or `options`/`text_answers` as `(question_index, value)` pairs.
   is skipped.
 - `capabilities(engine)`: the features that differ between engines, as booleans:
   `auto_delivery`, `wait_next_turn`, `wait_after_turn`, `wait_known_input`,
-  `answer_question`, `respond_elicitation` (all Claude-only), plus
-  `steer_current_turn`.
+  `respond_elicitation` (all Claude-only), `answer_question` (Claude and
+  Antigravity), plus `steer_current_turn`.
 - `telemetry(worker, *, after_cursor=None, limit=200, timeout=120)`: per-turn token usage,
   one page at a time (`turns`, `totals`, `next_cursor`, `has_more`), as RPC
   [`worker.telemetry`](../rpc/reading.md#usage) returns it.
@@ -230,10 +230,25 @@ Read live objects from the controller's retained mapping.
 See [Python and controllers](../variables/python.md) for examples and
 [sharing and saved state](../variables/sharing.md) for persistence and conflicts.
 
+## Antigravity workers
+
+`WorkerClient` drives `agy:` workers with `create`, `send`, `steer`, `wait`,
+`report`, `status`, `list`, `answer`, `conversation`, `conversation_page`,
+`context`, `events`, `follow`, `compact`, `compact_status`, `stop`, `kill`,
+`resume`, `set_name`, `set_model`, `set_effort`, and `models("agy")`,
+`usage("agy")` and `capabilities("agy")`.
+
+Everything else raises `CapabilityUnsupported`: `fork`, `approve`, `reject`,
+`respond_elicitation`, `telemetry`, variables, restricted permissions, the
+`next_turn`, `after_turn` and `known_input` waits, and any use inside a
+controller. `models()` and `usage()` without an engine cover Claude and Codex
+only. [Antigravity workers](../agy.md) explains how these workers behave.
+
 ## Known limitations
 
-- **Questions and MCP forms are Claude-only**; Codex declines its own questions.
-- **`next_turn`, `after_turn` and `known_input` are Claude-only**; Codex raises
-  `CapabilityUnsupported`.
+- **Questions are for Claude and Antigravity, MCP forms for Claude**; Codex
+  declines its own questions.
+- **`next_turn`, `after_turn` and `known_input` are Claude-only**; the other
+  engines raise `CapabilityUnsupported`.
 - **`status` and `list` are records, not live checks.** A worker whose process
   died shows its last recorded state until something touches it.

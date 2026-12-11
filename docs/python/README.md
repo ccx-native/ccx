@@ -1,7 +1,7 @@
 # Python API
 
 The Python clients use the same workers and store as the CLI. Start with
-`WorkerClient` for both engines.
+`WorkerClient` for every engine.
 Install `ccx-native` in the environment your code runs in
 (`pip install ccx-native` or `uv add ccx-native`).
 
@@ -23,9 +23,10 @@ workers.kill(w)
 
 | Client | Use it for |
 |---|---|
-| `WorkerClient` | Almost everything. One set of methods for both engines; results are plain dicts. See [WorkerClient](workers.md). |
+| `WorkerClient` | Almost everything. One set of methods for every engine; results are plain dicts. See [WorkerClient](workers.md). |
 | `CcxClient` | Claude-specific options and typed results, including task lists and background tasks. See [Engine clients](engines.md). |
 | `CodexClient` | Codex-only extras, such as reconciling a delivery or waiting with `settle`. See [Engine clients](engines.md). |
+| `AgyClient` | Antigravity workers directly. `WorkerClient` already covers them; see [Engine clients](engines.md). |
 | `controller`, `task`, `current` | Scripts that drive several workers and survive interruption. See [Controllers](../controllers.md). |
 
 Other helpers: `new_worker_id()` makes a UUID you can pass as `worker_id=` (and
@@ -35,7 +36,7 @@ save before creating, so a lost reply can't leave you guessing), and
 ## Workers and results
 
 - **Handles.** Methods take a worker handle (`"claude:<uuid>"`,
-  `"codex:<uuid>"`), a bare full UUID, or any result dict that has a `"worker"`
+  `"codex:<uuid>"`, `"agy:<uuid>"`), a bare full UUID, or any result dict that has a `"worker"`
   key, so calls chain. Prefixes and display names aren't accepted; use
   `resolve_worker` first.
 - **Results** from `WorkerClient` are JSON-friendly dicts. Worker operations
@@ -86,8 +87,11 @@ Errors carry context as attributes where it applies, such as `short`,
 
 ## Known limitations
 
-- **Questions and MCP forms are Claude-only.** `WorkerClient.answer` and
-  `respond_elicitation` refuse Codex workers.
+- **Questions are for Claude and Antigravity, MCP forms for Claude.**
+  `WorkerClient.answer` refuses Codex workers, and `respond_elicitation`
+  refuses Codex and Antigravity workers.
+- **Antigravity workers support fewer methods.** The rest raise
+  `CapabilityUnsupported`; see [Antigravity workers](workers.md#antigravity-workers).
 - **Calls block.** To drive several workers at once, use threads (one client can
   be shared) or a controller's `task.submit()`.
 - **The store is per process.** `CCX_ROOT` is read when `ccx` is imported; set it

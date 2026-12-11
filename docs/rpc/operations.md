@@ -135,3 +135,4 @@ See [history, events and usage](reading.md) for paging and bounds, and
   use the documented engine restrictions above.
 - RPC does not expose every CLI or Python feature. Unknown operations and
   unknown parameters are rejected.
+- Antigravity (`agy:`) workers are refused as `unsupported` by every operation.

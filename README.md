@@ -169,6 +169,8 @@ You need:
 - Linux, macOS or WSL2, with Python 3.11 or newer
 - [Claude Code](https://docs.claude.com/en/docs/claude-code),
   [Codex](https://github.com/openai/codex) or both, installed and signed in
+- Optionally Google's Antigravity CLI (`agy`), for
+  [Antigravity workers](docs/agy.md) running Gemini
 
 Install ccx with whichever tool you like:
 
@@ -202,8 +204,8 @@ macOS 27 (Apple silicon). If `ccx` isn't found after installing, see
 
 > [!IMPORTANT]
 > - **Unofficial.** ccx is an independent project, not affiliated with or
->   endorsed by Anthropic or OpenAI. Using Claude Code and Codex through it is
->   still subject to their terms.
+>   endorsed by Anthropic, OpenAI or Google. Using Claude Code, Codex and
+>   Antigravity through it is still subject to their terms.
 > - **It can break on updates.** ccx drives Claude Code's interactive interface
 >   and hooks, and Codex's app-server protocol. Neither is a stable public API,
 >   so a new release of either can break ccx until it adapts.
@@ -225,6 +227,7 @@ Start with [Getting started](docs/getting-started.md) and
 [Permissions](docs/permissions.md) ·
 [Usage and caps](docs/usage.md) ·
 [Codex workers](docs/codex.md) ·
+[Antigravity workers](docs/agy.md) ·
 [Controllers](docs/controllers.md) ·
 [Variables](docs/variables/README.md) ·
 [Troubleshooting](docs/troubleshooting.md) ·

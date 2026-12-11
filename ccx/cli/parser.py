@@ -106,7 +106,7 @@ def _add_json_flag(parser, help: str = "Print JSON instead of text.") -> None:
 
 
 _WORKER_QUERY_HELP = (
-    "Worker: claude:/codex: handle, full UUID, or a unique UUID prefix "
+    "Worker: claude:/codex:/agy: handle, full UUID, or a unique UUID prefix "
     "(at least 8 lowercase hex characters)."
 )
 
@@ -430,7 +430,8 @@ def _add_session_parsers(sub) -> None:
         ),
     )
     pd.add_argument("--engine", required=True, choices=("claude", "codex", "agy"),
-                    help="Required: which engine runs the worker.")
+                    help="Required: which engine runs the worker (agy is Google's "
+                         "Antigravity CLI; it supports the core commands only).")
     pd.add_argument("prompt", nargs="?", help="First prompt (omit to create an idle worker).")
     pd.add_argument("--stdin", action="store_true", help="Read the first prompt from stdin.")
     pd.add_argument("--file", default=None, help="Read the first prompt from a file (`-` means stdin).")
@@ -441,7 +442,8 @@ def _add_session_parsers(sub) -> None:
                          "reply reaches the same worker instead of creating another.")
     pd.add_argument("--model", default=None,
                     help="Model (default: the engine's). Claude: an alias such as opus, "
-                         "sonnet or haiku. Codex: a full model id from Codex's model list.")
+                         "sonnet or haiku. Codex: a full model id from Codex's model list. "
+                         "Antigravity: an id from `ccx models --engine agy`.")
     pd.add_argument("--effort", default=None, choices=["low","medium","high","xhigh","max"],
                     help="Reasoning effort (default: the engine's).")
     pd.add_argument("--agent", default=None,
@@ -751,9 +753,9 @@ def _add_input_parsers(sub) -> None:
     """Answering a worker's input requests: answer, approve, respond, reject."""
     pans = sub.add_parser(
         "answer",
-        help="Answer a Claude worker's question (AskUserQuestion).",
+        help="Answer a question a Claude or Antigravity worker asked.",
         description=(
-            "Claude only. `ccx peek TARGET --status --json` shows the pending question "
+            "Claude and Antigravity. `ccx peek TARGET --status --json` shows the pending question "
             "and its options under waiting_for. "
             "Permission requests use approve/reject; MCP server forms use respond."
         ),

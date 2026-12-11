@@ -1,6 +1,6 @@
 ---
 name: ccx
-description: Run persistent Claude Code and Codex workers with the ccx CLI. Start workers, send follow-ups, wait or get notified, read replies, and coordinate work with Python controllers.
+description: Run persistent Claude Code, Codex and Antigravity (Gemini) workers with the ccx CLI. Start workers, send follow-ups, wait or get notified, read replies, and coordinate work with Python controllers.
 ---
 
 # ccx workers
@@ -32,6 +32,8 @@ ccx send "$W" "Now add a regression test."
   the delimiter quoted so the shell leaves backticks and `$VARS` alone.
 - Model and effort default to the engine's settings. Claude accepts aliases
   (`opus`, `sonnet`, `haiku`); Codex needs a full model id from its model list.
+- `--engine agy` runs Google's Antigravity CLI (Gemini). It supports fewer
+  commands: see [Antigravity workers](#antigravity-workers).
 
 ## Waiting depends on who you are
 
@@ -53,7 +55,7 @@ ccx send "$W" "Now add a regression test."
 |---|---|
 | idle or stopped | `send`; stopped workers revive with their history. |
 | busy | `steer TARGET "..."`, or let it settle before `send`. |
-| waiting for input | `peek`, then `approve`/`reject` a permission request; on Claude, `answer` a question or `respond` to an MCP form. `send` is refused. |
+| waiting for input | `peek`, then `approve`/`reject` a permission request; `answer` a question (Claude, Antigravity) or `respond` to an MCP form (Claude). `send` is refused. |
 | going the wrong way | `stop` cancels the turn, not background work it started. `kill` stops the runtime; `send` revives it with its history. |
 
 ## Reading results
@@ -102,6 +104,24 @@ turn. Changing model or effort (`ccx set TARGET --model M --effort E`)
 invalidates it. Above about 100k tokens with a warm cache, compact before
 switching. With a cold cache, switch directly or start fresh if the history
 is dispensable. These cache rules don't apply to Codex.
+
+## Antigravity workers
+
+`--engine agy` workers take model ids from `ccx models --engine agy`. They
+support `new`, `send`, `steer`, `wait`, `report`, `peek`, `answer`, `compact`,
+`set`, `stop`, `kill`, `resume`, `events` and `usage --engine agy`. What
+differs:
+
+- **Wait with `ccx wait`,** whoever you are. They send no notifications and
+  `--notify-parent` is refused. A Codex parent waits in short calls
+  (`ccx wait TARGET --timeout 45`), repeating while the worker is busy.
+- **Questions end the turn.** `answer` starts a new turn; a `send` to a waiting
+  worker also counts as the answer.
+- **Compact** keeps the last reply, and the smaller context shows only after
+  the next turn. No cache rules apply.
+- **Not available:** `attach`, `fork`, `import`, `history`, `logs`, variables,
+  controllers, images, restricted permissions and `approve`/`reject`. Read
+  results with `peek` and `report`.
 
 ## Variables: structured state between workers
 

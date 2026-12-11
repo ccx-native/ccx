@@ -7,6 +7,7 @@ on your plan.
 
 You need Python 3.11+, Linux, macOS or WSL2, and Claude Code or Codex (or both)
 installed and logged in. Check that `claude` or `codex` starts on its own first.
+Google's Antigravity CLI (`agy`) is optional.
 
 ```bash
 uv tool install ccx-native
@@ -63,6 +64,20 @@ ccx wait "$C" && ccx report "$C"
 
 [Codex workers](codex.md) covers what's different.
 
+## An Antigravity worker
+
+With Google's `agy` CLI installed and signed in, `--engine agy` runs Gemini and
+the other models agy offers. `ccx models --engine agy` lists their ids:
+
+```bash
+G=$(ccx new --engine agy --model gemini-4-neon --cwd ~/myproject \
+      "List the test files and what each one covers")
+ccx wait "$G" && ccx report "$G"
+```
+
+These workers support the core commands and fewer extras.
+[Antigravity workers](agy.md) covers what's different.
+
 ## When a worker needs you
 
 Workers skip permission prompts by default. Use `--permissions restricted` to
@@ -80,8 +95,9 @@ ccx approve "$R"
 `ccx wait` exits with code 4 when the worker is waiting for input, `peek` shows
 the pending request, and `approve` (or `reject`) answers it.
 
-Questions a Claude worker asks (its multiple-choice question tool) are answered
-with `ccx answer`. [Permissions](permissions.md) has the details.
+Questions a Claude or Antigravity worker asks (its multiple-choice question
+tool) are answered with `ccx answer`. [Permissions](permissions.md) has the
+details.
 
 ## Let your agent drive it
 
@@ -121,5 +137,5 @@ ccx completely.
 - `ccx send` prints the handle and a `delivery_id:` line before the reply, and
   `ccx new --wait` a `worker:` line. In scripts, read replies with `ccx report`
   or use `--json`.
-- Every turn spends your Claude or Codex quota, including turns nobody watches.
-  `ccx usage` shows where you stand.
+- Every turn spends your Claude, Codex or Antigravity quota, including turns
+  nobody watches. `ccx usage` shows where you stand.

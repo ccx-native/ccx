@@ -16,6 +16,9 @@ ccx CLI / Python API / ccx rpc
    ├── Codex workers ──► codexd (python -m ccx.codex.daemon)   one per store
    │                        └── codex app-server --stdio       many native threads
    │
+   ├── Antigravity worker ──► python -m ccx.agy.turn           one process per turn
+   │                        └── agy acp                        exits with the turn
+   │
    └── notifications ─► notifyd (python -m ccx.notify)         one per store
                            wakes Codex parents when a worker's turn settles
 ```
@@ -28,6 +31,12 @@ ccx CLI / Python API / ccx rpc
 - **Codex:** one `codexd` per store drives one `codex app-server --stdio` and
   multiplexes every ccx-owned thread over it. `ccx attach` runs the real Codex
   TUI against that live thread (`codex resume --remote`).
+- **Antigravity:** nothing runs between turns. Each turn is one detached
+  process that holds the worker's `turn.lock`, starts `agy acp` (Agent Client
+  Protocol over stdio), resumes the conversation, and serves a socket for
+  `steer`, `stop` and `kill`. It writes the settled record last and releases the
+  lock. A reader that finds a busy record with a free lock settles the turn as
+  interrupted.
 - **Controllers:** `ccx controller run SCRIPT` starts a separate Python process
   that drives workers through the Python API and saves each `@task` result.
   `ccx shutdown` leaves controllers running; `ccx controller stop` ends one.
@@ -43,12 +52,13 @@ ccx CLI / Python API / ccx rpc
 | `ccx/ops/` | Engine-neutral operations that every surface (CLI, Python, RPC) shares: create, send, wait, report, fork, compact, cancel, input answers, conversation paging, event feeds. |
 | `ccx/claude/` | Everything Claude-specific: spawning the host (`spawn.py`), the host itself (`host/`: PTY, hooks, events, subagents), delivery receipts, transcript parsing, context, usage, attach. |
 | `ccx/codex/` | Everything Codex-specific: the daemon (`daemon/`), the app-server protocol, deliveries and evidence, reports, settle, attach, usage reads. |
+| `ccx/agy/` | Everything Antigravity-specific: the per-turn process (`turn.py`), the ACP client (`acp.py`), launching, observing and deliveries (`worker.py`), journals, usage reads, and `AgyClient`. `ccx/cli/agy.py` has its command handlers. |
 | `ccx/store/` | The on-disk store: the sealed root and generation (`root.py`), records and locks (`store.py`), worker identity and prefix discovery, paths, liveness. |
 | `ccx/notify/` | Parent notifications: registry, selection, settlement and delivery, and the daemon. |
 | `ccx/controllers/` | Python controllers (`controller.py`, `store.py`) and worker variables (`live_vars.py`, `live_vars_runner.py`). |
 | `ccx/rpc/` | The local JSON protocol: validation and dispatch (`local_rpc.py`), the `--serve` transport, socket checks, result views. |
 | `ccx/system/` | Platform and process helpers (Linux and macOS in `oslayer.py`), bounded previews, sanitizing. |
-| `ccx/workers.py`, `client.py`, `codex/client.py` | The public Python clients: engine-neutral `WorkerClient`, and the Claude and Codex clients under it. Types and errors are in `types.py`, `codex/types.py` and `errors.py`. |
+| `ccx/workers.py`, `client.py`, `codex/client.py`, `agy/client.py` | The public Python clients: engine-neutral `WorkerClient`, and the Claude, Codex and Antigravity clients under it. Types and errors are in `types.py`, `codex/types.py` and `errors.py`. |
 
 Where to add things:
 
@@ -57,6 +67,9 @@ Where to add things:
   Engine-only flags are refused in `cli/main.py` (`_native_handler`).
 - **An RPC operation:** `rpc/local_rpc.py`, calling the same `ops/` function.
 - **Engine behavior:** `claude/` or `codex/`, behind an `ops/` function.
+  Antigravity is routed differently: a wrapper at the end of `workers.py` sends
+  every public `WorkerClient` method with an `agy:` target to `AgyClient`, or
+  refuses it. A new method is refused for Antigravity until it is routed there.
 
 ## State on disk
 
@@ -71,6 +84,7 @@ $CCX_ROOT/
     owners/  claims/               who owns each worker id
     workers/claude/<worker-id>/    record, settings, host events, delivery receipts, host log
     workers/codex/<worker-id>/     record, turn evidence
+    workers/agy/<worker-id>/       record, turn.lock, per-turn logs, deliveries, events, conversation
     receipts/  semantic-deliveries/  delivery receipts by id
     variables/                     worker variables and the shell bridge files
     runtime-metadata/              daemon pid files, codexd.log, native-effect journals
@@ -82,7 +96,8 @@ $CCX_ROOT/
 ```
 
 The native engines keep their own data as usual: Claude Code under
-`~/.claude/` (ccx reads the transcripts there), Codex under `~/.codex/`.
+`~/.claude/` (ccx reads the transcripts there), Codex under `~/.codex/`, and
+agy under `~/.gemini/` (ccx writes nothing there).
 [What ccx changes on your machine](machine-changes.md) lists every file ccx
 writes outside its root.
 
@@ -114,6 +129,8 @@ writes outside its root.
 - **Codex depends on the app-server protocol**, which is still changing.
   `scripts/check_codex_protocol.py` compares the installed Codex's schema with
   the one ccx expects.
+- **Antigravity depends on `agy acp`**, and supports fewer operations than the
+  other engines; see [Antigravity workers](agy.md#not-supported).
 - **Local and single-user.** Workers run on this machine under your user; there
   is no remote mode. Linux and macOS are supported; on Windows use WSL.
 - **One machine per store.** Allow only one machine to use a store at a

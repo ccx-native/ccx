@@ -74,6 +74,19 @@ codex = CodexClient()
 | `usage(*, tokens=False)` | Codex plan usage, or with `tokens=True` token activity. |
 | `models(*, refresh=False)` | Codex's models as a `ModelCatalog`. |
 
+## AgyClient (Antigravity)
+
+```python
+from ccx import AgyClient
+agy = AgyClient()
+```
+
+`AgyClient` has the methods `WorkerClient` routes to for `agy:` workers, with
+the same dict results, so there is rarely a reason to use it directly. Two
+extras: `peek(w)` returns the state with the latest messages and tool calls, and
+`delivery_status(w, delivery_id)` looks up a send, steer or compact without
+sending anything.
+
 ## Known limitations
 
 - Field names can differ from `WorkerClient` results.

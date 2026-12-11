@@ -1,7 +1,8 @@
 # Permissions
 
 Workers skip permission prompts by default. Restricted mode enables approval
-requests. Claude workers can also wait for questions and MCP forms.
+requests on Claude and Codex. Claude workers can also wait for questions and
+MCP forms, and Antigravity workers for questions.
 
 ## Full and restricted
 
@@ -9,6 +10,10 @@ requests. Claude workers can also wait for questions and MCP forms.
 |---|---|---|
 | `--permissions full` (default) | `--dangerously-skip-permissions` | sandbox `danger-full-access`, approval policy `never` |
 | `--permissions restricted` | Claude Code's normal permission prompts, sent to ccx | sandbox `workspace-write`, approval policy `on-request` |
+
+Antigravity workers always run with full permissions (`agy` is started with
+`--dangerously-skip-permissions`, and ccx allows any request agy still makes).
+`--permissions restricted` is refused for them.
 
 With full permissions a worker can read, write and run anything your user can,
 not only inside its folder; `--cwd` sets where it starts, it doesn't confine it.
@@ -46,9 +51,9 @@ On Codex, follow up with `ccx wait`.
 
 ## Questions
 
-A Claude worker can ask a multiple-choice question (Claude Code's question
-tool), even with full permissions: it's a question, not a permission. Answer
-with an option label or free text:
+A Claude or Antigravity worker can ask a multiple-choice question (its
+question tool), even with full permissions: it's a question, not a permission.
+Answer with an option label or free text:
 
 ```bash
 ccx answer "$W" "Use PostgreSQL" --wait
@@ -57,6 +62,9 @@ ccx answer "$W" --option 1 "Alpha" --option 2 "Beta"   # several questions at on
 
 `ccx peek "$W" --status --json` shows the pending question and its options under
 `waiting_for`.
+
+On Antigravity the question ends the turn, and the answer starts a new one. A
+plain `ccx send` there counts as a free-text answer.
 
 ## MCP forms
 
@@ -75,9 +83,9 @@ URL form, `--accept` confirms you completed it.
 
 ## From Python and RPC
 
-`WorkerClient.approve()` and `reject()` work on both engines; Claude questions
-and MCP forms are answered with `WorkerClient.answer()` and
-`respond_elicitation()`. RPC has `input.answer`, `input.decide` and
+`WorkerClient.approve()` and `reject()` work on Claude and Codex. Questions
+(Claude and Antigravity) are answered with `WorkerClient.answer()`, and Claude's
+MCP forms with `respond_elicitation()`. RPC has `input.answer`, `input.decide` and
 `input.respond`, each sent once per `response_id`. See the
 [Python API](python/README.md) and [RPC](rpc/README.md).
 
@@ -86,8 +94,9 @@ and MCP forms are answered with `WorkerClient.answer()` and
 - **Unanswered requests time out.** A Claude permission request, question or
   form left alone for 6 hours (`CCX_PERMISSION_HOOK_TIMEOUT_S`) is denied or
   cancelled, and the turn continues.
-- **Questions and MCP forms are Claude-only.** Codex's own questions to the user
-  are declined.
+- **Codex has no questions, and MCP forms are Claude-only.** Codex's own
+  questions to the user are declined.
+- **Antigravity has no restricted mode,** so nothing there asks for approval.
 - **Some Claude prompts can only be answered in the terminal.** Claude Code's own
   safety checks (for example a risky `rm`) ask in its terminal without a request
   id. `ccx peek` shows them; answer with `ccx attach`. Claude denies them by
