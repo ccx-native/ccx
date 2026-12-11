@@ -159,7 +159,8 @@ class AgyClient:
             raise InvalidRequest("answer: answer text is empty", short=owner.short)
         turn = aw.start_turn(self._store, owner, question_answer_message(answers),
                              delivery_id=delivery_id, kind="answer",
-                             answers_request_id=pending["request_id"])
+                             answers_request_id=pending["request_id"],
+                             answer_text="\n".join(answers.values()))
         return {**self._send_result(owner, turn, wait, timeout),
                 "request_id": pending["request_id"]}
 

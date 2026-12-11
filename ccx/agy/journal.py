@@ -155,10 +155,19 @@ _STATUS = {"in_progress": "in-progress", "completed": "completed", "failed": "fa
            "pending": "pending", "cancelled": "cancelled"}
 
 
-def user_item(delivery_id: str, text: str, prompt_kind: str) -> dict:
+def user_item(delivery_id: str, text: str, prompt_kind: str,
+              answer_text: str | None = None) -> dict:
+    """A prompt as sent. A turn's own prompt (not a steer) also carries
+    ``turnKind`` (prompt, answer or compact) and, for an answer, the answer
+    alone in ``answerText``: its prompt names each question for agy."""
     from ccx.ops.conversation import _item
+    extra: dict[str, Any] = {}
+    if ORIGINS.get(prompt_kind) == "ccx-start":
+        extra["turnKind"] = prompt_kind
+        if isinstance(answer_text, str):
+            extra["answerText"] = answer_text
     return _item("user-text", "session/prompt", delivery_id, text=text,
-                 clientId=delivery_id, origin=ORIGINS.get(prompt_kind))
+                 clientId=delivery_id, origin=ORIGINS.get(prompt_kind), **extra)
 
 
 def assistant_item(item_id: str, text: str, model: str | None) -> dict:
@@ -411,6 +420,7 @@ def conversation_document(store, owner, record: dict, *, state: str | None,
                 kind = value.get("type")
                 if kind == "turn-start":
                     turn["startedAt"] = conv._iso_ms(value.get("ts_ms"))
+                    turn["kind"] = value.get("kind") or "prompt"  # agy only
                 elif kind == "turn-end":
                     turn["status"] = value.get("status")
                     turn["completedAt"] = conv._iso_ms(value.get("ts_ms"))

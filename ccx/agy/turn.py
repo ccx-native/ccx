@@ -515,8 +515,10 @@ class TurnRun:
                 except OSError:
                     pass  # the turn log still lists it
                 from ccx.agy import journal
+                answer = (self.start_answers or {}).get("text") if kind == "answer" else None
                 self.journal.record(journal.record_line(
-                    self.turn_id, delivery_id, [journal.user_item(delivery_id, text, kind)]))
+                    self.turn_id, delivery_id,
+                    [journal.user_item(delivery_id, text, kind, answer_text=answer)]))
                 self.journal.event("delivery_changed", turn_id=self.turn_id,
                                    delivery_id=delivery_id, status="sent")
                 self.client.start(pending, {

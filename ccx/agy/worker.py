@@ -459,7 +459,8 @@ def _delivery_unknown(owner, delivery_id: str, state: str) -> DeliveryRejected:
 def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
                kind: str = "prompt", caps: dict | None = None,
                cap_group: str | None = None,
-               answers_request_id: str | None = None) -> dict:
+               answers_request_id: str | None = None,
+               answer_text: str | None = None) -> dict:
     """Start one turn for an idle worker, or report this delivery if it exists.
 
     Refused while another turn runs. Under the worker's lock: a delivery id
@@ -471,6 +472,8 @@ def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
     A worker waiting on a question takes any prompt as its answer and the
     question is cleared; ``answers_request_id`` (from ``answer``) must name
     that question. A compact is refused there: it would answer the question.
+    ``answer_text`` is the answer alone, kept for readers of the conversation
+    (the prompt itself names each question).
     """
     if not isinstance(text, str) or not text.strip():
         raise InvalidRequest("prompt text is required")
@@ -552,7 +555,9 @@ def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
                            # written to agy; every settle path can restore it.
                            **({"answers": {"requestId": question.get("requestId"),
                                            "freeText": answers_request_id is None,
-                                           "question": question}}
+                                           "question": question,
+                                           **({"text": answer_text}
+                                              if answer_text is not None else {})}}
                               if question else {}),
                            **({"caps": caps, "capGroup": cap_group} if caps else {})})
         from ccx.store.root import RecordConflict

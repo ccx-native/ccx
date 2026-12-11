@@ -1309,6 +1309,28 @@ def _after_settle(client, worker, ended=1, **kwargs):
     return client.events(worker, limit=200, **kwargs)
 
 
+def test_turn_prompts_carry_their_kind_and_an_answer_its_text(agy):
+    worker = _new(agy, "question", wait=True, timeout=30)["worker"]
+    agy.client.answer(worker, options=[(1, "blue")], wait=True, timeout=30)
+    agy.client.compact(worker, wait=True, timeout=30)
+    agy.client.send(worker, "sleep:3", wait=False)
+    assert _wait_until(_tool_running(agy, worker))
+    agy.client.steer(worker, "and then stop", delivery_id="d-steer")
+    agy.client.wait(worker, timeout=30)
+
+    prompts = [item for record in agy.client.conversation_page(worker)["records"]
+               for item in record["items"] if item["kind"] == "user-text"]
+    assert [item.get("turnKind") for item in prompts] == [
+        "prompt", "answer", "compact", "prompt", None]  # a steer is not a turn
+    answer = prompts[1]
+    assert answer["answerText"] == "blue"
+    assert answer["text"].startswith("User provided answer")  # what agy received
+    assert not any("answerText" in item for item in prompts if item is not answer)
+    turns = agy.client.conversation(worker)["turns"]
+    assert [turn["kind"] for turn in turns] == ["prompt", "answer", "compact", "prompt"]
+    assert turns[1]["input"][0]["answerText"] == "blue"
+
+
 def test_a_turn_ending_on_a_question_waits_for_an_answer(agy):
     from ccx.errors import DeliveryRejected
     from ccx.workers import WorkerClient
