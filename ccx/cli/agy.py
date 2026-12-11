@@ -13,7 +13,7 @@ SUPPORTED = frozenset({
     "context", "models", "steer", "compact", "usage", "answer",
 })
 # Commands the shared code runs for agy targets too (mixed engines allowed).
-SHARED = frozenset({"report", "events", "follow"})
+SHARED = frozenset({"report", "history", "events", "follow"})
 
 
 def _emit(value) -> None:

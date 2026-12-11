@@ -393,14 +393,6 @@ def conversation_document(store, owner, record: dict, *, state: str | None,
     requested = conv._requested_label(max_tool_result_bytes)
     counters = conv._Counters()
     turns: dict[str, dict] = {}
-    order: list[str] = []
-
-    def turn_for(turn_id):
-        if turn_id not in turns:
-            turns[turn_id] = conv._turn(len(order) + 1, turn_id)
-            turns[turn_id]["status"] = None
-            order.append(turn_id)
-        return turns[turn_id]
 
     path = _path(store, owner.worker_id, CONVERSATION)
     try:
@@ -412,12 +404,18 @@ def conversation_document(store, owner, record: dict, *, state: str | None,
             for line in handle:
                 if not line.endswith(b"\n"):
                     break
-                value = _loads(line)
-                if value is None:
+                value = _loads(line) or {}
+                turn_id, kind = value.get("turn_id"), value.get("type")
+                if (not isinstance(turn_id, str) or not turn_id
+                        or kind not in ("turn-start", "record", "turn-end")):
                     counters.malformed += 1
                     continue
-                turn = turn_for(value.get("turn_id"))
-                kind = value.get("type")
+                # Appends can fail independently. Number each turn at its first
+                # surviving line, even if only its turn-end made it to disk.
+                if turn_id not in turns:
+                    turns[turn_id] = conv._turn(len(turns) + 1, turn_id)
+                    turns[turn_id]["status"] = None
+                turn = turns[turn_id]
                 if kind == "turn-start":
                     turn["startedAt"] = conv._iso_ms(value.get("ts_ms"))
                     turn["kind"] = value.get("kind") or "prompt"  # agy only
@@ -433,7 +431,9 @@ def conversation_document(store, owner, record: dict, *, state: str | None,
                             item = _bounded_item(item, max_tool_result_bytes, counters)
                         if item.get("truncations"):
                             counters.truncated += 1  # cut when it was stored
-                        bucket = "input" if item.get("kind") in ("user-text",) else "output"
+                        bucket = "input" if item.get("kind") == "user-text" else "output"
+                        if bucket == "input" and item.get("turnKind"):
+                            turn.setdefault("kind", item["turnKind"])
                         conv._place(turn, bucket, dict(item))
     binding = record.get("agySession") if isinstance(record.get("agySession"), dict) else {}
     return conv._document(
@@ -441,5 +441,5 @@ def conversation_document(store, owner, record: dict, *, state: str | None,
                 "nativeSessionId": binding.get("sessionId"), "cwd": record.get("cwd"),
                 "requestedModel": (record.get("createArgs") or {}).get("model"),
                 "observedModel": record.get("resolvedModel")},
-        state=state, turns=[turns[turn_id] for turn_id in order],
+        state=state, turns=list(turns.values()),
         requested=requested, counters=counters, artifacts=[])

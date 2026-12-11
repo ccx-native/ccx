@@ -267,6 +267,20 @@ def _project_item(item: dict, base: dict, cron: dict | None) -> Message | None:
     return None  # attachments, reasoning summaries, bookkeeping: not shown
 
 
+def _project_agy_item(turn: dict, item: dict, base: dict) -> Message | None:
+    if turn.get("kind") == "compact" and item.get("kind") != "error":
+        # The prompt and ACP reply represent one boundary. Neither is a summary.
+        first = (turn.get("input") or turn["output"])[0]
+        return Message(**base, role="compact") if item is first else None
+    if item.get("kind") != "user-text":
+        return _project_item(item, base, None)
+    role = "steer" if item.get("origin") == "ccx-steer" else "user"
+    text = item.get("answerText")
+    if not isinstance(text, str):
+        text = item.get("text")
+    return Message(**base, role=role, text=text if isinstance(text, str) else "")
+
+
 def project(doc: dict, *, name: str | None = None) -> History:
     """Map one normalized document to the history message model."""
     worker = doc.get("worker") or {}
@@ -284,7 +298,10 @@ def project(doc: dict, *, name: str | None = None) -> History:
                 cron = native        # its prompt is the next user row
                 continue
             base = {"turn": seq, "n": item.get("ordinal"), "ts": _epoch_ms(item.get("startedAtMs"))}
-            message = _project_item(item, base, cron)
+            if worker.get("engine") == "agy":
+                message = _project_agy_item(t, item, base)
+            else:
+                message = _project_item(item, base, cron)
             if item.get("kind") == "user-text":
                 cron = None
             if message is not None:
@@ -311,7 +328,7 @@ def _label_turn(turn: Turn, engine: str | None) -> None:
     prompted = False
     for m in turn.messages:
         if m.role in ("user", "notify", "command"):
-            if prompted and m.role == "user":
+            if engine != "agy" and prompted and m.role == "user":
                 m.role = "steer"
             prompted = True
     texts = [m for m in turn.messages if m.role == "assistant"]

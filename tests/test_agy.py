@@ -1221,8 +1221,7 @@ def test_send_options_other_engines_offer_are_refused(agy):
 def test_cli_refuses_unsupported_commands_for_agy(agy, capsys):
     from ccx.cli.main import main
     worker = agy.client.create(cwd=agy.cwd)["worker"]
-    for argv in (["logs", worker],
-                 ["history", worker], ["attach", worker],
+    for argv in (["logs", worker], ["attach", worker],
                  ["approve", worker], ["reject", worker],
                  ["fork", worker], ["vars", worker], ["notify", worker],
                  ["reconcile", worker, "--delivery-id", "x"]):
@@ -1230,6 +1229,73 @@ def test_cli_refuses_unsupported_commands_for_agy(agy, capsys):
             main(argv)
         assert exited.value.code == 1, argv
         assert f"{argv[0]} is not supported for agy workers" in capsys.readouterr().err
+
+
+def test_cli_agy_history(agy, capsys):
+    from ccx.agy import journal
+    from ccx.cli.main import main
+
+    worker = agy.client.create(cwd=agy.cwd)["worker"]
+    log = journal.Journal(agy.store, agy.store.resolve(worker).worker_id)
+    for kind, items in [
+        ("prompt", [journal.user_item("d1", "first", "prompt"),
+                    journal.assistant_item("a1", "working", None),
+                    journal.user_item("s", "change course", "steer"),
+                    journal.assistant_item("a2", "done", None)]),
+        ("answer", [journal.user_item("d2", "question wrapper", "answer", "blue")]),
+        ("compact", [journal.user_item("d3", "/compact", "compact"),
+                     journal.assistant_item("a3", "internal reply", None)]),
+    ]:
+        log.record({"type": "turn-start", "turn_id": kind, "kind": kind, "ts_ms": 1000})
+        for item in items:
+            log.record(journal.record_line(kind, item["id"], [item]))
+        log.record({"type": "turn-end", "turn_id": kind, "status": "completed", "ts_ms": 2000})
+
+    def history(*args):
+        main(["history", worker, *args])
+        return capsys.readouterr().out
+
+    outline = history()
+    assert "U: first" in outline and ".2 U+: change course" in outline and ".3 A*: done" in outline
+    assert "U: blue" in outline and "latest compaction #3.0" in outline
+    for view in (outline, history("--view", "trace", "--full")):
+        assert view.count("══ #3.0 compaction") == 1
+        assert "/compact" not in view and "internal reply" not in view and "wrapper" not in view
+    assert "#1.2 U+" in history("--turns", "1.2")
+    assert history("--turns", "2.0").strip().endswith("blue")
+    assert "(no summary text)" in history("--turns", "3.0")
+    assert "0 hits" in history("--grep", "wrapper|internal reply|/compact")
+    assert "#2.0" in history("--grep", "blue", "--role", "user")
+    assert "1 compactions" in history("--view", "map")
+    assert agy.client.conversation(worker)["turns"][1]["input"][0]["text"] == "question wrapper"
+
+
+def test_agy_history_numbers_first_surviving_line_of_each_turn(agy, capsys):
+    from ccx.agy import journal
+    from ccx.cli.main import main
+
+    worker = agy.client.create(cwd=agy.cwd)["worker"]
+    log = journal.Journal(agy.store, agy.store.resolve(worker).worker_id)
+    log.record({"type": "turn-start", "turn_id": "one", "kind": "prompt"})
+    log.record({"type": "turn-end", "turn_id": "one", "status": "completed"})
+    # A damaged line must not take a turn number. Appends can fail separately.
+    log.record({"type": "turn-end", "turn_id": None})
+    log.record(journal.record_line("two", "p", [journal.user_item("p", "/compact", "compact")]))
+    log.record(journal.record_line("two", "a", [journal.assistant_item("a", "hidden", None)]))
+    log.record({"type": "turn-end", "turn_id": "two", "status": "completed"})
+    log.record({"type": "turn-end", "turn_id": "three", "status": "interrupted"})
+    log.record({"type": "turn-start", "turn_id": "four", "kind": "prompt"})
+    log.record(journal.record_line("four", "s", [journal.user_item("s", "only steer", "steer")]))
+
+    doc = agy.client.conversation(worker)
+    assert doc["completeness"]["status"] == "partial"
+    assert [(t["turnId"], t["sequence"]) for t in doc["turns"]] == [
+        ("one", 1), ("two", 2), ("three", 3), ("four", 4)]
+    assert doc["turns"][1]["kind"] == "compact"
+    main(["history", worker, "--turns", "2,4"])
+    out = capsys.readouterr().out
+    assert "══ #2.0 compaction" in out and "hidden" not in out
+    assert "━━ #4 " in out and "[.0 U+] only steer" in out
 
 
 def test_cli_send_report_list_peek(agy, capsys):
