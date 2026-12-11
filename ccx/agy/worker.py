@@ -320,18 +320,21 @@ def _record_interrupted(store, owner, turn_id: str | None) -> None:
     deliveries: list[dict] = []
     resolved = None
     answers = None
+    kind = "prompt"
     if turn_id:
         deliveries = _settle_lost_deliveries(store, owner, turn_id)
         start = _read_start(store, owner, turn_id)
+        kind = start.get("kind") or "prompt"
         answers = start.get("answers") if isinstance(start.get("answers"), dict) else None
         patches["lastTurn"] = {
-            "turnId": turn_id, "status": "interrupted", "completedAtMs": now,
+            "turnId": turn_id, "kind": kind, "status": "interrupted", "completedAtMs": now,
             "error": error, "deliveries": deliveries,
         }
-        patches["lastTurnAt"] = now
-        patches["lastReport"] = {"turnId": turn_id, "completedAt": now,
-                                 "status": "interrupted", "text": "",
-                                 "earlierAnswers": []}
+        if kind != "compact":  # a compact keeps the last reply and its time
+            patches["lastTurnAt"] = now
+            patches["lastReport"] = {"turnId": turn_id, "completedAt": now,
+                                     "status": "interrupted", "text": "",
+                                     "earlierAnswers": []}
         question = record.get("pendingQuestion") or (answers or {}).get("question")
         if answers is not None and isinstance(question, dict):
             first = next((row["status"] for row in deliveries
@@ -347,7 +350,7 @@ def _record_interrupted(store, owner, turn_id: str | None) -> None:
     store.mutate_record(owner.worker, patches=patches,
                         expect={"lifecycle.state": "busy",
                                 "lifecycle.activeTurnId": turn_id})
-    if turn_id:
+    if turn_id and "lastReport" in patches:
         try:
             write_json_atomic(paths.turn_report_path(owner.worker_id, turn_id, store),
                               {**patches["lastReport"], "error": error})
@@ -360,8 +363,11 @@ def _record_interrupted(store, owner, turn_id: str | None) -> None:
     if resolved is not None:
         events.event("input_resolved", turn_id=turn_id, request_id=answers.get("requestId"),
                      request_kind="question", decision=resolved)
-    events.event("turn_ended", turn_id=turn_id, outcome="interrupted",
-                  status="interrupted", error=error)
+    if kind == "compact":
+        events.event("compact_ended", turn_id=turn_id, outcome="unknown")
+    else:
+        events.event("turn_ended", turn_id=turn_id, outcome="interrupted",
+                      status="interrupted", error=error)
     events.event("state", **{"from": "busy", "to": patches["lifecycle.state"]})
 
 
@@ -484,7 +490,7 @@ def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
             raise DeliveryRejected(
                 f"agy worker {owner.short} is busy; steer it, or wait and send again",
                 short=owner.short, reason="busy", state="busy", refusal="busy",
-                delivery_id=delivery_id, delivery_status="prepared")
+                delivery_id=delivery_id, delivery_status="rejected")
         record = store.record(owner.worker)
         lifecycle = record.get("lifecycle") or {}
         if lifecycle.get("state") == "busy":
@@ -514,7 +520,7 @@ def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
                 f"{answers_request_id}; nothing was sent",
                 short=owner.short, reason="stale_request", state=previous_state,
                 refusal="stale_request", delivery_id=delivery_id,
-                delivery_status="prepared")
+                delivery_status="rejected")
         turn_id = str(uuid.uuid4())
         now = _now_ms()
         delivery = {
@@ -619,6 +625,7 @@ def last_turn_view(record: dict, interrupted_turn_id: str | None = None) -> dict
     if not isinstance(last, dict):
         return None
     return {"turn_id": last.get("turnId"), "turn_ref": turn_ref(last.get("turnId")),
+            "kind": last.get("kind") or "prompt",
             "status": last.get("status"), "error": last.get("error"),
             "stop_reason": last.get("stopReason"),
             "completed_at_ms": last.get("completedAtMs"),
@@ -686,7 +693,8 @@ def report(store, owner, *, max_chars: int | None = None,
             notes.append(f"last turn {last.get('status')}: {last.get('error')}")
     else:
         text, status = rep.get("text") or "", rep.get("status") or "completed"
-        if last and last.get("turnId") != rep.get("turnId") and last.get("status"):
+        if (last and last.get("turnId") != rep.get("turnId") and last.get("status")
+                and last.get("kind") != "compact"):
             notes.append(f"the latest turn {last.get('status')} without a reply"
                          + (f": {last.get('error')}" if last.get("error") else ""))
     truncated = max_chars is not None and len(text) > max_chars

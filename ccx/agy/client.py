@@ -148,7 +148,8 @@ class AgyClient:
             raise DeliveryRejected(
                 f"answer rejected: stale_request (expected {request_id!r}, "
                 f"pending {pending['request_id']!r})",
-                short=owner.short, reason="stale_request", state="waiting")
+                short=owner.short, reason="stale_request", state="waiting",
+                refusal="stale_request", delivery_status="rejected")
         answers, error = question_answer_map(
             pending["native"].get("questions") or [], text=text, options=options,
             text_answers=text_answers)

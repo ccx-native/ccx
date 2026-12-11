@@ -844,8 +844,9 @@ class TurnRun:
         report = bounded_report(answers)
         deliveries = [{"deliveryId": key, "status": value.get("status")}
                       for key, value in self.deliveries.items()]
+        compact = self.kind == "compact"
         last_turn = {
-            "turnId": self.turn_id, "status": status, "error": error,
+            "turnId": self.turn_id, "kind": self.kind, "status": status, "error": error,
             "startedAtMs": self.started_ms, "completedAtMs": now,
             "durationMs": now - self.started_ms,
             "stopReason": next((facts.get("stopReason") for facts in
@@ -865,20 +866,21 @@ class TurnRun:
             "lifecycle.turnPid": None, "lifecycle.turnStart": None,
             "pendingQuestion": question,
         }
-        patches: dict[str, Any] = {
-            **lifecycle, "lastTurn": last_turn, "lastTurnAt": now,
-            # Always this turn's reply, even empty: no reader may take an
-            # earlier turn's text for this one.
-            "lastReport": {"turnId": self.turn_id, "completedAt": now,
-                           "status": status, **report},
-        }
+        patches: dict[str, Any] = {**lifecycle, "lastTurn": last_turn}
+        if not compact:
+            # A conversation turn's reply, even empty: no reader may take an
+            # earlier turn's text for this one. A compact is no conversation
+            # turn: the last reply and its time stay.
+            patches.update({"lastTurnAt": now,
+                            "lastReport": {"turnId": self.turn_id, "completedAt": now,
+                                           "status": status, **report}})
         if self.context is not None:
             patches["context"] = {**self.context, "state": "idle"}
         if self.resolved_model:
             patches["resolvedModel"] = self.resolved_model
         # Conversation first: a reader of the settled record finds the turn's lines.
         self._record_settle(status, error, now, question if new_question else None)
-        increments = {"stats.turns": 1} if delivered else {}
+        increments = {"stats.turns": 1} if delivered and not compact else {}
         for key, value in self.usage_totals.items():
             if value:
                 increments[f"stats.{key}"] = value
@@ -904,15 +906,17 @@ class TurnRun:
             # Leave a settled record whatever happened to the full one.
             self.mark("settle-write-failed", error=repr(exc))
             note = f"the turn's record could not be written in full: {exc}"
-            self.patch({
-                **lifecycle, "lifecycle.lastError": error or note, "lastTurnAt": now,
-                "lastTurn": {"turnId": self.turn_id, "status": status,
+            minimal = {
+                **lifecycle, "lifecycle.lastError": error or note,
+                "lastTurn": {"turnId": self.turn_id, "kind": self.kind, "status": status,
                              "error": error or note, "completedAtMs": now,
                              "deliveries": deliveries},
-                "lastReport": {"turnId": self.turn_id, "completedAt": now,
-                               "status": status, "text": "", "earlierAnswers": [],
-                               "note": note},
-            })
+            }
+            if not compact:
+                minimal.update({"lastTurnAt": now, "lastReport": {
+                    "turnId": self.turn_id, "completedAt": now, "status": status,
+                    "text": "", "earlierAnswers": [], "note": note}})
+            self.patch(minimal)
         # Events last: whoever reacts to them finds the record settled.
         self._journal_settle(status, error, final_state,
                              question if new_question else None, resolved)
@@ -1003,9 +1007,12 @@ class TurnRun:
                 native_request_id=question["toolCallId"],
                 request={"kind": "question", "turnId": self.turn_id,
                          "questions": question["questions"]})
-        self.journal.event("turn_ended", turn_id=self.turn_id,
-                           outcome=FEED_OUTCOME.get(status, "unknown"), status=status,
-                           error=error)
+        if self.kind != "compact":
+            # A compact reports only compact_started/compact_ended, as
+            # Claude's does: followers must not see a finished user turn.
+            self.journal.event("turn_ended", turn_id=self.turn_id,
+                               outcome=FEED_OUTCOME.get(status, "unknown"), status=status,
+                               error=error)
         self.journal.event("state", **{"from": "busy", "to": final_state})
 
     def shutdown(self) -> None:
@@ -1050,7 +1057,8 @@ class TurnRun:
         self.journal.record({"type": "turn-start", "turn_id": self.turn_id,
                              "ts_ms": self.started_ms, "kind": kind})
         self.journal.event("state", **{"from": start.get("fromState") or "idle", "to": "busy"})
-        self.journal.event("turn_started", turn_id=self.turn_id, kind=kind)
+        if kind != "compact":
+            self.journal.event("turn_started", turn_id=self.turn_id, kind=kind)
         self.start_delivery_id = delivery_id
         self.start_answers = start.get("answers") if isinstance(start.get("answers"), dict) else None
         if kind == "compact":

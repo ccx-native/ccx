@@ -249,6 +249,8 @@ def test_send_while_busy_is_refused_and_stop_cancels(agy):
     with pytest.raises(DeliveryRejected) as refused:
         agy.client.send(worker, "again")
     assert refused.value.refusal == "busy"
+    # Nothing was written: "rejected", as for the other engines.
+    assert refused.value.delivery_status == "rejected"
     stopped = agy.client.stop(worker)
     assert stopped["requested"] and stopped["accepted"]
     result = agy.client.wait(worker, timeout=20)
@@ -655,6 +657,40 @@ def test_compact_is_a_turn_that_sends_slash_compact(agy):
         agy.client.compact(worker)
     agy.client.stop(worker)
     agy.client.wait(worker, timeout=20)
+
+
+def test_a_compact_is_not_a_conversation_turn(agy):
+    """It keeps the last reply and its time, says it was a compact, and its
+    events are compact.* only: no follower sees a finished user turn."""
+    from ccx.workers import WorkerClient
+    worker = _new(agy, "hello", wait=True, timeout=30)["worker"]
+    owner = agy.store.resolve(worker)
+    before = agy.store.record(owner.worker)
+    cursor = WorkerClient().events(worker, tail=0)["next_cursor"]
+    WorkerClient().compact(worker, operation_id="op-k")
+    record = agy.store.record(owner.worker)
+    assert record["lastTurnAt"] == before["lastTurnAt"]
+    assert record["lastReport"] == before["lastReport"]
+    assert record["stats"]["turns"] == before["stats"]["turns"]
+    assert record["lastTurn"]["kind"] == "compact" and record["lastTurn"]["status"] == "completed"
+    assert agy.client.status(worker)["last_turn_at"] == before["lastTurnAt"]
+    report = agy.client.report(worker)
+    assert report["text"] == "echo: hello" and report["note"] is None
+    assert agy.client.peek(worker)["last_turn"]["kind"] == "compact"
+
+    def settled():
+        page = WorkerClient().events(worker, after=cursor, limit=50)
+        return page if page["events"] and page["events"][-1]["kind"] == "state" else None
+    assert _wait_until(settled, 10)
+    kinds = [event["kind"] for event in settled()["events"]]
+    assert "compact.started" in kinds and "compact.ended" in kinds
+    assert "turn.started" not in kinds and "turn.ended" not in kinds
+    # The next real turn moves them again.
+    agy.client.send(worker, "after", wait=True, timeout=30)
+    record = agy.store.record(owner.worker)
+    assert record["lastTurnAt"] > before["lastTurnAt"]
+    assert record["lastTurn"]["kind"] == "prompt"
+    assert agy.client.report(worker)["text"] == "echo: after"
 
 
 def test_usage_reads_agy_groups(agy, monkeypatch):
@@ -1248,8 +1284,9 @@ def test_a_turn_ending_on_a_question_waits_for_an_answer(agy):
         pending["request_id"]
     assert agy.client.peek(worker)["pending_input"]["request_id"] == pending["request_id"]
     assert WorkerClient().capabilities("agy")["answer_question"] is True
-    with pytest.raises(DeliveryRejected, match="stale_request"):
+    with pytest.raises(DeliveryRejected, match="stale_request") as stale:
         agy.client.answer(worker, "red", request_id="other")
+    assert stale.value.delivery_status == "rejected"
     answered = WorkerClient().answer(worker, options=[(1, "red")], wait=True, timeout=30)
     assert answered["request_id"] == pending["request_id"]
     assert "Question: Pick a color\nAnswer: red" in answered["reply"]
