@@ -234,7 +234,10 @@ def _open_dir(root: Path, *parts: str, create: bool = False) -> Iterator[int]:
                 os.close(held)
 
 
-def _read_json(fd: int, name: str, *, max_bytes: int = _FILE_LIMIT) -> dict | None:
+def _read_json(
+    fd: int, name: str, *, max_bytes: int = _FILE_LIMIT,
+    source_stat: list[os.stat_result] | None = None,
+) -> dict | None:
     """Read one consistent live-store inode, even during atomic replacement.
 
     The strict `_read_bounded_at` deliberately rejects a
@@ -242,6 +245,8 @@ def _read_json(fd: int, name: str, *, max_bytes: int = _FILE_LIMIT) -> dict | No
     atomically replace that pathname: an already-open old inode is a valid
     immutable snapshot. Verify only that same open fd remains internally
     consistent. Sealed-manifest reads also require the pathname to stay fixed.
+    A cache caller can request the actual read inode's stat. A ctime change
+    still permits the read but prevents caching that version.
     """
     try:
         # O_NONBLOCK prevents a substituted FIFO from blocking *before* fstat
@@ -295,6 +300,8 @@ def _read_json(fd: int, name: str, *, max_bytes: int = _FILE_LIMIT) -> dict | No
         raise StorageIntegrityError("malformed JSON in owned store") from exc
     if not isinstance(val, dict):
         raise StorageIntegrityError("owned store JSON must be an object")
+    if source_stat is not None and before.st_ctime_ns == after.st_ctime_ns:
+        source_stat.append(after)
     return val
 
 

@@ -6,8 +6,11 @@ import re
 import stat
 import time
 from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
+from threading import Lock
 from typing import Callable, Iterator, Mapping
 from uuid import uuid4, uuid5, NAMESPACE_URL
 from ccx.store.liveness import recorded_host_loaded
@@ -248,6 +251,55 @@ def _check_instance_mode(root: Path) -> None:
         raise GenerationUnavailable(refused)
 
 
+class _InventoryJson:
+    """Bounded reuse of decoded owner and record files within one generation."""
+
+    def __init__(self) -> None:
+        self._files: dict[tuple[str, str], tuple[tuple, dict]] = {}
+        self._bytes = 0
+        self._lock = Lock()
+
+    @staticmethod
+    def _stamp(st: os.stat_result) -> tuple:
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+                st.st_uid, st.st_mode)
+
+    def retain(self, owners: set[str]) -> None:
+        with self._lock:
+            for key in list(self._files):
+                if key[0] not in owners:
+                    old, _ = self._files.pop(key)
+                    self._bytes -= old[2]
+
+    def read(self, fd: int, name: str, owner_name: str) -> dict | None:
+        key = (owner_name, name)
+        with self._lock:
+            cached = self._files.get(key)
+        if cached is not None:
+            try:
+                # The matching stat must describe the same private, regular
+                # inode previously validated by _read_json. Resolve from the
+                # current pinned directory, without following a symlink.
+                if self._stamp(os.stat(name, dir_fd=fd, follow_symlinks=False)) == cached[0]:
+                    return cached[1]
+            except OSError:
+                pass  # The ordinary reader owns missing/unsafe diagnostics.
+        source_stat: list[os.stat_result] = []
+        value = _read_json(fd, name, source_stat=source_stat)
+        with self._lock:
+            previous = self._files.pop(key, None)
+            if previous is not None:
+                self._bytes -= previous[0][2]
+            # Keep admitted entries in oversize fleets. Evicting on every
+            # miss would cycle the entire cache during a sorted scan.
+            if (value is not None and source_stat and len(self._files) < 8192
+                    and self._bytes + source_stat[0].st_size <= 16 * 1024 * 1024):
+                stamp = self._stamp(source_stat[0])
+                self._files[key] = (stamp, value)
+                self._bytes += stamp[2]
+        return value
+
+
 class GenerationStore:
     """ACTIVE backend pinned to one sealed generation; never hot-switches."""
 
@@ -283,6 +335,11 @@ class GenerationStore:
         self.root = pointer.root
         self.generation = pointer.generation
         self._gen_parts = ("identity", "generations", self.generation)
+        self._inventory_seen = False
+
+    @cached_property
+    def _inventory_json(self) -> _InventoryJson:
+        return _InventoryJson()
 
     def revalidate(self) -> None:
         current = inspect_generation(self.root)
@@ -398,6 +455,13 @@ class GenerationStore:
                 parent_owner, _ = self._owned(parent)
                 parent = parent_owner.worker
         rows: list[dict] = []
+        # A one-shot CLI invocation gets no benefit from retaining the scan.
+        # Full record exports also stay uncached so callers own their documents.
+        inventory = None
+        if records is None:
+            if self._inventory_seen:
+                inventory = self._inventory_json
+            self._inventory_seen = True
         # ONE shared lease and ONE pinned fd per directory for the whole bounded
         # scan. Per-row leases and root-anchored path walks cost ~30 open()
         # calls and three generation inspections per owner (seconds per list
@@ -412,10 +476,13 @@ class GenerationStore:
                                if entry.name.endswith(".json"))
             if len(names) > max_owners:
                 raise StorageIntegrityError("owner inventory exceeds explicit scan budget")
+            if inventory is not None:
+                inventory.retain(set(names))
             engine_fds: dict[str, int] = {}
             for name in names:
                 worker_id = canonical_worker_id(name[:-5])
-                owner = _read_json(owners_fd, name)
+                owner = (inventory.read(owners_fd, name, name) if inventory is not None
+                         else _read_json(owners_fd, name))
                 if (owner is None or owner.get("schemaVersion") != _OWNER_SCHEMA
                         or owner.get("workerId") != worker_id
                         or owner.get("generation") != self.generation
@@ -432,7 +499,8 @@ class GenerationStore:
                         engine_fds[owner["engine"]] = dirs.enter_context(
                             self._gen("workers", owner["engine"]))
                     with _open_child_dir(engine_fds[owner["engine"]], worker_id) as wfd:
-                        rec = _read_json(wfd, "record.json")
+                        rec = (inventory.read(wfd, "record.json", name) if inventory is not None
+                               else _read_json(wfd, "record.json"))
                 except FileNotFoundError:
                     rec = None
                 # Same owner/record agreement `_owned` enforces, on the fds above.
@@ -534,6 +602,12 @@ class GenerationStore:
                 if bad_stamps:
                     row["warning"] = ("invalid optional timestamp: "
                                       + ", ".join(bad_stamps) + "; treated as unknown")
+                if inventory is not None:
+                    # Most fields are scalar. Detach JSON containers before
+                    # allowing callers to mutate their inventory results.
+                    for field, value in row.items():
+                        if isinstance(value, (dict, list)):
+                            row[field] = deepcopy(value)
                 rows.append(row)
                 if records is not None:
                     records[proven_owner.worker] = (proven_owner, rec)

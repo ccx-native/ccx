@@ -77,6 +77,9 @@ def test_untrusted_future_settlement_mtime_does_not_hide_owned_receipt(
     store.mutate_record(A, patches={
         "lifecycle.state": "idle", "lastSettledAt": future,
     })
+    record_revision = store.record(A)["recordRevision"]
+    assert store.list_workers()[0]["state"] == "idle"
+    assert store.list_workers()[0]["state"] == "idle"  # Warm the record cache.
     semantic_dir = store.pointer.generation_root / "semantic-deliveries" / "claude" / A
     privdir(semantic_dir.parent.parent)
     privdir(semantic_dir.parent)
@@ -90,6 +93,7 @@ def test_untrusted_future_settlement_mtime_does_not_hide_owned_receipt(
     path.chmod(0o600)
     os.utime(path, ns=(int((future - 300_000) * 1e6),) * 2)
     assert store.list_workers()[0]["state"] == "busy"
+    assert store.record(A)["recordRevision"] == record_revision
 
 def test_backdated_mtime_cannot_hide_a_logically_pending_new_turn(short_root, monkeypatch):
     add_worker(short_root, A, "claude")

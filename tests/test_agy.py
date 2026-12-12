@@ -549,10 +549,22 @@ def test_list_and_recap_show_a_vanished_turn_as_idle(agy):
     agy.store.mutate_record(worker, patches={
         "lifecycle.state": "busy",
         "lifecycle.activeTurnId": "99999999-9999-4999-8999-999999999999"})
-    rows = {row["worker"]: row for row in agy.store.list_workers(engine="agy")}
-    assert rows[worker]["state"] == "idle"
+
+    def state():
+        return {row["worker"]: row for row in agy.store.list_workers(engine="agy")}[worker]["state"]
+
+    assert state() == state() == "idle"
     assert WorkerClient().recap([worker])["workers"][0]["state"] == "idle"
+    revision = agy.store.record(worker)["recordRevision"]
+    lock = aw._open_lock(agy.store, agy.store.resolve(worker).worker_id, create=True)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert state() == "busy"
+    finally:
+        os.close(lock)
+    assert state() == "idle"
     assert agy.store.record(worker)["lifecycle"]["state"] == "busy"  # nothing written
+    assert agy.store.record(worker)["recordRevision"] == revision
 
 
 def test_a_turn_that_finishes_as_a_stop_arrives_is_completed(agy):

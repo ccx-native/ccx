@@ -17,7 +17,7 @@ from ccx.system.cwd_paths import canonical_cwd
 from ccx.errors import InvalidRequest, SessionNotFound, SessionUnavailable
 from ccx.rpc.local_rpc import dispatch_full_uuid
 from ccx.store.store import GenerationStore
-from ccx.store.root import StorageIntegrityError, require_ccx_active
+from ccx.store.root import StaleGeneration, StorageIntegrityError, require_ccx_active
 from ccx.store.identity import UnknownWorker
 
 # Same initial eight as A/B, and SAME engine as A. All three have distinct
@@ -520,6 +520,80 @@ def test_full_uuid_owner_inventory_skips_only_proven_reserved_and_refuses_corrup
         ctx.list_workers()
     with pytest.raises(StorageIntegrityError):
         ctx.list_workers(max_owners=0)
+
+
+def test_repeated_inventory_only_decodes_changed_files(tmp_path, monkeypatch):
+    from ccx.store import store as generation
+
+    root = fixture_root(tmp_path)
+    add_worker(root, A, "codex")
+    add_worker(root, B, "claude")
+    ctx = require_ccx_active(root)
+    actual_read = generation._read_json
+    reads = []
+
+    def tracked(fd, name, **kwargs):
+        reads.append(name)
+        return actual_read(fd, name, **kwargs)
+
+    monkeypatch.setattr(generation, "_read_json", tracked)
+    first = ctx.list_workers()
+    assert "_inventory_json" not in vars(ctx)
+    assert ctx.list_workers() == first  # Populate only for a repeated reader.
+    reads.clear()
+    assert ctx.list_workers() == first
+    assert reads == []
+
+    records = {}
+    assert ctx.list_workers(records=records) == first
+    records[f"codex:{A}"][1]["name"] = "caller-owned export"
+    assert ctx.list_workers() == first
+
+    path = ctx.pointer.generation_root / "workers" / "codex" / A / "record.json"
+    original_mtime = path.stat().st_mtime_ns
+    ctx.mutate_record(A, patches={"name": "updated worker"})
+    os.utime(path, ns=(original_mtime, original_mtime))
+    reads.clear()
+    assert {row["worker_id"]: row["name"] for row in ctx.list_workers()}[A] == "updated worker"
+    assert reads == ["record.json"]
+
+    owner = ctx.pointer.generation_root / "owners" / f"{B}.json"
+    quarantined = json.loads(owner.read_text())
+    quarantined["status"] = "quarantined"
+    replacement = owner.with_suffix(".tmp")
+    put(replacement, quarantined)
+    os.replace(replacement, owner)
+    reads.clear()
+    assert [row["worker_id"] for row in ctx.list_workers()] == [A]
+    assert reads == [f"{B}.json"]
+
+    switch_pointer(root)
+    with pytest.raises(StaleGeneration):
+        ctx.list_workers()
+
+
+@pytest.mark.parametrize("damage", ["mode", "symlink", "in-place"])
+def test_warm_inventory_refuses_unsafe_or_corrupt_record(tmp_path, damage):
+    root = fixture_root(tmp_path)
+    add_worker(root, A, "codex")
+    ctx = require_ccx_active(root)
+    expected = ctx.list_workers()
+    assert ctx.list_workers() == ctx.list_workers() == expected
+
+    path = ctx.pointer.generation_root / "workers" / "codex" / A / "record.json"
+    if damage == "mode":
+        path.chmod(0o644)
+    elif damage == "symlink":
+        original = path.with_suffix(".original")
+        path.rename(original)
+        path.symlink_to(original)
+    else:
+        original = path.stat()
+        with path.open("r+b") as f:
+            f.write(b"!")
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    with pytest.raises(StorageIntegrityError):
+        ctx.list_workers()
 
 
 def test_full_uuid_owner_inventory_never_reimports_external_or_native_only(tmp_path):

@@ -218,6 +218,9 @@ def test_exact_direct_children_filters_before_limit_and_preserves_stopped(
     assert [r["worker_id"] for r in client.list(parent=A, engine="codex")["workers"]] == [C]
     assert [r["worker_id"] for r in client.list(parent=A, cwd=str(other))["workers"]] == [D]
     assert [r["worker_id"] for r in client.list(parent=A, state="stopped")["workers"]] == [C]
+    child = client.list(parent=A, engine="codex")["workers"][0]
+    child["spawned_by"]["workerId"] = B
+    assert client.list(parent=A, engine="codex")["workers"][0]["spawned_by"] == edge("claude", A)
     assert client.status(C)["native_state"] == "idle-killed"
     assert len(client.list(parent=A, limit=1)["workers"]) == 1
     assert client.list(parent=A, limit=0)["workers"] == []
