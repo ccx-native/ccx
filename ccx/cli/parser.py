@@ -1011,6 +1011,8 @@ def _add_inventory_parsers(sub) -> None:
     )
     ph.add_argument("targets", nargs="+", metavar="target",
                     help="One or more workers (find them with `ccx list`).")
+    ph.add_argument("--jsonl", action="store_true",
+                    help="Print one JSON object per message. Cannot combine with --view.")
     ph.add_argument("--turns", metavar="SPEC",
                     help="12, 10-14, 120-, -5 (the last five) or 184.0 (one message); "
                          "comma-separated.")

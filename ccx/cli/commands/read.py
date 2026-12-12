@@ -344,7 +344,7 @@ def cmd_history(args):
             view=args.view, turns=args.turns, grep=args.grep, cmd=args.command_regex,
             errors=args.errors, role=args.role, since=args.since, until=args.until,
             context=args.context, limit=args.limit, max_chars=args.max_chars,
-            full=args.full)
+            full=args.full, jsonl=args.jsonl)
     except InvalidRequest as error:
         print(f"ccx history: {error}", file=sys.stderr)
         raise SystemExit(error.exit_code) from None
@@ -372,8 +372,11 @@ def cmd_history(args):
             failed += 1
             print(f"ccx history {target}: cannot read the conversation: {exc}", file=sys.stderr)
             continue
-        hint = hist.render_history(history, opts, sys.stdout,
-                                   many=many, zone=zone) or hint
+        if opts.jsonl:
+            hist.render_jsonl(history, opts, sys.stdout, sys.stderr, worker=owner.worker, many=many)
+        else:
+            hint = hist.render_history(history, opts, sys.stdout,
+                                       many=many, zone=zone) or hint
         sys.stdout.flush()
     if hint is not None:
         print("\n" + hist.hint_line(hint))

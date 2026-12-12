@@ -20,7 +20,7 @@ import os
 import re
 import shlex
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, TextIO
 
 from ccx.claude.transcript import _parse_task_notification
@@ -57,6 +57,8 @@ class Message:
     out_cut: tuple[int, int] | None = None  # (returned, original) bytes when the source bound cut it
     err: bool = False
     dur: float | None = None
+    cmd_cut: bool = False
+    desc_cut: bool = False
 
 
 @dataclass
@@ -195,13 +197,16 @@ def _shell_command(item: dict) -> str:
 def _tool_message(item: dict, base: dict) -> Message:
     name = item.get("name") or item.get("nativeType") or "tool"
     summary = item.get("summary") if isinstance(item.get("summary"), dict) else {}
+    cmd_cut = False
     if name in ("Bash", "shell"):
         cmd = _shell_command(item)
     elif summary.get("target"):
         cmd = summary["target"]
+        cmd_cut = bool(summary.get("target_truncated"))
     else:
         args = item.get("arguments")
-        cmd = json.dumps(args, ensure_ascii=False)[:300] if args else ""
+        preview = json.dumps(args, ensure_ascii=False) if args else ""
+        cmd, cmd_cut = preview[:300], len(preview) > 300
     result = item.get("result") if isinstance(item.get("result"), dict) else {}
     started, completed = item.get("startedAtMs"), item.get("completedAtMs")
     dur = ((completed - started) / 1000.0 if isinstance(started, int)
@@ -211,6 +216,7 @@ def _tool_message(item: dict, base: dict) -> Message:
                if result.get("truncated") else None)
     return Message(**base, role="tool", tool=name, cmd=cmd, desc=summary.get("description"),
                    out=out if isinstance(out, str) else ("" if out is None else json.dumps(out)),
+                   cmd_cut=cmd_cut, desc_cut=bool(summary.get("description_truncated")),
                    out_cut=out_cut,
                    err=bool(result.get("isError")) or item.get("status") in ("failed", "declined"),
                    dur=dur)
@@ -637,6 +643,7 @@ class Options:
     limit: int = DEFAULT_LIMIT
     max_chars: int | None = None
     full: bool = False
+    jsonl: bool = False
 
     @property
     def search(self) -> bool:
@@ -646,18 +653,24 @@ class Options:
     def hits_mode(self) -> bool:
         return self.search and self.view is None and self.context is None
 
+    @property
+    def with_output(self) -> bool:
+        return (self.jsonl and self.full) or bool(self.roles and "output" in self.roles)
+
     def needs_full_results(self) -> bool:
         """Read tool results unbounded when output is searched or shown, or a
         message is read by address: a cut result would hide its real end."""
         addressed = self.turns is not None and any(
             "." in p for p in self.turns.replace("#", "").split(","))
-        return addressed or bool(self.roles and "output" in self.roles)
+        return addressed or self.with_output
 
 
 def options(*, view=None, turns=None, grep=None, cmd=None, errors=False, role=None,
             since=None, until=None, context=None, limit=DEFAULT_LIMIT, max_chars=None,
-            full=False, now: float | None = None) -> Options:
+            full=False, jsonl=False, now: float | None = None) -> Options:
     """Validate CLI arguments before any worker is read."""
+    if jsonl and view is not None:
+        raise InvalidRequest("--jsonl cannot be combined with --view")
     if view is not None and view not in VIEWS:
         raise InvalidRequest(f"--view must be one of {', '.join(VIEWS)}")
     roles = None
@@ -677,7 +690,7 @@ def options(*, view=None, turns=None, grep=None, cmd=None, errors=False, role=No
         raise InvalidRequest("-C must be zero or more")
     return Options(view=view, turns=turns, grep=grep, cmd=cmd, errors=errors, roles=roles,
                    since=parse_time(since, now=now), until=parse_time(until, end=True, now=now),
-                   context=context, limit=limit, max_chars=max_chars, full=full)
+                   context=context, limit=limit, max_chars=max_chars, full=full, jsonl=jsonl)
 
 
 def matcher(opts: Options, turn_span: Callable[[Message], tuple]) -> Callable[[Message], bool] | None:
@@ -824,10 +837,8 @@ def idle_gaps(turns: list[Turn], last: float | None = None) -> dict[int, float]:
 
 
 def render_turns(turns: list[Turn], view: str, out: TextIO, *, max_chars: int | None,
-                 gaps: dict[int, float], roles: set[str] | None = None,
-                 keep: Callable[[Message], bool] | None = None, commands: bool = False) -> None:
+                 gaps: dict[int, float], output: bool, commands: bool) -> None:
     tool_limit = None if max_chars is None else 160
-    shown = roles or VIEW_ROLES.get(view, set())
     for t in turns:
         idle = gaps.get(t.seq, 0)
         gap = f"  (+{_dur(idle)} idle)" if idle > 3600 else ""
@@ -839,15 +850,12 @@ def render_turns(turns: list[Turn], view: str, out: TextIO, *, max_chars: int | 
             if m.role == "compact":
                 print(f"[.{m.n}] {compact_line(m)}", file=out)
                 continue
-            if not roles_of(m) & shown:
-                continue
             if m.role == "tool":
-                if keep is None or keep(m):
-                    print(f"    .{m.n}{_msg_clock(m.ts, t.start)} "
-                          f"{tool_label(m, commands, tool_limit)}", file=out)
-                    if "output" in shown and m.out:
-                        text = cut(m.out, max_chars) + (f"\n{cut_note(m)}" if m.out_cut else "")
-                        print("      " + text.replace("\n", "\n      "), file=out)
+                print(f"    .{m.n}{_msg_clock(m.ts, t.start)} "
+                      f"{tool_label(m, commands, tool_limit)}", file=out)
+                if output and m.out:
+                    text = cut(m.out, max_chars) + (f"\n{cut_note(m)}" if m.out_cut else "")
+                    print("      " + text.replace("\n", "\n      "), file=out)
                 continue
             body = m.text + (f"\n{m.out}" if m.role == "notify" and m.out else "")
             print(f"[.{m.n} {tag(m)}{_msg_clock(m.ts, t.start)}] {cut(body, max_chars)}", file=out)
@@ -974,33 +982,44 @@ class Hint:
     n: int
 
 
-def render_history(h: History, opts: Options, out: TextIO, *, many: bool,
-                   zone: str) -> Hint | None:
-    """Print one worker's part of ``ccx history``; return a next-step hint."""
-    if many:
-        print(file=out)
-    print(header(h, zone), file=out)
-    for note in h.notes:
-        print(f"  note: {note}", file=out)
+@dataclass
+class _Selected:
+    view: str
+    addressed: dict[tuple[int, int], Message | None] = field(default_factory=dict)
+    turns: list[Turn] = field(default_factory=list)
+    hits: list[Message] = field(default_factory=list)
+    hit_count: int = 0
+    window: int | None = None
+
+
+def _select(h: History, opts: Options, many: bool) -> _Selected:
     last = h.turns[-1].seq if h.turns else 0
     sel = parse_turns(opts.turns, last)
-    if sel.messages:
-        _render_addressed(h, sel, opts, out)
-        if not sel.turns:
-            return None
-    span = {t.seq: (t.start, t.end) for t in h.turns}
-    keep = matcher(opts, lambda m: span.get(m.turn, (None, None)))
     view = opts.view or ("chat" if (opts.turns or opts.roles or opts.context is not None)
                          else "outline")
-    gaps = idle_gaps(h.turns, h.prefix.last_gap_time)
+    result = _Selected(view)
+    if sel.messages:
+        result.addressed = dict.fromkeys(sorted(sel.messages))
+        for t in h.turns:
+            for m in t.messages:
+                if (m.turn, m.n) in sel.messages:
+                    result.addressed[m.turn, m.n] = m
+        if not sel.turns:
+            result.view = "addressed"
+            return result
+    span = {t.seq: (t.start, t.end) for t in h.turns} if opts.since or opts.until else {}
+    keep = matcher(opts, lambda m: span.get(m.turn, (None, None)))
     turns = [t for t in h.turns if sel.turns is None or t.seq in sel.turns]
     if view == "map":
-        if keep is not None:
-            turns = [t for t in turns if any(keep(m) for m in t.messages)]
-        render_map(turns, out)
-        return None
+        result.turns = turns if keep is None else [
+            t for t in turns if any(keep(m) for m in t.messages)]
+        return result
     if opts.hits_mode:
-        return _render_hits(h, turns, keep, opts, out)
+        result.view = "hits"
+        hits = [m for t in turns for m in t.messages if keep(m)]
+        result.hit_count = len(hits)
+        result.hits = hits[-opts.limit:]
+        return result
     if keep is not None:
         index = [i for i, t in enumerate(turns) if any(keep(m) for m in t.messages)
                  or (not opts.search and not t.messages and _turn_in_range(t, opts))]
@@ -1010,14 +1029,50 @@ def render_history(h: History, opts: Options, out: TextIO, *, many: bool,
     elif sel.turns is None:
         window = DEFAULT_MANY_WINDOW if many else DEFAULT_WINDOW
         if h.turn_count > window:
-            print(f"(last {window} of {h.turn_count} turns; --turns 1- for all, "
-                  "--view map for an overview)", file=out)
+            result.window = window
             turns = turns[-window:]
-    if not turns:
+    if view in VIEW_ROLES:
+        shown = opts.roles or VIEW_ROLES[view]
+
+        def visible(m: Message) -> bool:
+            if m.role == "compact":
+                return True
+            if not roles_of(m) & shown:
+                return False
+            return m.role != "tool" or not opts.search or keep(m)
+
+        turns = [replace(t, messages=[m for m in t.messages if visible(m)]) for t in turns]
+    result.turns = turns
+    return result
+
+
+def render_history(h: History, opts: Options, out: TextIO, *, many: bool,
+                   zone: str) -> Hint | None:
+    """Print one worker's part of ``ccx history``; return a next-step hint."""
+    if many:
+        print(file=out)
+    print(header(h, zone), file=out)
+    for note in h.notes:
+        print(f"  note: {note}", file=out)
+    selected = _select(h, opts, many)
+    if selected.addressed:
+        _render_addressed(h, selected, opts, out)
+    if selected.view == "addressed":
+        return None
+    if selected.view == "map":
+        render_map(selected.turns, out)
+        return None
+    if selected.view == "hits":
+        return _render_hits(h, selected, opts, out)
+    if selected.window:
+        print(f"(last {selected.window} of {h.turn_count} turns; --turns 1- for all, "
+              "--view map for an overview)", file=out)
+    if not selected.turns:
         print("  (no matching turns)" if opts.search else "  (no turns in range)", file=out)
     max_chars = None if opts.full else (opts.max_chars or DEFAULT_MAX_CHARS)
-    render_turns(turns, view, out, max_chars=max_chars, gaps=gaps, roles=opts.roles,
-                 keep=keep if opts.search else None,
+    render_turns(selected.turns, selected.view, out, max_chars=max_chars,
+                 gaps=idle_gaps(h.turns, h.prefix.last_gap_time),
+                 output=opts.with_output,
                  commands=bool(opts.cmd or (opts.roles and "tool" in opts.roles)))
     return None
 
@@ -1027,10 +1082,8 @@ def _turn_in_range(t: Turn, opts: Options) -> bool:
     return not ((opts.since and (end or 0) < opts.since) or (opts.until and (start or 0) >= opts.until))
 
 
-def _render_addressed(h: History, sel: Selection, opts: Options, out: TextIO) -> None:
-    found = {(m.turn, m.n): m for m in h.messages()}
-    for address in sorted(sel.messages):
-        m = found.get(address)
+def _render_addressed(h: History, selected: _Selected, opts: Options, out: TextIO) -> None:
+    for address, m in selected.addressed.items():
         if m is None:
             print(f"(no message #{address[0]}.{address[1]}: it doesn't exist or isn't shown "
                   "by history, e.g. reasoning or bookkeeping)", file=out)
@@ -1050,25 +1103,84 @@ def _render_addressed(h: History, sel: Selection, opts: Options, out: TextIO) ->
               file=out)
 
 
-def _render_hits(h: History, turns: list[Turn], keep, opts: Options, out: TextIO) -> Hint | None:
+def _render_hits(h: History, selected: _Selected, opts: Options, out: TextIO) -> Hint | None:
     rx = smart_regex(opts.grep)
-    starts = {t.seq: t.start for t in turns}
-    hits = [m for t in turns for m in t.messages if keep(m)]
-    shown = hits[-opts.limit:]
-    if len(hits) > len(shown):
+    starts = {t.seq: t.start for t in h.turns}
+    shown = selected.hits
+    if selected.hit_count > len(shown):
         older = f"--turns 1-{shown[0].turn - 1} or " if shown[0].turn > 1 else ""
-        print(f"  {len(hits)} hits, newest {len(shown)} shown (older: {older}--limit {len(hits)})",
-              file=out)
+        print(f"  {selected.hit_count} hits, newest {len(shown)} shown "
+              f"(older: {older}--limit {selected.hit_count})", file=out)
     else:
-        print(f"  {len(hits)} hit{'s' * (len(hits) != 1)}", file=out)
-    with_output = bool(opts.roles and "output" in opts.roles)
+        print(f"  {len(shown)} hit{'s' * (len(shown) != 1)}", file=out)
     for m in shown:
         print(f"  #{m.turn}.{m.n} {_clock(m.ts or starts.get(m.turn), True)} {tag(m)}: "
               f"{snippet(m, rx)}", file=out)
-        if with_output and m.role == "tool" and m.out:
+        if opts.with_output and m.role == "tool" and m.out:
             ending = cut_note(m) or _one(m.out[-200:], 200)        # how it ended
             print(f"      ⤷ {ending}", file=out)
     return Hint(h.short, shown[-1].turn, shown[-1].n) if shown else None
+
+
+def _json_message(m: Message, h: History, worker: str, opts: Options,
+                  start: float | None, *, addressed: bool) -> dict:
+    ts = m.ts if m.ts is not None else start
+    text = m.text
+    if m.role == "notify" and m.out:
+        text += "\n" + m.out
+    if m.role == "compact" and (addressed or opts.hits_mode):
+        text = m.out
+    row = dict(worker=worker, engine=h.engine, turn=m.turn, n=m.n, address=f"#{m.turn}.{m.n}",
+               role=m.role, kind=m.kind, final=m.final, text=text)
+    if ts is not None:
+        row["ts"] = dt.datetime.fromtimestamp(ts, dt.timezone.utc).isoformat().replace("+00:00", "Z")
+    if m.role == "tool":
+        row.update(tool=m.tool, cmd=m.cmd, desc=m.desc, err=m.err, dur=m.dur)
+        if m.cmd_cut:
+            row["cmd_cut"] = True
+        if m.desc_cut:
+            row["desc_cut"] = True
+        if opts.with_output:
+            row["out"] = m.out
+        if m.out_cut:
+            row["out_cut"] = dict(returned_bytes=m.out_cut[0], original_bytes=m.out_cut[1])
+
+    limit = opts.max_chars if addressed else opts.max_chars or DEFAULT_MAX_CHARS
+    if not opts.full and limit is not None:
+        for key in ("text", "cmd", "desc", "out"):
+            value = row.get(key)
+            if isinstance(value, str) and len(value) > limit:
+                row.setdefault("cut", {})[key] = len(value)
+                row[key] = value[-limit:] if m.role == "compact" else value[:limit]
+    return {k: v for k, v in row.items() if v is not None}
+
+
+def render_jsonl(h: History, opts: Options, out: TextIO, err: TextIO, *,
+                 worker: str, many: bool) -> None:
+    selected = _select(h, opts, many)
+    starts = {t.seq: t.start for t in h.turns}
+
+    def emit(m: Message, *, addressed: bool = False) -> None:
+        row = _json_message(m, h, worker, opts, starts[m.turn], addressed=addressed)
+        print(json.dumps(row, separators=(",", ":"), allow_nan=False), file=out)
+
+    for note in h.notes:
+        print(f"ccx history {worker}: {note}", file=err)
+    for (turn, n), m in selected.addressed.items():
+        if m is None:
+            print(f"ccx history {worker}: no message #{turn}.{n}", file=err)
+        else:
+            emit(m, addressed=True)
+    if selected.window:
+        print(f"ccx history {worker}: last {selected.window} of {h.turn_count} turns", file=err)
+    if selected.hit_count > len(selected.hits):
+        print(f"ccx history {worker}: {selected.hit_count} hits, newest {len(selected.hits)} shown",
+              file=err)
+    for m in selected.hits:
+        emit(m)
+    for t in selected.turns:
+        for m in t.messages:
+            emit(m)
 
 
 def hint_line(hint: Hint) -> str:
@@ -1078,5 +1190,5 @@ def hint_line(hint: Hint) -> str:
 
 __all__ = [
     "History", "Message", "Options", "Turn", "command_words", "hint_line", "options",
-    "parse_time", "parse_turns", "project", "render_history", "zone_name",
+    "parse_time", "parse_turns", "project", "render_history", "render_jsonl", "zone_name",
 ]
