@@ -67,7 +67,7 @@ ccx send "$W" "Now add a regression test."
   (`#184.0`); `--turns 184.0` prints one message whole, `--turns 180-186` the
   exchange. Search the workers you name with `--grep RE`, `--cmd pytest` or
   `--errors` (the newest 20 hits each); `--view map` gives a long history at a
-  glance.
+  glance. `--jsonl` prints the same messages as JSON lines, for programs.
 - After a compaction, read what you lost with `ccx history` on yourself
   (`$CCX_SELF_WORKER_ID`), not the raw transcript. See
   [references/history.md](references/history.md).

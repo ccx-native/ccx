@@ -162,6 +162,8 @@ What you get:
   --role ROLES           recent turns as chat, showing only those roles
   --grep/--cmd/--errors  one line per matching message, newest 20 per worker;
                          add -C N (or --view) to read the matching turns instead
+  --jsonl                the same messages as JSON, one object per line, for
+                         programs; notes go to stderr
 
 Views (--view):
   outline  one block per turn: prompt, start of the final answer, tool summary
@@ -196,7 +198,8 @@ Examples:
   ccx history W --grep 'deploy|rollback' -C 1    the turns about a topic
   ccx history W --role notify                    recent notifications
   ccx history W --cmd pytest --role tool,output  test runs and how each ended
-  ccx history A B --since '11-07 21:00' --until '11-07 22:00'"""
+  ccx history A B --since '11-07 21:00' --until '11-07 22:00'
+  ccx history W --turns -5 --jsonl               the last five turns, as JSON"""
 
 
 COMMAND_GROUPS = (

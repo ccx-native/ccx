@@ -33,6 +33,7 @@ searches them. It never sends anything and works on stopped and busy workers.
 | what failed | `ccx history W --errors` |
 | your children's last turns | `ccx history A B C --turns -1` |
 | several workers in one period | `ccx history A B --since '11-07 21:00' --until '11-07 22:00'` |
+| the same selection for a program | add `--jsonl`: one JSON object per message |
 | after your own compaction | `ccx history $CCX_SELF_WORKER_ID --turns <latest compaction address> --max-chars 2000` |
 
 ## Things worth knowing
@@ -48,3 +49,11 @@ searches them. It never sends anything and works on stopped and busy workers.
 - Turn times come from the session; times are local, and the header names the
   zone.
 - Searching your own running turn finds your own `ccx history` call.
+- `--jsonl` prints every message of the selected turns, including those the
+  outline only summarizes, one object each: `worker`, `engine`, `address`,
+  `turn`, `n`, `role`, `text`, and when known `kind`, `final` and `ts` (UTC).
+  Tool calls add `tool`, `cmd`, `desc`, `err` and `dur` (seconds); `out` only
+  with `--role output` or `--full`. A field cut by `--max-chars` (3000 by
+  default) is listed in `cut` with its original length; `out_cut` gives the
+  returned and original bytes of output the source already cut. It can't be
+  combined with `--view`.

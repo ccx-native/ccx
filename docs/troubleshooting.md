@@ -137,6 +137,8 @@ versions (`claude --version`, `codex --version`, `agy --version`,
 - `ccx peek "$W" --full`: messages and tool errors without truncation.
 - `ccx logs "$W"`: the whole conversation as JSON. For Claude, `--jsonl` gives
   the raw transcript. Not available for Antigravity workers.
+- `ccx history "$W" --jsonl`: what `ccx history` shows, one JSON object per
+  message, on every engine.
 - `ccx events "$W" --follow`: lifecycle events as they happen.
 - Logs: each Claude worker's `host.log` is in its folder in the store; the Codex
   daemon writes `runtime-metadata/codexd.log` there, and the notification daemon
