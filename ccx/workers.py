@@ -936,7 +936,7 @@ class WorkerClient:
         return {
             "worker": owner.worker, "worker_id": owner.worker_id,
             "engine": owner.engine, "short": owner.short,
-            "state": state["state"] if state["loaded"] is False else state["native_state"],
+            "state": state["native_state"],
             "native_state": (state["native_state"] if state["loaded"] is False
                              else native.get("nativeState")),
             **public_context(

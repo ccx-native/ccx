@@ -12,6 +12,7 @@ from ccx import CcxClient, WorkerClient, constants
 from ccx.claude import delivery
 from ccx.cli import main as cli
 from ccx.errors import SessionUnavailable
+from ccx.ops.common import recorded_inspector
 from ccx.store import liveness
 from ccx.store.paths import record_path
 from ccx.store.root import require_ccx_active
@@ -81,8 +82,10 @@ def test_crash_is_visible_on_every_read_and_send_recovers(worker, capsys):
         if row is not events:
             assert row["loaded"] is False
     assert status["host"] == peek["host_status"] == "dead"
-    for row in (client.recap([HANDLE])["workers"][0], client.context(A), client.wait(A, timeout=0)):
+    for row in (client.recap([HANDLE])["workers"][0], client.wait(A, timeout=0)):
         assert (row["state"], row["native_state"]) == ("failed", "crashed")
+    for row in (client.context(A), recorded_inspector(store, HANDLE)["state"]):
+        assert row["state"] == row["native_state"] == "crashed"
     claude = CcxClient()
     assert claude.peek(A).state == claude.list()[0].state == claude.context(A).state == "crashed"
     assert claude.delivery_status(A, "warm").state == "crashed"
@@ -120,8 +123,11 @@ def test_dead_host_steer_refused_before_any_delivery(worker):
 def test_idle_host_loss(worker):
     store, _ = worker
     _kill_host(store)
-    status = WorkerClient().status(HANDLE)
+    client = WorkerClient()
+    status = client.status(HANDLE)
     assert (status["state"], status["native_state"], status["loaded"]) == ("stopped", "dead", False)
+    for row in (client.context(A), recorded_inspector(store, HANDLE)["state"]):
+        assert row["state"] == row["native_state"] == "dead"
 
 
 def test_auto_still_revives_after_busy_host_loss(worker):
