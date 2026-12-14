@@ -373,3 +373,17 @@ def test_f2_external_native_thread_fork_has_no_fake_source_worker(frozen):
     assert lineage["thread_id"] == _SOURCE_THREAD
     assert lineage["source_kind"] == "codex-thread"
     assert store.record(B)["native"]["threadId"] == _SOURCE_THREAD
+
+
+def test_kill_before_fork_dispatch_preserves_original_anchor(frozen):
+    from ccx.ops.terminate import confirmed_kill_uuid
+
+    store, plan, _ = frozen
+    child = _child(store, plan)
+    token = _arm(store, child)
+    assert confirmed_kill_uuid(store, C)["changed"]
+    marker = _marker(store, token)
+    assert marker["nativeMethod"] == "thread/fork"
+    assert marker["forkAnchor"] == plan["fork_anchor"]
+    assert store.reconcile_codex_local_refusal(C)["stage"] == "killed"
+    assert store.record(B)["lifecycle"]["state"] == "idle"

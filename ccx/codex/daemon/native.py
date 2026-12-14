@@ -6,6 +6,7 @@ import sys
 import time
 from typing import Any
 from ccx.prompt_images import split_prompt_images
+from ccx.store.store import _native_codex_local_proof
 from ccx.codex.delivery import (
     route as send_receipt_route,
 )
@@ -603,32 +604,6 @@ def _save_held_codex_candidate(
     return {"status": "saved"}
 
 
-def _native_codex_local_proof(daemon, original: dict, reason: str,
-                              stage: str) -> dict[str, Any]:
-    """Bounded local attribution, not a cryptographically signed proof."""
-    from ccx.store.store import _digest
-    import hashlib
-    message = reason.encode("utf-8")
-    if not message or len(message) > 1024:
-        raise ValueError("local Codex refusal reason must be <=1024 bytes")
-    fields = {
-        "stage": stage, "reason": reason,
-        "reasonSha256": hashlib.sha256(message).hexdigest(),
-        "nativeRequestWritten": False,
-        "appServerPid": original["appServerPid"],
-    }
-    return {**fields, "localEvidenceSha256": _digest({
-        "workerId": original["workerId"],
-        "generation": original["generation"],
-        "createSha256": original["createSha256"],
-        "source": original["source"],
-        "submissionId": original["token"],
-        "daemonInstanceId": original["daemonInstanceId"],
-        "daemonPid": original["daemonPid"],
-        "nativeNotSubmitted": fields,
-    })}
-
-
 def _record_original_codex_local_refusal(daemon, worker_id: str, record: dict,
                                         source: str, token: str, *,
                                         stage: str, reason: str) -> dict[str, Any]:
@@ -682,7 +657,7 @@ def _record_original_codex_local_refusal(daemon, worker_id: str, record: dict,
                                 "cannot prove non-submission"
                             )
                             return result
-                        proof = _native_codex_local_proof(daemon, original, reason, stage)
+                        proof = _native_codex_local_proof(original, reason, stage)
                         _write_json(directory, key + ".json", {
                             **original, "nativeNotSubmitted": proof,
                         })
@@ -928,7 +903,8 @@ def _submit_original_codex_thread(daemon, worker_id: str, record: dict,
                             f"Codex original {method} not submitted: "
                             + transport_error.message
                         )
-                        proof = _native_codex_local_proof(daemon, original, local_reason, "transport-zero-bytes",
+                        proof = _native_codex_local_proof(
+                            original, local_reason, "transport-zero-bytes",
                         )
                         try:
                             _write_json(directory, key + ".json", {

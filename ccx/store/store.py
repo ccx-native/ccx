@@ -76,6 +76,29 @@ def _digest(obj: object) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _native_codex_local_proof(original: dict, reason: str, stage: str) -> dict:
+    """Bounded local attribution, not a cryptographically signed proof."""
+    message = reason.encode("utf-8")
+    if not message or len(message) > 1024:
+        raise ValueError("local Codex refusal reason must be <=1024 bytes")
+    fields = {
+        "stage": stage, "reason": reason,
+        "reasonSha256": hashlib.sha256(message).hexdigest(),
+        "nativeRequestWritten": False,
+        "appServerPid": original["appServerPid"],
+    }
+    return {**fields, "localEvidenceSha256": _digest({
+        "workerId": original["workerId"],
+        "generation": original["generation"],
+        "createSha256": original["createSha256"],
+        "source": original["source"],
+        "submissionId": original["token"],
+        "daemonInstanceId": original["daemonInstanceId"],
+        "daemonPid": original["daemonPid"],
+        "nativeNotSubmitted": fields,
+    })}
+
+
 def converted_binding_digest(worker_id: str, engine: str, native_binding: Mapping,
                              converted_from: Mapping) -> str:
     """One domain-separated offline-conversion digest, NOT a native create hash."""
@@ -1338,15 +1361,18 @@ class GenerationStore:
                                             activation["submissionId"], state, self.generation)
                 if state != "unprepared":
                     raise CreationIndeterminate("native activation already submitted/settled/ambiguous")
-                token = str(uuid4())
-                updated = dict(claim)
-                updated["nativeActivation"] = {
-                    "state": "prepared", "source": native_source,
-                    "submissionId": token, "nativeEvidenceSha256": None,
-                }
-                self._write(("claims",), wid + ".json", updated)
-                return NativeActivation(wid, reservation.engine, native_source, token,
-                                        "prepared", self.generation)
+                activation = self._prepare_activation_locked(wid, claim, native_source)
+                return NativeActivation(wid, reservation.engine, native_source,
+                                        activation["submissionId"], "prepared", self.generation)
+
+    def _prepare_activation_locked(self, wid: str, claim: dict, source: str) -> dict:
+        activation = {
+            "state": "prepared", "source": source,
+            "submissionId": str(uuid4()), "nativeEvidenceSha256": None,
+        }
+        self._write(("claims",), wid + ".json",
+                    {**claim, "nativeActivation": activation})
+        return activation
 
     def native_activation_dispatch(self, prepared: NativeActivation, *,
                                    bounded_submit: Callable[[float], Mapping | None],
@@ -1447,6 +1473,8 @@ class GenerationStore:
                     raise CreationConflict("native activation is terminal local-refused; cannot confirm")
                 if act.get("state") != "submitted-unknown":
                     raise CreationIndeterminate("native activation never submitted")
+                if prepared.engine == "codex" and record["lifecycle"]["state"] == "dead":
+                    raise CreationConflict("original Codex start retired by kill; cannot confirm")
                 if prepared.engine == "claude":
                     if native_binding.get("sessionId") != record["native"].get("sessionId"):
                         raise CreationConflict("Claude native session does not match original CCX source")
@@ -1574,8 +1602,14 @@ class GenerationStore:
                         or not effect["daemonInstanceId"]
                         or type(effect.get("daemonPid")) is not int
                         or effect["daemonPid"] <= 0
-                        or type(effect.get("appServerPid")) is not int
-                        or effect["appServerPid"] <= 0):
+                        # A local refusal can precede app-server startup. Its
+                        # proof is validated by reconcile_codex_local_refusal.
+                        or (effect.get("appServerPid") is None
+                            and (effect.get("nativeNotSubmitted") is None
+                                 or effect.get("nativeRejected") is not None))
+                        or (effect.get("appServerPid") is not None
+                            and (type(effect["appServerPid"]) is not int
+                                 or effect["appServerPid"] <= 0))):
                     raise StorageIntegrityError(
                         "original Codex rejection effect identity/source/generation changed"
                     )
@@ -1644,155 +1678,219 @@ class GenerationStore:
         LOCAL attribution, not a cryptographic signature or a claim that an
         absent marker proves non-submission. One terminal claim, no new start.
         """
-        from ccx.store.identity import EngineMismatch
         wid = canonical_worker_id(parse_managed_target(target).worker_id)
-        with self.lease():
-            with self._claim_lock(wid):
+        with self.lease(), self._claim_lock(wid):
+            owner, record = self._owned(target)
+            if owner.engine != "codex":
+                raise EngineMismatch("Codex local refusal requires original Codex owner")
+            claim = self._claim(wid)
+            if not isinstance(claim, dict):
+                raise CreationIndeterminate("original local refusal claim absent")
+            effect = self._codex_start_effect_locked(wid, record, claim, fence=False)
+            if effect is None or effect.get("nativeNotSubmitted") is None:
+                return None
+            proof = effect["nativeNotSubmitted"]
+            return {
+                "localRefused": True, "workerId": wid, "engine": "codex",
+                "source": effect["source"], "submissionId": effect["token"],
+                "reason": proof["reason"], "stage": proof["stage"],
+                "nativeEvidenceSha256": claim["nativeActivation"]["nativeEvidenceSha256"],
+            }
+
+    def retire_unconfirmed_codex_start(self, target: str, *,
+                                       daemon_status: Callable[[], Mapping]) -> bool | None:
+        """Return whether kill changed the record, or None if still unconfirmed.
+
+        Claim admission and confirmation serialize with the lifecycle CAS.
+        A daemon already past admission must also win the one-shot effect lock
+        before it can write to the provider.
+        """
+        wid = canonical_worker_id(parse_managed_target(target).worker_id)
+        departed = None
+        while True:
+            with self.lease(), self._claim_lock(wid):
                 owner, record = self._owned(target)
                 if owner.engine != "codex":
-                    raise EngineMismatch("Codex local refusal requires original Codex owner")
+                    raise EngineMismatch("Codex retirement requires original Codex owner")
                 claim = self._claim(wid)
-                if not isinstance(claim, dict):
-                    raise CreationIndeterminate("original local refusal claim absent")
-                anchor = record.get("forkAnchor")
-                if anchor is not None:
-                    lineage = record.get("forkedFrom")
-                    if (not isinstance(anchor, dict) or anchor.get("engine") != "codex"
-                            or anchor.get("cwd") != record.get("cwd")
-                            or not isinstance(anchor.get("createArgs"), dict)
-                            or fingerprint_v2(
-                                engine="codex", cwd=anchor["cwd"],
-                                create_args=anchor["createArgs"], fork_anchor=anchor,
-                            ) != record.get("createSha256")
-                            or not isinstance(lineage, dict)
-                            or lineage != codex_fork_lineage(anchor, child_id=wid)):
-                        raise CreationIndeterminate("Codex fork terminal original anchor mismatch")
-                self._check_original_create_intent(
-                    self._owner(wid), engine="codex", worker_id=wid,
-                    fingerprint=record.get("createSha256"), native={}, anchor=anchor,
-                )
-                activation = claim.get("nativeActivation")
-                if isinstance(activation, dict) and activation.get("state") in (
-                    "unprepared", "prepared",
-                ):
+                activation = claim.get("nativeActivation") if claim else None
+                if not isinstance(activation, dict):
+                    raise CreationIndeterminate("original Codex activation missing")
+                state = activation.get("state")
+                if state == "confirmed":
                     return None
-                source = f"ccx-worker:{wid}"
-                if (not isinstance(activation, dict)
-                        or activation.get("state") not in {
-                            "submitted-unknown", "confirmed", "rejected", "local-refused",
-                        }
-                        or activation.get("source") != source
-                        or not isinstance(activation.get("submissionId"), str)
-                        or not activation["submissionId"]
-                        or claim.get("workerId") != wid
-                        or claim.get("engine") != "codex"
-                        or claim.get("generation") != self.generation
-                        or claim.get("fingerprintVersion") != 2
-                        or claim.get("createSha256") != record.get("createSha256")
-                        or claim.get("nativeBinding") != {}
-                        or claim.get("forkAnchor") != anchor
-                        or record.get("fingerprintVersion") != 2
-                        or record.get("terminalOnly") or record.get("nativeCreate")
-                        or not isinstance(record.get("native"), dict)
-                        or (activation.get("state") not in {"confirmed", "rejected"}
-                            and (record["native"].get("threadId") is not None
-                                 or record["native"].get("nativeState") != "not-started-proven"))):
-                    raise CreationIndeterminate("original local refusal claim/record ineligible")
-                token = activation["submissionId"]
-                key = hashlib.sha256(("activate\x00" + token).encode()).hexdigest()
-                try:
-                    with self._gen("runtime-metadata", "codex-native-effects", wid) as fd:
-                        with _flock_at(fd, key + ".lock", exclusive=False,
-                                       create=False, timeout=.5):
-                            effect = _read_json(fd, key + ".json")
-                except FileNotFoundError:
-                    effect = None
-                if effect is None:
-                    if activation["state"] == "local-refused":
-                        raise StorageIntegrityError("terminal local refusal lacks original effect marker")
-                    return None  # absent evidence never establishes not-submitted
-                expected = {
-                    "workerId": wid, "engine": "codex",
-                    "generation": self.generation, "kind": "activate",
-                    "token": token, "state": "submitted-unknown",
-                    "source": source, "createSha256": record["createSha256"],
+                lifecycle = record["lifecycle"]["state"]
+                writer = None
+                if state not in {"local-refused", "rejected"}:
+                    if state == "submitted-unknown" and lifecycle == "dead":
+                        return False
+                    effect = self._codex_start_effect_locked(wid, record, claim, fence=True)
+                    if effect.get("nativeNotSubmitted") is None:
+                        writer = (effect["token"], effect["daemonInstanceId"])
+                if writer is None or writer == departed:
+                    if lifecycle == "dead":
+                        return False
+                    self.mutate_record(target, patches={
+                        "lifecycle.state": "dead",
+                        "lifecycle.since": int(time.time() * 1000),
+                        "lifecycle.activeTurnId": None,
+                    }, expect={"lifecycle.state": lifecycle})
+                    return True
+
+            # Probe only after seeing the marker. Never hold the claim across IPC.
+            if departed is not None:
+                return None  # The marker identity changed during the probe.
+            probe = daemon_status()
+            runtime = probe.get("runtimeId")
+            if probe.get("transport") != "absent" and not (
+                probe.get("transport") == "served" and probe.get("ok") is True
+                and isinstance(runtime, str) and runtime and runtime != writer[1]
+            ):
+                return None
+            departed = writer
+
+    def _codex_start_effect_locked(self, wid: str, record: dict, claim: dict, *,
+                                   fence: bool) -> dict | None:
+        """Validate the original effect and seal any proven local refusal.
+
+        Only kill may claim a missing marker. Persist a prepared token first
+        so a crash after marker fsync can replay the same proof offline.
+        """
+        anchor = record.get("forkAnchor")
+        if anchor is not None:
+            lineage = record.get("forkedFrom")
+            if (not isinstance(anchor, dict) or anchor.get("engine") != "codex"
+                    or anchor.get("cwd") != record.get("cwd")
+                    or not isinstance(anchor.get("createArgs"), dict)
+                    or fingerprint_v2(
+                        engine="codex", cwd=anchor["cwd"],
+                        create_args=anchor["createArgs"], fork_anchor=anchor,
+                    ) != record.get("createSha256")
+                    or not isinstance(lineage, dict)
+                    or lineage != codex_fork_lineage(anchor, child_id=wid)):
+                raise CreationIndeterminate("Codex fork terminal original anchor mismatch")
+        self._check_original_create_intent(
+            self._owner(wid), engine="codex", worker_id=wid,
+            fingerprint=record.get("createSha256"), native={}, anchor=anchor,
+        )
+        activation = claim.get("nativeActivation")
+        source = f"ccx-worker:{wid}"
+        if (not isinstance(activation, dict)
+                or activation.get("state") not in {
+                    "unprepared", "prepared", "submitted-unknown", "confirmed", "rejected", "local-refused",
                 }
-                if (not isinstance(effect, dict)
-                        or any(effect.get(k) != v for k, v in expected.items())
-                        or (
-                            (effect.get("nativeMethod") != "thread/fork"
-                             or effect.get("forkAnchor") != anchor)
-                            if anchor is not None else
-                            ("nativeMethod" in effect or "forkAnchor" in effect)
+                or claim.get("workerId") != wid
+                or claim.get("engine") != "codex"
+                or claim.get("generation") != self.generation
+                or claim.get("fingerprintVersion") != 2
+                or claim.get("createSha256") != record.get("createSha256")
+                or claim.get("nativeBinding") != {}
+                or claim.get("forkAnchor") != anchor
+                or record.get("fingerprintVersion") != 2
+                or record.get("terminalOnly") or record.get("nativeCreate")
+                or not isinstance(record.get("native"), dict)
+                or (activation.get("state") not in {"confirmed", "rejected"}
+                    and (record["native"].get("threadId") is not None
+                         or record["native"].get("nativeState") != "not-started-proven"))):
+            raise CreationIndeterminate("original local refusal claim/record ineligible")
+        if activation["state"] == "unprepared":
+            if not fence:
+                return None
+            if activation.get("submissionId") is not None or activation.get("source") is not None:
+                raise CreationIndeterminate("unprepared Codex claim already has a submission")
+            activation = self._prepare_activation_locked(wid, claim, source)
+        if (activation.get("source") != source
+                or not isinstance(activation.get("submissionId"), str)
+                or not activation["submissionId"]):
+            raise CreationIndeterminate("original local refusal claim/record ineligible")
+        token = activation["submissionId"]
+        key = hashlib.sha256(("activate\x00" + token).encode()).hexdigest()
+        expected = {
+            "workerId": wid, "engine": "codex",
+            "generation": self.generation, "kind": "activate",
+            "token": token, "state": "submitted-unknown",
+            "source": source, "createSha256": record["createSha256"],
+        }
+        try:
+            with self._gen("runtime-metadata", "codex-native-effects", wid, create=fence) as fd:
+                with _flock_at(fd, key + ".lock", exclusive=fence, create=fence, timeout=.5):
+                    effect = _read_json(fd, key + ".json")
+                    if effect is None and fence:
+                        effect = {
+                            **expected, "daemonInstanceId": "kill:" + uuid4().hex,
+                            "daemonPid": os.getpid(), "appServerPid": None,
+                        }
+                        if anchor is not None:
+                            effect.update(nativeMethod="thread/fork", forkAnchor=anchor)
+                        effect["nativeNotSubmitted"] = _native_codex_local_proof(
+                            effect, "killed before Codex start was submitted", "killed",
                         )
-                        or not isinstance(effect.get("daemonInstanceId"), str)
-                        or not effect["daemonInstanceId"]
-                        or type(effect.get("daemonPid")) is not int
-                        or effect["daemonPid"] <= 0
-                        or (effect.get("appServerPid") is not None
-                            and (type(effect["appServerPid"]) is not int
-                                 or effect["appServerPid"] <= 0))):
-                    raise StorageIntegrityError("original local refusal marker identity changed")
-                proof = effect.get("nativeNotSubmitted")
-                if proof is None:
-                    if activation["state"] == "local-refused":
-                        raise StorageIntegrityError("terminal local refusal has no original proof")
-                    return None
-                if (not isinstance(proof, dict)
-                        or effect.get("nativeCandidate") is not None
-                        or effect.get("nativeRejected") is not None
-                        or proof.get("stage") not in {
-                            "capacity", "not-ready", "daemon-stopping",
-                            "transport-zero-bytes", "shell-env",
-                        }
-                        or proof.get("nativeRequestWritten") is not False
-                        or not isinstance(proof.get("reason"), str)
-                        or not proof["reason"]
-                        or len(proof["reason"].encode("utf-8")) > 1024
-                        or proof.get("reasonSha256") != hashlib.sha256(
-                            proof["reason"].encode("utf-8")
-                        ).hexdigest()
-                        or proof.get("appServerPid") != effect.get("appServerPid")
-                        or proof.get("localEvidenceSha256") != _digest({
-                            "workerId": wid, "generation": self.generation,
-                            "createSha256": record["createSha256"],
-                            "source": source, "submissionId": token,
-                            "daemonInstanceId": effect["daemonInstanceId"],
-                            "daemonPid": effect["daemonPid"],
-                            "nativeNotSubmitted": {
-                                "stage": proof["stage"], "reason": proof["reason"],
-                                "reasonSha256": proof["reasonSha256"],
-                                "nativeRequestWritten": False,
-                                "appServerPid": proof["appServerPid"],
-                            },
-                        })):
-                    raise StorageIntegrityError("local refusal proof malformed/contradictory")
-                evidence = _digest({
-                    "workerId": wid, "generation": self.generation,
-                    "createSha256": record["createSha256"],
-                    "source": source, "submissionId": token,
-                    "nativeNotSubmitted": proof,
-                })
-                if activation["state"] in ("confirmed", "rejected"):
-                    raise CreationConflict("provider outcome contradicts local non-submission")
-                if activation["state"] == "local-refused":
-                    if (activation.get("nativeNotSubmitted") != proof
-                            or activation.get("nativeEvidenceSha256") != evidence):
-                        raise CreationConflict("terminal local refusal proof cannot change")
-                else:
-                    update = dict(claim)
-                    update["nativeActivation"] = {
-                        **activation, "state": "local-refused",
-                        "nativeEvidenceSha256": evidence,
-                        "nativeNotSubmitted": dict(proof),
-                    }
-                    self._write(("claims",), wid + ".json", update)
-                return {
-                    "localRefused": True, "workerId": wid, "engine": "codex",
-                    "source": source, "submissionId": token,
-                    "reason": proof["reason"], "stage": proof["stage"],
-                    "nativeEvidenceSha256": evidence,
+                        _write_json(fd, key + ".json", effect)
+        except FileNotFoundError:
+            if fence:
+                raise
+            effect = None
+        if effect is None:
+            if activation["state"] == "local-refused":
+                raise StorageIntegrityError("terminal local refusal lacks original effect marker")
+            return None
+        if (not isinstance(effect, dict)
+                or any(effect.get(k) != v for k, v in expected.items())
+                or (
+                    (effect.get("nativeMethod") != "thread/fork"
+                     or effect.get("forkAnchor") != anchor)
+                    if anchor is not None else
+                    ("nativeMethod" in effect or "forkAnchor" in effect)
+                )
+                or not isinstance(effect.get("daemonInstanceId"), str)
+                or not effect["daemonInstanceId"]
+                or type(effect.get("daemonPid")) is not int
+                or effect["daemonPid"] <= 0
+                or "appServerPid" not in effect
+                or (effect.get("appServerPid") is not None
+                    and (type(effect["appServerPid"]) is not int
+                         or effect["appServerPid"] <= 0))):
+            raise StorageIntegrityError("original local refusal marker identity changed")
+        proof = effect.get("nativeNotSubmitted")
+        if proof is None:
+            if activation["state"] == "local-refused":
+                raise StorageIntegrityError("terminal local refusal has no original proof")
+            if activation["state"] == "prepared" or effect["appServerPid"] is None:
+                raise StorageIntegrityError("unexpected native write before dispatch")
+            return effect
+        if (not isinstance(proof, dict)
+                or effect.get("nativeCandidate") is not None
+                or effect.get("nativeRejected") is not None
+                or proof.get("stage") not in {
+                    "capacity", "not-ready", "daemon-stopping",
+                    "transport-zero-bytes", "shell-env", "killed",
                 }
+                or proof.get("nativeRequestWritten") is not False
+                or not isinstance(proof.get("reason"), str)
+                or not proof["reason"]
+                or len(proof["reason"].encode("utf-8")) > 1024
+                or proof != _native_codex_local_proof(effect, proof["reason"], proof["stage"])):
+            raise StorageIntegrityError("local refusal proof malformed/contradictory")
+        evidence = _digest({
+            "workerId": wid, "generation": self.generation,
+            "createSha256": record["createSha256"],
+            "source": source, "submissionId": token,
+            "nativeNotSubmitted": proof,
+        })
+        if activation["state"] in ("confirmed", "rejected"):
+            raise CreationConflict("provider outcome contradicts local non-submission")
+        if activation["state"] == "local-refused":
+            if (activation.get("nativeNotSubmitted") != proof
+                    or activation.get("nativeEvidenceSha256") != evidence):
+                raise CreationConflict("terminal local refusal proof cannot change")
+        else:
+            claim["nativeActivation"] = {
+                **activation, "state": "local-refused",
+                "nativeEvidenceSha256": evidence,
+                "nativeNotSubmitted": dict(proof),
+            }
+            self._write(("claims",), wid + ".json", claim)
+        return effect
 
     def bind_confirmed_native(self, target: str) -> dict:
         """Publish exact positive native owner binding without stale record write.

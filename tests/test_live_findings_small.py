@@ -1,12 +1,9 @@
 """Regressions for live tester's standalone notify and unstarted Codex kill."""
 import ccx.notify.deliver as notify_deliver
 
-import pytest
-
 from ccx import constants
 from ccx.notify import registry as parent_notify
 from ccx.ops import terminate
-from ccx.errors import CcxError
 from ccx.ops.creation_steps import prepare_worker
 from ccx.store.root import require_ccx_active
 from ccx.constants import S
@@ -21,14 +18,9 @@ def test_kill_unactivated_codex_marks_stopped_without_daemon(short_root, tmp_pat
     monkeypatch.setattr(codex_runtime, "daemon_rpc", lambda *_a, **_k:
                         (_ for _ in ()).throw(AssertionError("must not contact daemon")))
 
-    # A prepared start may still be dispatched by its creator: no shortcut.
-    with pytest.raises(CcxError):
-        terminate.confirmed_kill_uuid(store, target, timeout=1)
-    assert store.record(target)["lifecycle"]["state"] == "unavailable"
-
-    # Live case: `shutdown` refused the start locally, so Codex never saw it.
-    monkeypatch.setattr(store, "native_activation", lambda _h: {"state": "local-refused"})
+    assert store.native_activation(target)["state"] == "unprepared"
     result = terminate.confirmed_kill_uuid(store, target, timeout=1)
+    assert store.reconcile_codex_local_refusal(target)["stage"] == "killed"
     assert result["state"] == "stopped" and result["killed"]
     assert not result["resumable"] and not result["interrupted"]
     assert store.record(target)["lifecycle"]["state"] == "dead"

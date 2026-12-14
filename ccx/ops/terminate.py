@@ -278,30 +278,22 @@ def confirmed_kill_uuid(
                 result = _kill_claude_locked(store, handle, worker_id, deadline,
                                              recover_pending=False)
     else:
-        # A creation refused locally never reached Codex, so there is no
-        # provider thread to unload. (A prepared one may still be dispatched.)
-        if (native.get("nativeState") == "not-started-proven"
-                and native.get("threadId") is None
-                and store.native_activation(handle).get("state") == "local-refused"):
-            changed = original.get("state") != "dead"
-            if changed:
-                store.mutate_record(
-                    handle,
-                    patches={
-                        "lifecycle.state": "dead",
-                        "lifecycle.since": int(time.time() * 1000),
-                        "lifecycle.activeTurnId": None,
-                    },
-                    expect={"lifecycle.state": original.get("state")},
-                )
-            store.revalidate()
-            return {
-                "engine": "codex", "short": worker_id[:8], "worker": handle,
-                "worker_id": worker_id, "killed": True, "changed": changed,
-                "interrupted": False, "native_state": "dead", "state": "stopped",
-                "parked": True, "history_retained": True,
-                "resume_available": False, "resumable": False,
-            }
+        if native.get("nativeState") == "not-started-proven" and native.get("threadId") is None:
+            from ccx.codex.runtime import daemon_status
+            changed = store.retire_unconfirmed_codex_start(
+                handle, daemon_status=lambda: daemon_status(
+                    timeout=left(deadline, _CODEX_PROBE_CAP_S), presence_only=True,
+                ),
+            )
+            if changed is not None:
+                store.revalidate()
+                return {
+                    "engine": "codex", "short": worker_id[:8], "worker": handle,
+                    "worker_id": worker_id, "killed": True, "changed": changed,
+                    "interrupted": False, "native_state": "dead", "state": "stopped",
+                    "parked": True, "history_retained": True,
+                    "resume_available": False, "resumable": False,
+                }
         from ccx.store.root import NativeActionDenied
         try:
             source = store.codex_source(handle)
