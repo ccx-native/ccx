@@ -27,7 +27,7 @@ from ccx.codex.evidence import (
 )
 from ccx.errors import InvalidRequest
 from ccx.store.paths import events_ndjson_path
-from ccx.store.worker_state import normalize_native_state
+from ccx.store.worker_state import public_worker_state
 
 CURSOR_PREFIX = "ev1."
 POLL_S = 0.2
@@ -690,9 +690,10 @@ def _check_tail(tail, after) -> int | None:
 
 
 def state_of(record: dict[str, Any] | None) -> dict[str, Any]:
-    """The worker's recorded state, normalized, for a page or heartbeat."""
-    native = ((record or {}).get("lifecycle") or {}).get("state")
-    return {"state": normalize_native_state(native), "native_state": native}
+    """Current worker state for a page or heartbeat, independent of past events."""
+    record = record or {}
+    state = public_worker_state(record.get("engine"), record.get("lifecycle"))
+    return {key: state[key] for key in ("state", "native_state", "state_source")}
 
 
 def read_page(

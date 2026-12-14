@@ -40,7 +40,7 @@ from ccx.errors import (
     WorkerApiError,
     WorkerRateLimited,
 )
-from ccx.store.worker_state import normalize_native_state
+from ccx.store.worker_state import normalize_native_state, project_runtime_state
 from ccx.version import ccx_version
 
 PROTOCOL_VERSION = 2
@@ -369,8 +369,14 @@ def _rpc_worker(store, source: dict, *, context: bool = True,
             background = _background_task_block_for_worker(store, store.resolve(handle))
         except Exception:
             background = {"background_tasks_supported": False}
+    # Reuse the inspector's host observation only for the same record.
+    state = None
+    lifecycle = record.get("lifecycle")
+    if (isinstance(lifecycle, dict) and "loaded" in source and "record_revision" in source
+            and source["record_revision"] == record.get("recordRevision")):
+        state = project_runtime_state(lifecycle.get("state"), source["loaded"])
     return project_worker_view(
-        handle, record, context=context_data, background=background,
+        handle, record, state=state, context=context_data, background=background,
         last_settled_turn=settled,
     )
 
@@ -1246,6 +1252,8 @@ def _error_from_exception(
     if isinstance(error, BudgetStopped):
         return _error(request_id, "budget_stopped", str(error), details=details)
     if isinstance(error, SessionUnavailable):
+        if error.reason is not None:
+            details["reason"] = error.reason
         return _error(
             request_id, "runtime_unavailable", str(error), details=details
         )

@@ -135,7 +135,8 @@ def test_abrupt_kill_is_gone_within_the_held_read_then_revival_is_live(owned):
     assert page["events"] == [] and page["timed_out"] is False
     assert elapsed < 0.5 + runtime_presence.HOST_MISSING_GRACE_S + 1.0
     assert page["next_cursor"] == cursor and page["gap"] is None
-    assert page["state"] == "busy"  # Recorded state untouched: not a settlement.
+    assert (page["state"], page["native_state"]) == ("failed", "crashed")
+    assert store.record(A)["lifecycle"]["state"] == "busy"  # No settlement written.
 
     # Reconnect: a fresh subscriber sees it on its first held page.
     again, elapsed = held(store, f"claude:{A}", wait=1.0, after=cursor)
@@ -331,7 +332,8 @@ def test_cli_snapshot_and_follow_heartbeats_carry_runtime(owned):
         second = json.loads(follow.stdout.readline())
         assert second["kind"] == "heartbeat" and second["runtime"] == "gone"
         assert time.monotonic() - started < 3.0
-        assert second["state"] == "busy" and second["cursor"] == first["cursor"]
+        assert second["state"] == "failed" and second["native_state"] == "crashed"
+        assert second["state_source"] == "derived" and second["cursor"] == first["cursor"]
 
 
 # -- source integrity before presence -----------------------------------------

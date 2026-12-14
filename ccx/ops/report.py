@@ -15,6 +15,7 @@ from ccx.errors import (
 from ccx.workers import WorkerClient
 from ccx.codex.reports import earlier_answers
 from ccx.store.identity import canonical_worker_id
+from ccx.store.worker_state import public_worker_state
 from ccx.ops.common import _DEFAULT_REPORT_CHARS, _DEFAULT_TRANSCRIPT_PAGE, _DEFAULT_TRANSCRIPT_TOOL_BYTES, _ENGINES, _TRANSCRIPT_CURSOR_PREFIX, _TRANSCRIPT_LOCATOR_PREFIX, _WORKERS, _decode_opaque, _encode_opaque, recorded_inspector, split_target
 
 
@@ -36,7 +37,7 @@ def _latest_native_report(
     owner = store.resolve(handle)
     record = store.record(handle)
     lifecycle = record.get("lifecycle") or {}
-    state = lifecycle.get("state")
+    state = public_worker_state(engine, lifecycle)["native_state"]
     failed = state in {"crashed", "failed"}
     running = not failed and bool(
         lifecycle.get("activeTurnId") or lifecycle.get("activeTurnRef")

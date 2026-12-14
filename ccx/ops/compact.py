@@ -12,6 +12,7 @@ from ccx.errors import (
 )
 from ccx.ops.common import split_target
 from ccx.ops.send import ensure_ready
+from ccx.store.worker_state import public_worker_state
 
 
 def _original_claude_compact_view(store, owner, rec: dict, operation_id: str,
@@ -29,7 +30,7 @@ def _original_claude_compact_view(store, owner, rec: dict, operation_id: str,
     latest = store.record(owner.worker)
     return {
         "short": owner.short, "worker_id": owner.worker_id,
-        "state": (latest.get("lifecycle") or {}).get("state"),
+        "state": public_worker_state("claude", latest.get("lifecycle"))["native_state"],
         "compacted": status == "succeeded",
         "message": result.get("message"),
         "pre_tokens": result.get("pre_tokens"),

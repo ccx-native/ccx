@@ -4,7 +4,7 @@ import hashlib
 import json
 import os
 from typing import Any
-from ccx.store.liveness import recorded_host_loaded
+from ccx.store.worker_state import public_worker_state
 from ccx.client import CcxClient
 from ccx.codex.client import CodexClient
 from ccx.errors import (
@@ -221,8 +221,7 @@ def recorded_inspector(store, target: str) -> dict[str, Any]:
         facts = (CcxClient._uuid_background_task_facts_owned(store, owner, rec)
                  if owner.engine == "claude" else None)
         background = background_task_block(facts, supported=owner.engine == "claude")
-    lifecycle = rec.get("lifecycle")
-    lifecycle = lifecycle if isinstance(lifecycle, dict) else {}
+    state = public_worker_state(owner.engine, rec.get("lifecycle"))
     native = rec.get("native")
     native = native if isinstance(native, dict) else {}
     args = rec.get("createArgs")
@@ -238,12 +237,13 @@ def recorded_inspector(store, target: str) -> dict[str, Any]:
         "cwd": rec.get("cwd"),
         "forked_from": public_lineage(rec),
         "state": {
-            "state": lifecycle.get("state"),
-            "native_state": native.get("nativeState"),
-            "source": "recorded",
+            "state": state["state"] if state["loaded"] is False else state["native_state"],
+            "native_state": (state["native_state"] if state["loaded"] is False
+                             else native.get("nativeState")),
+            "source": state["state_source"],
         },
-        "host": "unobserved",
-        "loaded": recorded_host_loaded(owner.engine, lifecycle),
+        "host": "dead" if state["loaded"] is False else "unobserved",
+        "loaded": state["loaded"],
         "native": {
             "session_id": native.get("sessionId") if owner.engine == "claude" else None,
             "thread_id": native.get("threadId") if owner.engine == "codex" else None,

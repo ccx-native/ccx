@@ -13,9 +13,8 @@ from pathlib import Path
 from threading import Lock
 from typing import Callable, Iterator, Mapping
 from uuid import uuid4, uuid5, NAMESPACE_URL
-from ccx.store.liveness import recorded_host_loaded
 from ccx.system import oslayer
-from ccx.store.worker_state import normalize_native_state
+from ccx.store.worker_state import public_worker_state
 from ccx.store.identity import (
     ENGINES, EngineMismatch, InvalidTarget, OwnerConflict, UnknownWorker,
     WorkerOwner, canonical_worker_id, parse_managed_target,
@@ -459,8 +458,8 @@ class GenerationStore:
 
         Every row is selected by its one global full-UUID owner file and a
         separate exact engine/full-ID record. No short, display name or native
-        session/thread ID ever authorizes a row. Status is RECORDED, not a
-        guess of host liveness; callers inspect live host status separately.
+        session/thread ID ever authorizes a row. Only the underlying records are
+        cached. Host presence is sampled on every scan, before state filtering.
         """
         if engine is not None and engine not in ENGINES:
             raise StorageIntegrityError("unsupported inventory engine")
@@ -551,10 +550,8 @@ class GenerationStore:
                     continue
                 if cwd is not None and rec.get("cwd") != cwd:
                     continue
-                lifecycle = rec.get("lifecycle")
-                lc = lifecycle if isinstance(lifecycle, dict) else {}
-                durable_state = lc.get("state")
-                normalized_state = normalize_native_state(durable_state)
+                projected = public_worker_state(owner["engine"], rec.get("lifecycle"))
+                normalized_state = projected["state"]
                 if owner["engine"] == "claude" and normalized_state == "idle":
                     from ccx.store.worker_state import claude_recorded_delivery_busy
                     # Stream owner-matched receipts and stop at the first
@@ -608,9 +605,8 @@ class GenerationStore:
                     "name": rec.get("name"),
                     "cwd": rec.get("cwd"),
                     "spawned_by": spawned,
+                    **projected,
                     "state": normalized_state,
-                    "state_source": "recorded",  # no live/native guesses
-                    "native_state": durable_state,
                     "terminal_only": bool(rec.get("terminalOnly")),
                     "created_at": born,
                     "last_turn_at": last,
@@ -620,7 +616,6 @@ class GenerationStore:
                        if proven_owner.engine in ("codex", "agy") else {}),
                     "requested_model": args.get("model"),
                     "requested_effort": args.get("effort"),
-                    "loaded": recorded_host_loaded(proven_owner.engine, lc),
                 }
                 if bad_stamps:
                     row["warning"] = ("invalid optional timestamp: "

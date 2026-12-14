@@ -106,6 +106,7 @@ def wait_worker(
     from ccx.codex.read import pending_input as codex_pending
     from ccx.constants import CODEXD_RPC_GENERATION
     from ccx.store.liveness import owned_process
+    from ccx.store.worker_state import project_runtime_state
     from ccx.store.root import GenerationError, require_ccx_active
     from ccx.workers import _claude_pending
 
@@ -282,6 +283,10 @@ def wait_worker(
             "timed_out": False,
             "_served": served, "_unavailable": unavailable, "_pending": pending,
         }
+        if engine == "claude" and unavailable and lc.get("hostPid"):
+            # Keep the wait verdict and startup grace separate from display state.
+            projected = project_runtime_state(state, loaded=False)
+            result["state"] = result["native_state"] = projected["native_state"]
         if engine == "codex" and state == "idle" and active is None:
             stop = rec.get("quotaStop") or {}
             if (isinstance(last_turn, dict)

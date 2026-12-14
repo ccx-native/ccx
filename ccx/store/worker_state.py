@@ -1,15 +1,22 @@
-"""Pure worker lifecycle projection shared by normalized public surfaces."""
+"""Read-only worker lifecycle projection shared by normalized public surfaces."""
 
 from __future__ import annotations
 
 from typing import Any
 
+from ccx.store.liveness import recorded_host_loaded
+
 RUNTIME_SERVED = "served"
 RUNTIME_ABSENT = "absent"
 RUNTIME_INCONCLUSIVE = "inconclusive"
-RUNTIME_PRESENCE = frozenset(
-    {RUNTIME_SERVED, RUNTIME_ABSENT, RUNTIME_INCONCLUSIVE}
-)
+
+_ABSENT_NATIVE = {
+    "booting": "crashed",
+    "resuming": "crashed",
+    "busy": "crashed",
+    "waiting": "crashed",
+    "idle": "dead",
+}
 
 _STATE = {
     "booting": "starting",
@@ -28,45 +35,28 @@ def normalize_native_state(native: Any) -> str:
     return _STATE.get(native, "unavailable")
 
 
-def project_runtime_state(
-    recorded_native: str | None,
-    live_state: str | None,
-    runtime_presence: str,
-) -> dict[str, Any]:
-    """Project one truthful normalized lifecycle from durable and live facts."""
-    if runtime_presence not in RUNTIME_PRESENCE:
-        raise ValueError(f"invalid runtime presence: {runtime_presence!r}")
+def public_worker_state(engine: str, lifecycle: dict | None) -> dict[str, Any]:
+    """Project a fresh host observation without changing the recorded lifecycle.
 
-    if runtime_presence == RUNTIME_SERVED:
-        native = (
-            live_state
-            if isinstance(live_state, str) and live_state
-            else recorded_native
-        )
-        return {
-            "state": normalize_native_state(native),
-            "native_state": native,
-            "loaded": True,
-        }
+    A missing identity or inconclusive probe leaves the record authoritative.
+    Only a live Claude lifetime has a per-worker host to check.
+    """
+    native = lifecycle.get("state") if isinstance(lifecycle, dict) else None
+    loaded = None
+    if engine == "claude" and native in _ABSENT_NATIVE:
+        loaded = recorded_host_loaded(engine, lifecycle)
+    return project_runtime_state(native, loaded)
 
-    native = recorded_native
-    if runtime_presence == RUNTIME_ABSENT:
-        if native == "idle":
-            normalized = "stopped"
-        elif native in {"busy", "waiting", "resuming"}:
-            normalized = "failed"
-        else:
-            normalized = normalize_native_state(native)
-        return {
-            "state": normalized,
-            "native_state": native,
-            "loaded": False,
-        }
 
+def project_runtime_state(native: str | None, loaded: bool | None) -> dict[str, Any]:
+    """Reuse an existing host observation for the same record."""
+    if loaded is False:
+        native = _ABSENT_NATIVE.get(native, native)
     return {
         "state": normalize_native_state(native),
         "native_state": native,
-        "loaded": None,
+        "state_source": "derived" if loaded is False else "recorded",
+        "loaded": loaded,
     }
 
 

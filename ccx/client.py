@@ -53,6 +53,7 @@ from .errors import (
 )
 from ccx.store.paths import ensure_dirs, events_ndjson_path, sock_path
 from ccx.store.records import read_record
+from ccx.store.worker_state import public_worker_state
 from ccx.ops.terminate import KILL_TIMEOUT_DEFAULT_S
 from ccx.claude.managed_turns import latest_settled_turn, settlement_for_turn
 from ccx.rpc.rpc import (
@@ -183,12 +184,12 @@ class CcxClient:
         args = args if isinstance(args, dict) else {}
         stats = rec.get("stats")
         stats = stats if isinstance(stats, dict) else {}
-        lifecycle = rec.get("lifecycle")
-        lifecycle = lifecycle if isinstance(lifecycle, dict) else {}
+        state = (inventory_row if inventory_row is not None
+                 else public_worker_state("claude", rec.get("lifecycle")))
         return SessionInfo(
             short=owner.short, worker_id=owner.worker_id,
             session_id=native.get("sessionId"), name=rec.get("name"),
-            cwd=rec.get("cwd"), state=lifecycle.get("state"),
+            cwd=rec.get("cwd"), state=state["native_state"],
             model=args.get("model"), effort=args.get("effort"),
             last_turn_at=(inventory_row["last_turn_at"] if inventory_row is not None
                           else rec.get("lastTurnAt")),
@@ -518,7 +519,7 @@ class CcxClient:
         latest=self._uuid_store.record(wid)
         return self._semantic_result(
             wid,delivery_id,original,
-            state=(latest.get("lifecycle") or {}).get("state"),
+            state=public_worker_state("claude", latest.get("lifecycle"))["native_state"],
         )
 
     @staticmethod
@@ -1137,7 +1138,7 @@ class CcxClient:
         current = self._uuid_store.record(worker_id).get("lifecycle") or {}
         return self._steer_result(
             handle, delivery_id, probe.get("delivery"),
-            state=current.get("state"), timed_out=False,
+            state=public_worker_state("claude", current)["native_state"], timed_out=False,
         )
 
     def compact(
@@ -1436,7 +1437,7 @@ class CcxClient:
     # -- read paths ---------------------------------------------------------
 
     def peek(self, short: str, *, live: bool = False) -> SessionStatus:
-        """Recorded-only forensic status; native/liveness queries are fenced."""
+        """Read managed status without contacting the host."""
         from ccx.store.identity import UnknownWorker, IdentityError
         from ccx.store.root import GenerationError
         if live:
@@ -1448,8 +1449,7 @@ class CcxClient:
             if owner.engine != "claude":
                 raise InvalidRequest("CcxClient.peek requires a Claude full-UUID target")
             rec = self._uuid_store.record(owner.worker)
-            lc = rec.get("lifecycle")
-            lc = lc if isinstance(lc, dict) else {}
+            state = public_worker_state("claude", rec.get("lifecycle"))
             stats = rec.get("stats")
             stats = stats if isinstance(stats, dict) else {}
             import time as _time
@@ -1457,11 +1457,12 @@ class CcxClient:
             age = max(0,int(_time.time()-last/1000)) if type(last) is int and last>0 else None
             return SessionStatus(
                 short=owner.short, worker_id=owner.worker_id,
-                engine="claude", state=lc.get("state"),
+                engine="claude", state=state["native_state"],
                 turn=stats.get("turns"), last_turn_age_s=age,
-                host_status="unobserved",
+                host_status="dead" if state["loaded"] is False else "unobserved",
                 mode="managed",
-                waiting_for=PendingInput.from_waiting_for(rec.get("waitingFor")),
+                waiting_for=(None if state["loaded"] is False else
+                             PendingInput.from_waiting_for(rec.get("waitingFor"))),
                 context=commands_read._status_context_for_record(owner.worker, rec),
                 background_task_summary=rec.get("backgroundTaskSummary"),
             )

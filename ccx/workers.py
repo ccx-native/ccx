@@ -42,7 +42,7 @@ from .errors import (
     TurnIncomplete,
     worker_not_found,
 )
-from ccx.store.liveness import pid_alive, recorded_host_loaded
+from ccx.store.liveness import pid_alive
 from ccx.store.paths import sock_path
 from ccx.store.records import merge_lifecycle
 from ccx.rpc.rpc import _respawn, _respawn_failure_message, _rpc
@@ -51,6 +51,7 @@ from ccx.claude.usage import fetch_usage, usage_summary
 from ccx.store.worker_state import (
     RUNTIME_INCONCLUSIVE,
     normalize_native_state,
+    public_worker_state,
 )
 
 _ENGINES = ("claude", "codex")
@@ -132,7 +133,7 @@ def _public_created_result(store, raw: dict, *, fork: bool = False) -> dict:
             "worker created but public projection is incomplete; retain worker_id",
             info=raw, phase="inspect", cause=error,
         ) from error
-    native = (record.get("lifecycle") or {}).get("state")
+    native = public_worker_state(raw["engine"], record.get("lifecycle"))["native_state"]
     report = raw.get("report")
     reply = (report.get("text") if isinstance(report, dict)
              and report.get("status") == "completed"
@@ -708,11 +709,10 @@ class WorkerClient:
 
 
     def status(self, worker) -> dict:
-        """Recorded-only worker status, with native identity distinct."""
+        """Worker status with a read-only check of the recorded Claude host."""
         owner=self._uuid_owner(worker)
         rec=self._uuid_store.record(owner.worker)
-        lc=rec.get("lifecycle")
-        lc=lc if isinstance(lc,dict) else {}
+        state = public_worker_state(owner.engine, rec.get("lifecycle"))
         native=rec.get("native")
         native=native if isinstance(native,dict) else {}
         stats=rec.get("stats")
@@ -722,26 +722,23 @@ class WorkerClient:
         if owner.engine == "claude":
             observation = read_claude_observation(self._uuid_store, owner, rec)
             observed = observation.get("observedModel") if observation else None
+            pending = None if state["loaded"] is False else _claude_pending(rec.get("waitingFor"))
         else:
             observed = rec.get("resolvedModel")
+            pending = (_codex_pending(rec.get("pendingApprovals"))
+                       if state["native_state"] == "waiting" else None)
         return {
             "worker": owner.worker,
             "worker_id":owner.worker_id, "engine":owner.engine,
             "short":owner.short, "name":rec.get("name"),
-            "cwd":rec.get("cwd"), "state":normalize_native_state(lc.get("state")),
-            "native_state": lc.get("state"),
+            "cwd":rec.get("cwd"), **state,
             "native_id": (native.get("sessionId") if owner.engine=="claude"
                           else native.get("threadId")),
             "terminal_only":bool(rec.get("terminalOnly")),
-            "state_source":"recorded",
-            "host":"unobserved",
-            "loaded":recorded_host_loaded(owner.engine, lc),
+            "host": "dead" if state["loaded"] is False else "unobserved",
             # Recorded gate previews, like peek: the request_id is what
             # approve/reject/answer require; the host stays the final fence.
-            "pending_input": (_claude_pending(rec.get("waitingFor"))
-                              if owner.engine == "claude"
-                              else _codex_pending(rec.get("pendingApprovals"))
-                              if lc.get("state") == "waiting" else None),
+            "pending_input": pending,
             "last_turn_at":rec.get("lastTurnAt"),
             "managed_turns":stats.get("turns"),
             "requested_model":args.get("model"),
@@ -926,10 +923,10 @@ class WorkerClient:
         )
 
     def context(self, worker) -> dict:
-        """Read recorded carried-context evidence, never native liveness."""
+        """Read recorded carried-context evidence and worker state."""
         owner = self._uuid_owner(worker)
         rec = self._uuid_store.record(owner.worker)
-        lifecycle = rec.get("lifecycle") or {}
+        state = public_worker_state(owner.engine, rec.get("lifecycle"))
         native = rec.get("native") or {}
         if owner.engine == "claude":
             observation = read_claude_observation(self._uuid_store, owner, rec)
@@ -939,8 +936,9 @@ class WorkerClient:
         return {
             "worker": owner.worker, "worker_id": owner.worker_id,
             "engine": owner.engine, "short": owner.short,
-            "state": lifecycle.get("state"),
-            "native_state": native.get("nativeState"),
+            "state": state["state"] if state["loaded"] is False else state["native_state"],
+            "native_state": (state["native_state"] if state["loaded"] is False
+                             else native.get("nativeState")),
             **public_context(
                 block, engine=owner.engine,
                 compacting=(owner.engine == "codex"
@@ -973,14 +971,16 @@ class WorkerClient:
                     seen = observe(self._uuid_store, self._uuid_store.resolve(handle), rec)
                     rec = seen["record"]
                     lifecycle = {**(rec.get("lifecycle") or {}), "state": seen["native_state"]}
+                state = public_worker_state(item["engine"], lifecycle)
                 stats = rec.get("stats") or {}
                 args = rec.get("createArgs")
                 args = args if isinstance(args, dict) else {}
-                context = self.context(handle)
+                context = (commands_read._status_context_for_record(handle, rec)
+                           if item["engine"] == "claude" else self.context(handle))
                 row.update(
                     name=rec.get("name"),
-                    state=_state(lifecycle.get("state")),
-                    native_state=lifecycle.get("state"),
+                    state=state["state"],
+                    native_state=state["native_state"],
                     turns=stats.get("turns"),
                     requested_model=args.get("model"),
                     observed_model=item["observed_model"],
@@ -1947,8 +1947,7 @@ class WorkerClient:
                             pinned, before_offset=end_offset,
                             turns=claude_recent_turns)
                     document = _conv.build_claude(
-                        view, state=normalize_native_state(
-                            (rec.get("lifecycle") or {}).get("state")),
+                        view, state=public_worker_state("claude", rec.get("lifecycle"))["state"],
                         worker=owner.worker,
                         max_tool_result_bytes=max_tool_result_bytes,
                         before_offset=end_offset, after_offset=after_offset,

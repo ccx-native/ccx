@@ -190,6 +190,11 @@ class SessionUnavailable(CcxError):
 
     exit_code = EXIT_UNAVAILABLE
 
+    def __init__(self, message: str = "", *, short: str | None = None,
+                 reason: str | None = None):
+        super().__init__(message, short=short)
+        self.reason = reason
+
 
 class EngineCliNotFound(SessionUnavailable):
     """An engine's configured native executable cannot run; exit 3."""

@@ -92,13 +92,14 @@ class ClaudeContext:
                     *, note: str | None = None) -> "ClaudeContext":
         """Project a session record plus its merged context block."""
         from ccx.claude.context import public_context
+        from ccx.store.worker_state import public_worker_state
         worker_id = rec.get("workerId")
         return cls(
             short=worker_id[:8] if isinstance(worker_id, str) else rec.get("short"),
             worker_id=worker_id,
             name=rec.get("name"),
             cwd=rec.get("cwd"),
-            state=(rec.get("lifecycle") or {}).get("state"),
+            state=public_worker_state("claude", rec.get("lifecycle"))["native_state"],
             note=note,
             **public_context(block, engine="claude"),
         )

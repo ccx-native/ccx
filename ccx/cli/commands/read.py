@@ -13,7 +13,7 @@ from ccx.constants import (
     EXIT_UNAVAILABLE,
     S,
 )
-from ccx.store.liveness import recorded_host_loaded
+from ccx.store.worker_state import public_worker_state
 from ccx.errors import (
     CcxError,
     EngineCliNotFound,
@@ -248,7 +248,7 @@ def cmd_list(args):
             row for row in rows
             if max(row.get("last_turn_at") or 0, row.get("created_at") or 0) >= floor
         ]
-    # Advisory recorded-only predicates, never a probe of native liveness.
+    # Apply advisory filters after the host check in list_workers.
     if args.active:
         rows = [row for row in rows if not row.get("terminal_only")
                 and row.get("state") in {"starting", "idle", "busy", "waiting"}]
@@ -689,11 +689,11 @@ def _agy_status_row(store, owner) -> dict:
     }
 
 
-def _recorded_peek_pending(owner, rec: dict) -> dict:
+def _recorded_peek_pending(owner, rec: dict, state: str | None) -> dict:
     """One recorded-only gate projection for status and conversation peek."""
     if owner.engine == "claude":
         waiting = rec.get("waitingFor")
-        if not isinstance(waiting, dict):
+        if state in {"failed", "stopped"} or not isinstance(waiting, dict):
             return {"pending_input_observed": False}
         return {
             "pending_input_observed": True,
@@ -787,7 +787,7 @@ def _peek_conversation(args, store):
                 or not isinstance(doc.get("evidence"), dict)):
             raise SessionUnavailable("The conversation is incomplete; retry after the worker finishes writing")
         rec = store.record(owner.worker)
-        pending = _recorded_peek_pending(owner, rec)
+        pending = _recorded_peek_pending(owner, rec, doc.get("state"))
         bg_summary = rec.get("backgroundTaskSummary")
         store.revalidate()
     except (CcxError, GenerationError, IdentityError, OSError) as exc:
@@ -916,7 +916,6 @@ def cmd_peek(args):
     from ccx import constants
     from ccx.store.root import require_ccx_active
     store = require_ccx_active(constants.CCX_ROOT)
-    """Forensic-only exact-UUID recorded status; no host/native observation."""
     import time
     from ccx.store.root import GenerationError
     from ccx.store.identity import IdentityError
@@ -948,7 +947,6 @@ def cmd_peek(args):
         print("ccx peek: too many target UUIDs for one bounded snapshot",
               file=sys.stderr)
         raise SystemExit(1)
-    from ccx.store.worker_state import normalize_native_state
     from ccx.store.discovery import _query, _match
 
     def read_one(target):
@@ -958,8 +956,7 @@ def cmd_peek(args):
         if owner.engine == "agy":
             return _agy_status_row(store, owner)
         rec = store.record(owner.worker)
-        lifecycle = rec.get("lifecycle")
-        lifecycle = lifecycle if isinstance(lifecycle, dict) else {}
+        projected = public_worker_state(owner.engine, rec.get("lifecycle"))
         native = rec.get("native")
         native = native if isinstance(native, dict) else {}
         stats = rec.get("stats")
@@ -967,7 +964,7 @@ def cmd_peek(args):
         timestamp = rec.get("lastTurnAt")
         age = (max(0, time.time() - timestamp / 1000)
                if type(timestamp) is int and timestamp > 0 else None)
-        state = normalize_native_state(lifecycle.get("state"))
+        state = projected["state"]
         if (owner.engine == "claude" and state == "idle"
                 and _claude_recorded_delivery_busy(owner.worker, rec)):
             state = "busy"
@@ -976,12 +973,12 @@ def cmd_peek(args):
             "worker_id": owner.worker_id,
             "engine": owner.engine,
             "short": owner.short,
+            **projected,
             "state": state,
-            "native_state": native.get("nativeState"),
-            "state_source": "recorded",
-            "host_status": "unobserved",
-            "loaded": recorded_host_loaded(owner.engine, lifecycle),
-            **_recorded_peek_pending(owner, rec),
+            "native_state": (projected["native_state"] if projected["loaded"] is False
+                             else native.get("nativeState")),
+            "host_status": "dead" if projected["loaded"] is False else "unobserved",
+            **_recorded_peek_pending(owner, rec, state),
             "turn": stats.get("turns"),
             "last_turn_age_s": age,
             "terminal_only": bool(rec.get("terminalOnly")),

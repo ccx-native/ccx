@@ -13,7 +13,7 @@ from ccx.errors import SessionNotFound, SessionUnavailable
 from ccx.ops import conversation as conv, history as hist
 from ccx.ops.conversation_paging import _source_transition_is_append_only
 from ccx.store.store import HISTORY_CHECKPOINT
-from ccx.store.worker_state import normalize_native_state
+from ccx.store.worker_state import public_worker_state
 
 _VERSION = 2
 _ADVANCE_BYTES = 64 * 1024 * 1024
@@ -168,11 +168,12 @@ def _read_pinned(store, owner, rec, opts, pinned, st, eof):
     source = _source(st, eof)
     saved = _load(store, scope, source)
     replay = saved if saved and saved.accepts(opts) else None
+    state = public_worker_state("claude", rec.get("lifecycle"))["state"]
     while True:
         starts = []
         doc = conv.build_claude(
             {**rec, "transcript": pinned, "short": owner.short, "sessionId": scope["session_id"]},
-            worker=owner.worker, state=normalize_native_state((rec.get("lifecycle") or {}).get("state")),
+            worker=owner.worker, state=state,
             max_tool_result_bytes=None if opts.needs_full_results() else 4096,
             after_offset=replay.offset if replay else 0, before_offset=eof, on_turn=starts.append,
         )

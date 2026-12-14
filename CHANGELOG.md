@@ -21,6 +21,7 @@ All notable changes to ccx are documented here. The format follows
 
 ### Fixed
 
+- Claude workers whose host died mid-turn now show as failed and can receive a new message.
 - ccx now works with its root on Linux NFS, including Amazon EFS. Some
   store locks failed there with "Bad file descriptor" (codexd could not
   start, and some sends and settlements failed) because NFS needs a

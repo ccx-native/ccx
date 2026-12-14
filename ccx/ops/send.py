@@ -230,6 +230,12 @@ def send_turn(
             # Same-token native effects were fenced before this branch.
             from ccx.store.liveness import owned_process
             lifecycle = rec.get("lifecycle") or {}
+            if mode == "steer_only" and host_gone(lifecycle):
+                raise SessionUnavailable(
+                    "This Claude worker's host stopped. There is no running turn to steer. "
+                    "To continue, send it as a new message.",
+                    short=worker_id[:8], reason="host_dead",
+                )
             if ((mode == "new_turn_only" and not reattach_admission)
                     or (mode in ("new_turn_only", "auto") and host_gone(lifecycle))):
                 ensure_ready(handle, expected_generation=store.generation,

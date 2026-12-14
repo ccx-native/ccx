@@ -1,4 +1,4 @@
-"""Pure V2 Local JSON worker/result presentation; never a native state adapter.
+"""V2 Local JSON worker/result presentation without native RPCs.
 
 This module deliberately owns no store, host, or daemon. Its callers provide a
 verified owned record and any already-read (bounded) enrichment. In particular,
@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ccx.store.worker_state import normalize_native_state
+from ccx.store.worker_state import public_worker_state
 
 WORKER_KEYS = (
     "worker", "engine", "name", "cwd", "model", "effort", "state",
@@ -56,6 +56,7 @@ def project_worker_view(
     handle: str,
     record: dict[str, Any],
     *,
+    state: dict[str, Any] | None = None,
     context: dict[str, Any] | None = None,
     background: dict[str, Any] | None = None,
     last_settled_turn: dict[str, Any] | None = None,
@@ -71,15 +72,14 @@ def project_worker_view(
     from ccx.ops.forking import public_lineage
 
     engine, _, _worker_id = handle.partition(":")
-    lifecycle = record.get("lifecycle")
-    lifecycle = lifecycle if isinstance(lifecycle, dict) else {}
+    if state is None:
+        state = public_worker_state(engine, record.get("lifecycle"))
     native = record.get("native")
     native = native if isinstance(native, dict) else {}
     create_args = record.get("createArgs")
     create_args = create_args if isinstance(create_args, dict) else {}
     stats = record.get("stats")
     stats = stats if isinstance(stats, dict) else {}
-    raw_state = lifecycle.get("state")
     lineage = public_lineage(record)
     if lineage is not None:
         lineage = {
@@ -104,10 +104,10 @@ def project_worker_view(
         "cwd": record.get("cwd"),
         "model": create_args.get("model"),
         "effort": create_args.get("effort"),
-        "state": normalize_native_state(raw_state),
-        "native_state": raw_state,
-        "state_source": "recorded",
-        "loaded": None,
+        "state": state["state"],
+        "native_state": state["native_state"],
+        "state_source": state["state_source"],
+        "loaded": False if state["loaded"] is False else None,
         "native_id": (native.get("sessionId") if engine == "claude"
                       else native.get("threadId")),
         "forked_from": lineage,

@@ -486,7 +486,7 @@ def _recorded_state(store: GenerationStore, target: str) -> dict:
     """Original record's state; a follower never probes native host or daemon."""
     record = store.record(target)
     from ccx.ops.event_feed import state_of
-    return {**state_of(record), "state_source": "recorded"}
+    return state_of(record)
 
 
 def wait_full_uuid_event_page(
@@ -596,7 +596,7 @@ def follow_full_uuid_events(
                 "cursor": current["next_cursor"], "gap": gap,
                 "ts": time.time(),
                 "state": current["state"], "native_state": current["native_state"],
-                "state_source": "recorded", "runtime": current["runtime"],
+                "state_source": current["state_source"], "runtime": current["runtime"],
             }
 
         gap = page["gap"]  # A later replay page must not erase the first gap.
