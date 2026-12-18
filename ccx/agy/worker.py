@@ -74,7 +74,7 @@ def create(*, cwd: str, name: str | None = None, model: str | None = None,
     """
     from ccx.agy.runtime import agy_binary, resolve_model
     from ccx.store.identity import InvalidTarget, canonical_worker_id, mint_worker_id
-    from ccx.store.records import sanitize_name, spawned_by_from_env
+    from ccx.store.records import spawned_by_from_env
     from ccx.store.store import fingerprint_v2
     from ccx.system.cwd_paths import canonical_cwd
     if prompt is not None and (not isinstance(prompt, str) or not prompt.strip()):
@@ -111,21 +111,8 @@ def create(*, cwd: str, name: str | None = None, model: str | None = None,
             f"Worker ID already belongs to another configuration: {exc}",
             short=chosen[:8], reason="global_worker_uuid_conflict",
             worker_id=chosen) from exc
-    now = _now_ms()
-    record = {
-        "schemaVersion": 2, "workerId": chosen, "short": chosen[:8],
-        "engine": ENGINE, "name": sanitize_name(name) or f"agy-{chosen[:8]}",
-        "cwd": directory, "createdAt": now,
-        "fingerprintVersion": 2, "createSha256": fingerprint, "forkAnchor": None,
-        "createArgs": create_args, "native": {}, "agySession": None,
-        "lifecycle": {"state": "idle", "since": now, "activeTurnId": None,
-                      "lastError": None},
-        "lastTurn": None, "lastReport": None, "lastTurnAt": None,
-        "context": None, "resolvedModel": None,
-        "stats": {"turns": 0, "inputTokens": 0, "outputTokens": 0},
-        "recordRevision": 0, "terminalOnly": False,
-        **({"spawnedBy": spawned_by} if spawned_by is not None else {}),
-    }
+    record = new_record(chosen, directory, name, create_args, fingerprint,
+                        spawned_by=reservation.spawned_by)
     store.publish_first_record(reservation, record)
     worker = f"{ENGINE}:{chosen}"
     for directory_path in (paths.turns_dir(chosen, store), paths.deliveries_dir(chosen, store)):
@@ -139,6 +126,27 @@ def create(*, cwd: str, name: str | None = None, model: str | None = None,
         result["turn"] = start_turn(store, owner, prompt,
                                     delivery_id=delivery_id or "create:initial", **options)
     return result
+
+
+def new_record(chosen, directory, name, create_args, fingerprint, *,
+               spawned_by=None, fork_anchor=None) -> dict:
+    from ccx.store.records import sanitize_name
+
+    now = _now_ms()
+    return {
+        "schemaVersion": 2, "workerId": chosen, "short": chosen[:8],
+        "engine": ENGINE, "name": sanitize_name(name) or f"agy-{chosen[:8]}",
+        "cwd": directory, "createdAt": now,
+        "fingerprintVersion": 2, "createSha256": fingerprint, "forkAnchor": fork_anchor,
+        "createArgs": create_args, "native": {}, "agySession": None,
+        "lifecycle": {"state": "idle", "since": now, "activeTurnId": None,
+                      "lastError": None},
+        "lastTurn": None, "lastReport": None, "lastTurnAt": None,
+        "context": None, "resolvedModel": None,
+        "stats": {"turns": 0, "inputTokens": 0, "outputTokens": 0},
+        "recordRevision": 0, "terminalOnly": False,
+        **({"spawnedBy": spawned_by} if spawned_by is not None else {}),
+    }
 
 
 # --- turn lock and liveness --------------------------------------------------
@@ -460,7 +468,7 @@ def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
                kind: str = "prompt", caps: dict | None = None,
                cap_group: str | None = None,
                answers_request_id: str | None = None,
-               answer_text: str | None = None) -> dict:
+               answer_text: str | None = None, require_first: bool = False) -> dict:
     """Start one turn for an idle worker, or report this delivery if it exists.
 
     Refused while another turn runs. Under the worker's lock: a delivery id
@@ -522,6 +530,15 @@ def start_turn(store, owner, text: str, *, delivery_id: str | None = None,
             if status not in ("queued", "not-delivered"):
                 return _duplicate(existing)
         previous_state = lifecycle.get("state")
+        if require_first:
+            last_turn = record.get("lastTurn") or {}
+            if previous_state == "waiting" or (
+                last_turn and last_turn.get("turnId") != (existing or {}).get("turnId")
+            ):
+                raise OperationConflict(
+                    "Cannot deliver the fork's initial prompt after another turn",
+                    short=owner.short, reason="initial_delivery_conflict",
+                    worker_id=worker_id)
         if kind == "compact" and previous_state == "waiting":
             # Any prompt to a waiting worker is taken as the answer.
             raise DeliveryRejected(

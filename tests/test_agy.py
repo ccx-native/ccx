@@ -1158,7 +1158,7 @@ _ARGUMENTS = {
     "answers": {"1": "a"}, "decision": "allow",
 }
 
-_WORKS = {"create", "send", "wait", "report", "status", "context", "stop", "kill",
+_WORKS = {"create", "fork", "send", "wait", "report", "status", "context", "stop", "kill",
           "resume", "set_model", "set_effort", "models", "capabilities", "list",
           "set_name", "summaries", "recap", "steer", "compact", "compact_status", "usage",
           "events", "follow", "conversation", "conversation_page", "answer"}
@@ -1235,7 +1235,7 @@ def test_cli_refuses_unsupported_commands_for_agy(agy, capsys):
     worker = agy.client.create(cwd=agy.cwd)["worker"]
     for argv in (["logs", worker], ["attach", worker],
                  ["approve", worker], ["reject", worker],
-                 ["fork", worker], ["vars", worker], ["notify", worker],
+                 ["vars", worker], ["notify", worker],
                  ["reconcile", worker, "--delivery-id", "x"]):
         with pytest.raises(SystemExit) as exited:
             main(argv)
@@ -1858,3 +1858,123 @@ def test_cli_events_and_follow_on_an_agy_worker(agy, capsys):
     assert "turn.ended" in out
     main(["events", worker, "--follow", "--timeout", "1", "--json"])
     assert "heartbeat" in capsys.readouterr().out
+
+
+def test_native_fork_copies_history_and_retries_the_same_child(agy, capsys):
+    from ccx.cli.main import main
+    from ccx import WorkerClient, new_worker_id
+
+    source = _new(agy, "original", wait=True)
+    source_id = source["worker_id"]
+    child_id = new_worker_id()
+    agy.client.kill(source_id)
+    before = agy.store.record(source_id)
+    main(["fork", source["worker"], "--worker-id", child_id, "--json"])
+    fork = json.loads(capsys.readouterr().out)
+    assert fork["created"] and fork["native_ready"]
+    assert fork["forked_from"]["session_id"] == before["agySession"]["sessionId"]
+    assert agy.store.record(source_id) == before
+    assert agy.client.status(child_id)["native_id"] != agy.client.status(source_id)["native_id"]
+    assert agy.client.status(child_id)["forked_from"] == fork["forked_from"]
+    assert agy.client.conversation(child_id)["turns"] == agy.client.conversation(source_id)["turns"]
+    assert len([e for e in agy.fake_log() if e.get("method") == "session/prompt"]) == 1
+
+    workers = WorkerClient()
+    workers.send(source_id, "source only")
+    replay = workers.fork(source_id, worker_id=child_id)
+    assert replay["reconciled"] and not replay["created"]
+    assert replay["forked_from"] == fork["forked_from"]
+    assert workers.send(child_id, "history")["reply"] == "original"
+    assert workers.send(source_id, "history")["reply"] == "original|source only"
+    assert len([e for e in agy.fake_log() if e.get("method") == "session/fork"]) == 1
+    assert [turn["input"][0]["text"] for turn in workers.conversation(child_id)["turns"]] == [
+        "original", "history",
+    ]
+
+
+def test_native_fork_waited_first_prompt_is_idempotent(agy):
+    from ccx import WorkerClient, new_worker_id
+
+    source = _new(agy, "original", model="gemini-4-neon-low", wait=True)
+    workers = WorkerClient()
+    child_id = new_worker_id()
+    for created in (True, False):
+        result = workers.fork(source, worker_id=child_id, model="gemini-4-neon-high",
+                              prompt="history", wait=True, timeout=15)
+        assert result["created"] is created
+        assert result["reply"] == "original"
+    assert workers.status(child_id)["requested_effort"] == "high"
+    assert workers.status(source)["requested_effort"] == "low"
+    with pytest.raises(OperationConflict):
+        workers.fork(source, worker_id=child_id, model="gemini-4-neon-high", prompt="different")
+    assert len([e for e in agy.fake_log() if e.get("method") == "session/prompt"]) == 2
+
+
+def test_native_fork_refuses_missing_capability_and_fences_lost_reply(agy, monkeypatch):
+    from ccx.errors import CreatePartialFailure
+    from ccx import new_worker_id
+
+    empty = _new(agy)
+    with pytest.raises(InvalidRequest, match="no native conversation"):
+        agy.client.fork(empty)
+    source = _new(agy, "original", wait=True)
+    child_id = new_worker_id()
+    with monkeypatch.context() as legacy:
+        legacy.setenv("FAKE_AGY_NO_FORK", "1")
+        with pytest.raises(CapabilityUnsupported, match="session/fork"):
+            agy.client.fork(source, worker_id=child_id)
+    assert child_id not in agy.store.owner_ids()
+
+    monkeypatch.setenv("FAKE_AGY_LOSE_FORK_REPLY", "1")
+    for _ in range(2):
+        with pytest.raises(CreatePartialFailure) as incomplete:
+            agy.client.fork(source, worker_id=child_id, timeout=10)
+        assert incomplete.value.worker_id == child_id
+    assert len([e for e in agy.fake_log() if e.get("method") == "session/fork"]) == 1
+    assert len(agy.store.list_workers(engine="agy")) == 2
+
+
+def test_native_fork_rejects_busy_and_waiting_source(agy):
+    from ccx import new_worker_id
+
+    source = _new(agy, "original", wait=True)
+    owner = agy.store.resolve(source["worker"])
+    child_id = new_worker_id()
+    fd = aw._open_lock(agy.store, owner.worker_id, create=True)
+    try:
+        assert aw._take_lock(agy.store, owner, fd)
+        with pytest.raises(OperationConflict, match="busy"):
+            agy.client.fork(source, worker_id=child_id)
+    finally:
+        os.close(fd)
+    agy.store.mutate_record(owner.worker, patches={"lifecycle.state": "waiting"})
+    with pytest.raises(OperationConflict, match="waiting"):
+        agy.client.fork(source, worker_id=child_id)
+    assert child_id not in agy.store.owner_ids()
+    assert not [e for e in agy.fake_log() if e.get("method") == "session/fork"]
+
+
+def test_native_fork_recovers_a_published_record_after_lost_promotion(agy, monkeypatch):
+    from ccx import new_worker_id
+    from ccx.errors import CreatePartialFailure
+
+    source = _new(agy, "original", wait=True)
+    child_id = new_worker_id()
+    publish = agy.store.publish_first_record
+
+    def interrupt_after_record(reservation, record):
+        def stop(phase):
+            assert phase == "after-record"
+            raise OSError("injected crash before owner promotion")
+
+        publish(reservation, record, _failpoint=stop)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(agy.store, "publish_first_record", interrupt_after_record)
+        with pytest.raises(CreatePartialFailure):
+            agy.client.fork(source, worker_id=child_id)
+
+    recovered = agy.client.fork(source, worker_id=child_id)
+    assert recovered["reconciled"]
+    assert agy.client.send(child_id, "history")["reply"] == "original"
+    assert len([e for e in agy.fake_log() if e.get("method") == "session/fork"]) == 1

@@ -724,6 +724,21 @@ def fork(
     """
     from ccx.ops.creation import create
 
+    from ccx import constants
+    from ccx.agy.forking import fork as fork_agy, targets_agy
+    from ccx.store.root import require_ccx_active
+
+    store = require_ccx_active(constants.CCX_ROOT, expected_generation=expected_generation)
+    if targets_agy(store, target, worker_id):
+        from ccx.agy.client import unsupported
+        if attachment is not None or parent is not None or settle:
+            raise unsupported("fork with variables, notifications or settle", target)
+        return fork_agy(
+            store, target, worker_id=worker_id, name=name, model=model, effort=effort,
+            prompt=prompt, caps=caps, wait=wait, delivery_id=delivery_id,
+            deadline=deadline, start_timeout=start_timeout,
+        )
+
     _remaining(deadline)
     planned = plan(
         target, worker_id=worker_id, model=model, effort=effort,
@@ -765,13 +780,13 @@ def public_lineage(record: dict | None) -> dict | None:
         source_id = canonical_worker_id(fork.get("sourceWorkerId"))
     except InvalidTarget:
         source_id = None
-    if engine not in {"claude", "codex"}:
+    if engine not in {"claude", "codex", "agy"}:
         return None
     return {
         "worker": f"{engine}:{source_id}" if source_id else None,
         "engine": engine, "short": source_id[:8] if source_id else None,
         "worker_id": source_id,
-        "session_id": fork.get("sourceNativeSessionId") if engine == "claude" else None,
+        "session_id": fork.get("sourceNativeSessionId") if engine in {"claude", "agy"} else None,
         "thread_id": fork.get("sourceNativeThreadId") if engine == "codex" else None,
         "forked_at_ms": fork.get("forkedAtMs"),
         **({"source_kind": "codex-thread"}

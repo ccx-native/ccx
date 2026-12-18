@@ -106,7 +106,6 @@ def cmd_fork(args):
     from ccx.store.root import GenerationError
     from ccx.store.identity import IdentityError, UnknownWorker
 
-    parent = _prepare_parent_notification(args)
     prompt = _resolve_prompt_source(args, "prompt", "fork", required=False)
     if args.timeout is not None and not (isfinite(args.timeout) and args.timeout > 0):
         print("ccx fork: --timeout must be positive finite seconds; "
@@ -114,6 +113,13 @@ def cmd_fork(args):
         raise SystemExit(1)
 
     try:
+        from ccx.agy.forking import targets_agy
+        from ccx.store.root import require_ccx_active
+        agy = targets_agy(require_ccx_active(constants.CCX_ROOT), args.target, args.worker_id)
+        if agy:
+            from ccx.cli.agy import _refuse_flags
+            _refuse_flags("fork", args, "var", "vars_from", "notify_parent", "settle")
+        parent = _prepare_parent_notification(args)
         from ccx.controllers import live_vars
         if args.var is not None and args.vars_from is not None:
             raise InvalidRequest("--var and --vars-from are mutually exclusive")
@@ -126,7 +132,7 @@ def cmd_fork(args):
             attachment = live_vars.prepare_durable_attachment(
                 live_vars.parse_cli_vars(args.var)
             )
-        caps = _initial_caps(args, prompt, engine=(
+        caps = _caps_from_args(args) if agy else _initial_caps(args, prompt, engine=(
             "codex" if args.target.startswith("codex:") else "claude"))
         deadline = time.monotonic() + args.timeout if args.timeout is not None else None
         result = fork(

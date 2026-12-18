@@ -285,7 +285,8 @@ def handle(message):
         time.sleep(float(os.environ.get("FAKE_AGY_SLOW_INIT") or 0))
         reply({"protocolVersion": 1, "agentInfo": {"name": "fake-agy", "version": "0"},
                "agentCapabilities": {"loadSession": True,
-                                     "sessionCapabilities": {"resume": {}, "close": {}}}})
+                                     "sessionCapabilities": {"resume": {}, "close": {},
+                                                             **({} if os.getenv("FAKE_AGY_NO_FORK") else {"fork": {}})}}})
     elif method == "session/new":
         session = {"id": str(uuid.uuid4()), "cwd": params.get("cwd"), "history": [],
                    "model": "gemini-4-neon", "level": "high"}
@@ -294,6 +295,17 @@ def handle(message):
         update(session["id"], {"sessionUpdate": "available_commands_update", "availableCommands": []})
         reply({"sessionId": session["id"], "configOptions": config(session),
                "models": {"currentModelId": "gemini-4-neon-high"}})
+    elif method == "session/fork":
+        source = load(params.get("sessionId", ""))
+        if source is None:
+            error("session not found")
+            return
+        session = {**source, "id": str(uuid.uuid4()), "cwd": params.get("cwd")}
+        save(session)
+        if os.getenv("FAKE_AGY_LOSE_FORK_REPLY"):
+            os._exit(0)
+        SESSIONS[session["id"]] = session
+        reply({"sessionId": session["id"]})
     elif method == "session/resume":
         session = load(params.get("sessionId", ""))
         if session is None:

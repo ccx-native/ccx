@@ -41,6 +41,8 @@ source's history. It takes `prompt`, `wait`, `timeout`, `name`, `model`,
 `effort`, `worker_id`, `caps` and the variable arguments, as `create` does;
 engine, folder and permissions come from the source. The result is `create`'s
 plus `forked_from`. The source isn't changed. A Codex source must have a completed turn.
+An Antigravity source must have a settled native conversation, and the installed
+agy must support ACP session forking. Antigravity forks do not support variables.
 
 ## Sending messages
 

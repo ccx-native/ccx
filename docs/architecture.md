@@ -36,7 +36,11 @@ ccx CLI / Python API / ccx rpc
   Protocol over stdio), resumes the conversation, and serves a socket for
   `steer`, `stop` and `kill`. It writes the settled record, then the turn's
   events, and releases the lock. A reader that finds a busy record with a free lock settles the turn as
-  interrupted.
+  interrupted. A fork holds the source's turn lock while a short-lived ACP
+  process clones the native session and CCX snapshots its conversation journal.
+  CCX reserves the child UUID before native dispatch and publishes it as an
+  idle worker only after it has a distinct native session ID. An unconfirmed
+  reservation cannot dispatch another native fork.
 - **Controllers:** `ccx controller run SCRIPT` starts a separate Python process
   that drives workers through the Python API and saves each `@task` result.
   `ccx shutdown` leaves controllers running; `ccx controller stop` ends one.
@@ -117,7 +121,7 @@ Older turns, searches, `--until` and the map view always read everything.
 
 ## Rules that hold everywhere
 
-- **A worker is its full UUID.** Handles are `claude:<uuid>` or `codex:<uuid>`.
+- **A worker is its full UUID.** Handles are `claude:<uuid>`, `codex:<uuid>` or `agy:<uuid>`.
   The CLI also accepts a unique prefix of at least 8 hex characters, resolved
   once, before any effect (`store/discovery.py`). Names are labels, never targets.
 - **One active generation.** Every process pins the generation it started with

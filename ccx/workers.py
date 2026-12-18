@@ -2233,6 +2233,10 @@ def _agy_call(self, name: str, args: tuple, kwargs: dict):
     params.pop("self", None)
     agy = AgyClient(self._uuid_store)
     worker = params.get("worker")
+    if name == "fork":
+        _refuse_agy_options("fork", worker, variables=params.pop("variables"),
+                            variables_from=params.pop("variables_from"))
+        return agy.fork(**params)
     if name == "create":
         _refuse_agy_options("create", None,
                             variables=params.get("variables"),

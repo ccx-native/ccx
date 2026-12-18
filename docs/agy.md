@@ -3,7 +3,7 @@
 Antigravity workers run Google's `agy` CLI, with Gemini and the other models it
 offers. The core commands are the same as for the other engines: create one with
 `ccx new --engine agy`, then `send`, `steer`, `wait`, `report`, `peek`,
-`compact`, `stop` and `kill`, plus `answer` as on Claude. Fewer of the extras
+`compact`, `fork`, `stop` and `kill`, plus `answer` as on Claude. Fewer of the extras
 are available. This page covers what's different.
 
 ## Creating one
@@ -73,6 +73,24 @@ a free-text answer.
 - A steer is refused while a compact runs, and a compact is refused while a
   question is waiting.
 
+## Forking a conversation
+
+`ccx fork "$G"` makes a new worker with an independent Antigravity conversation
+and a snapshot of the source's history. Start from a settled worker that has
+already opened a conversation. Answer any pending question before forking, and
+close the source in agy's own interface if it is open there.
+
+The fork takes the source's working directory, model and effort by default.
+Add a prompt and `--wait` to run a first turn on the child. A promptless
+fork starts no model turn. The installed agy must advertise ACP session
+forking. This was verified with agy ACP 1.6.0.
+
+Supply `--worker-id` with a UUID you keep if you need to retry after an
+interruption. A confirmed fork reuses the original snapshot, even after the
+source moves on. If agy loses its reply before CCX can confirm the child,
+CCX reports an incomplete fork and preserves the ID to prevent submitting
+the native fork twice.
+
 ## Usage and caps
 
 ```bash
@@ -117,7 +135,7 @@ for them with `ccx wait`.
 
 These features are unavailable:
 
-- `attach`, `fork` and `import`.
+- `attach` and `import`.
 - `logs`. Read a worker with `peek`, `report` and `history`, or in Python with
   `conversation()`.
 - `approve`, `reject` and `respond`: there are no permission requests or MCP

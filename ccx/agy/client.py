@@ -6,10 +6,12 @@ use the same public field names as the Claude and Codex workers.
 
 from __future__ import annotations
 
+import time
+
 from ccx.agy import worker as aw
 from ccx.errors import (
     BudgetStopped, CapabilityUnsupported, CompactFailed, CompactIndeterminate,
-    InvalidRequest, SessionUnavailable, TurnIncomplete,
+    InvalidRequest, SessionUnavailable, SessionWaiting, TurnIncomplete,
 )
 from ccx.store.worker_state import normalize_native_state
 
@@ -116,6 +118,34 @@ class AgyClient:
                 "turn_ref": turn.get("turn_ref") if turn else None,
                 "notification": None}
 
+    def fork(self, worker, *, worker_id: str | None = None, name: str | None = None,
+             model: str | None = None, effort: str | None = None, prompt: str | None = None,
+             wait: bool = False, timeout: float | None = None, caps: dict | None = None) -> dict:
+        """Create an independent native session from a settled worker."""
+        from math import isfinite
+        from ccx.agy.forking import fork
+        from ccx.store.identity import IdentityError, UnknownWorker
+        from ccx.store.root import GenerationError
+        from ccx.errors import worker_not_found
+        from ccx.workers import _public_created_result
+
+        target = worker.get("worker") if isinstance(worker, dict) else worker
+        if timeout is not None and (
+            type(timeout) not in (int, float) or not isfinite(timeout) or timeout <= 0
+        ):
+            raise InvalidRequest("fork timeout must be positive finite seconds or None")
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        try:
+            raw = fork(self._store, target, worker_id=worker_id, name=name, model=model,
+                       effort=effort, prompt=prompt, wait=wait, caps=caps, deadline=deadline)
+        except UnknownWorker as exc:
+            raise worker_not_found(target) from exc
+        except IdentityError as exc:
+            raise InvalidRequest(f"fork: invalid full-UUID worker: {exc}") from exc
+        except (GenerationError, OSError) as exc:
+            raise SessionUnavailable(f"Antigravity fork unavailable: {exc}") from exc
+        return _public_created_result(self._store, raw, fork=True)
+
     def send(self, worker, text: str, *, wait: bool = True,
              timeout: float | None = None, delivery_id: str | None = None,
              caps: dict | None = None) -> dict:
@@ -164,7 +194,8 @@ class AgyClient:
         return {**self._send_result(owner, turn, wait, timeout),
                 "request_id": pending["request_id"]}
 
-    def _send_result(self, owner, turn: dict, wait: bool, timeout: float | None) -> dict:
+    def _send_result(self, owner, turn: dict, wait: bool, timeout: float | None, *,
+                     waiting_is_error: bool = False) -> dict:
         reply = note = None
         settled = False
         state = "busy"
@@ -173,6 +204,12 @@ class AgyClient:
             settled = True
             state = normalize_native_state(seen["native_state"])
             result = aw.turn_result(seen, turn["turnId"])
+            if waiting_is_error and result["latest"] and state == "waiting":
+                pending = pending_input(seen["record"])
+                preview = ({"kind": "question", "id": pending["request_id"],
+                            "input": {"questions": pending["questions"]}} if pending else None)
+                raise SessionWaiting("Antigravity worker is waiting for an answer",
+                                     short=owner.short, waiting_for=preview)
             if result["status"] is None:
                 # A repeated delivery id whose turn left no stored reply.
                 note = "this delivery's turn left no stored reply"
@@ -196,7 +233,7 @@ class AgyClient:
                 "client_user_message_id": None, "settled": settled, "state": state,
                 "duplicate": turn.get("duplicate", False)}
 
-    def _cap_options(self, model: str | None, caps, owner) -> dict:
+    def _cap_options(self, model: str | None, caps, owner, *, timeout: float | None = None) -> dict:
         """Refuse before the turn if a cap is already reached; else the caps
         and usage group the turn process watches."""
         from ccx.agy import usage
@@ -204,7 +241,9 @@ class AgyClient:
         if owner is not None:
             model = usage.worker_model(self._store.record(owner.worker))
         try:
-            data = usage.read_usage()
+            data = usage.read_usage(
+                timeout=min(usage.USAGE_TIMEOUT_S, timeout) if timeout is not None
+                else usage.USAGE_TIMEOUT_S)
         except SessionUnavailable as error:
             # Refuse: an unchecked cap is no cap. (During the turn a failed
             # read lets it go on; the cap was checked here first.)
@@ -408,12 +447,14 @@ class AgyClient:
         lc = rec.get("lifecycle") if isinstance(rec.get("lifecycle"), dict) else {}
         args = rec.get("createArgs") if isinstance(rec.get("createArgs"), dict) else {}
         stats = rec.get("stats") if isinstance(rec.get("stats"), dict) else {}
+        from ccx.ops.forking import public_lineage
         binding = rec.get("agySession") if isinstance(rec.get("agySession"), dict) else {}
         return {
             **self._ids(owner), "name": rec.get("name"), "cwd": rec.get("cwd"),
             "state": normalize_native_state(seen["native_state"]),
             "native_state": seen["native_state"],
             "native_id": binding.get("sessionId"),
+            "forked_from": public_lineage(rec),
             "terminal_only": bool(rec.get("terminalOnly")),
             "state_source": "recorded", "host": "unobserved",
             "loaded": aw.turn_running(self._store, owner.worker_id),
