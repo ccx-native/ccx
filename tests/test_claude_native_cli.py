@@ -1200,3 +1200,80 @@ def test_generated_full_uuid_mcp_elicitation_typed_schema_and_cli_response(
     assert elicited["action"] == "accept" and elicited["content"] == {"title": "Text"}
     assert not (constants.CCX_ROOT / "sessions").exists()
 
+
+
+def test_usage_written_just_after_stop_still_reaches_the_settled_turn(
+    short_root, tmp_path, monkeypatch,
+):
+    """Claude can fire Stop before the reply's rows reach its transcript."""
+    from ccx.workers import WorkerClient
+
+    repo = Path(__file__).resolve().parent.parent
+    original = (repo / "tests" / "fake_claude.py").read_text(encoding="utf-8")
+    row = original.index('            native_row({"type": "assistant", "message": {\n'
+                         '                "model": "fake-claude-generated-hooks-model",\n'
+                         '                "content": [{"type": "text", "text": answer}],\n'
+                         '                "usage"')
+    stop = original.index("            time.sleep(0.3)\n", row)
+    gate = tmp_path / "write-reply-row"
+    reply = original[row:stop].replace(
+        '{"type": "assistant", ', '{"type": "assistant", "timestamp": stamp, ')
+    fake = tmp_path / "late-row-fake-claude.py"
+    fake.write_text(
+        original[:row]
+        + "            stamp = datetime.now(timezone.utc).isoformat()\n"
+        + original[stop:].rstrip("\n") + "\n"
+        + f"            while not Path({str(gate)!r}).exists():\n"
+          "                time.sleep(.02)\n"
+        + reply, encoding="utf-8")
+    wrapper = tmp_path / "late-row-claude"
+    wrapper.write_text(
+        "#!/bin/sh\nexec " + shlex.quote(sys.executable) + " "
+        + shlex.quote(str(fake)) + ' "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o700)
+    env = {**os.environ, "CCX_ROOT": str(short_root),
+           "CLAUDE_CONFIG_DIR": str(tmp_path / "provider-home"),
+           "CCX_CLAUDE_BIN": str(wrapper), "CCX_SPAWN_SCOPE": "0",
+           "CCX_BOOT_TIMEOUT_S": "15", "FAKE_MODE": "",
+           "FAKE_LOG": str(tmp_path / "stdin.log"), "PYTHONPATH": str(repo)}
+    for name in ("CCX_SELF_SHORT", "CCX_SELF_WORKER_ID", "CCX_SELF_ENGINE"):
+        env.pop(name, None)
+    monkeypatch.setattr(constants, "CCX_ROOT", short_root)
+
+    def call(*args):
+        return subprocess.run(
+            [sys.executable, "-B", "-m", "ccx", *args], env=env,
+            cwd=str(repo), capture_output=True, text=True, timeout=25)
+
+    def until(check, timeout=15):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if value := check():
+                return value
+            time.sleep(.05)
+        raise AssertionError(store.record(A))
+
+    try:
+        new = ("new", "--engine", "claude", "--cwd", str(tmp_path), "--worker-id", A, "--json")
+        created = call(*new)
+        assert created.returncode in (0, 3), (created.stdout, created.stderr)
+        store = require_ccx_active(short_root)
+        until(lambda: store.record(A)["lifecycle"].get("nativeStartProof"))
+        if store.native_activation(A)["state"] != "confirmed":
+            again = call(*new)
+            assert again.returncode == 0, (again.stdout, again.stderr)
+        sent = call("send", A, "reply row lands late", "--no-wait", "--json")
+        assert sent.returncode == 0, (sent.stdout, sent.stderr)
+        settled = until(lambda: store.record(A).get("lastSettledTurn"))
+        assert settled["context"]["state"] == "pending"
+        gate.touch()
+        late = until(lambda: (last := store.record(A)["lastSettledTurn"])
+                     ["context"]["state"] == "known" and last)
+        assert late["context"]["tokens_used"] == 1234
+        assert {**late, "context": None} == {**settled, "context": None}
+        context = WorkerClient().context(f"claude:{A}")
+        assert context["tokens_used"] == 1234
+        assert context["as_of_turn_ref"] == settled["turnRef"]
+    finally:
+        gate.touch()
+        _stop_disposable_original(short_root)

@@ -104,7 +104,8 @@ from ccx.store.liveness import proc_start_token, read_managed_claude_native_stat
 from ccx.claude.managed_turns import latest_settled_turn, new_turn_ref
 from ccx.store.paths import accept_same_user, bind_private_unix_socket, events_ndjson_path, settings_path, sock_path
 from ccx.store.records import (
-    commit_host_turn_settlement, default_claude_name,
+    commit_host_turn_settlement, commit_late_settlement_context,
+    default_claude_name,
     host_live_transition, host_terminal_transition, merge_lifecycle,
     read_record, restore_host_turn_count, take_host_boot_fields,
 )
@@ -788,6 +789,10 @@ def _run_host(args):
         "event_seq": 0,
         "events_since_rotate_check": 0,
         "context_changes": ContextChanges(),
+        # A settled turn whose usage rows weren't in the transcript yet:
+        # {"turn_ref", "start_offset", "settled_ms", "size"}. See
+        # read_late_settlement_context().
+        "late_context": None,
         # tool_use_id → PreToolUse wall-clock, used to compute tool durations.
         "tool_starts": {},
         # Set to True once the record name has been updated from the ai-title
@@ -1117,8 +1122,39 @@ def _run_host(args):
         block = observation.get("context") if observation else None
         publish_context(public_context(block, engine="claude"))
 
+    def read_late_settlement_context() -> None:
+        """Record the usage of a turn that settled before Claude wrote it.
+
+        Claude can fire Stop shortly before the turn's assistant rows reach the
+        transcript. Re-read when the file grows, until the usage appears or
+        a new turn or compact starts.
+        """
+        late = state["late_context"]
+        if late is None:
+            return
+        from ccx.claude.context import public_context, read_claude_settlement_context
+        try:
+            size = os.path.getsize(rec["transcript"])
+            if size == late["size"]:
+                return
+            late["size"] = size
+            context = read_claude_settlement_context(
+                rec["transcript"], start_offset=late["start_offset"],
+                turn_ref=late["turn_ref"], settled_ms=late["settled_ms"],
+                not_after_ms=late["settled_ms"],
+            )
+            if context is None or context["state"] != "known":
+                return
+            state["late_context"] = None
+            if commit_late_settlement_context(
+                    short, turn_ref=late["turn_ref"], context=context):
+                publish_context(public_context(context, engine="claude"), force=True)
+        except Exception:
+            return  # telemetry must never disturb the host loop
+
     def compact_context_fence(reason: str | None) -> None:
         from ccx.claude.context import compaction_unknown_context, public_context
+        state["late_context"] = None
         block = (compaction_unknown_context(reason, as_of_ms=int(time.time() * 1000))
                  if reason is not None else None)
         try:
@@ -1172,6 +1208,7 @@ def _run_host(args):
             scan_pos = max(native_start, report_start_offset)
         state["passive_interrupt"] = {"turn_ref": turn_ref, "scan_pos": scan_pos}
         state["context_turn_start"] = (turn_ref, scan_pos)
+        state["late_context"] = None
         # The same exact native observer also services an unsolicited human
         # Escape. It is armed at turn start, not from terminal bytes. A native
         # IDLE transition must have a token strictly newer than this
@@ -1572,6 +1609,10 @@ def _run_host(args):
             background_task_summary=bg_summary,
         )
         state["turns"] = committed["lastSettledTurn"]["turn"]
+        state["late_context"] = {
+            "turn_ref": turn_ref, "start_offset": start[1],
+            "settled_ms": settled_ms, "size": None,
+        } if context is not None and context["state"] == "pending" else None
         state["active_cap"] = None
         if title is not None:
             state["ai_titled"] = True  # also if explicit user name won CAS
@@ -4548,6 +4589,8 @@ def _run_host(args):
                     state["last_activity"] = now
                     broadcast({"type": "cancel_residue_cleared" if ok else "cancel_residue_clear_failed",
                                "turn_ref": clear.get("turn_ref")})
+
+            read_late_settlement_context()
 
             # Flush the most recent statusline nudge once the 5 s window opens.
             pending_context = state["context_changes"].flush()

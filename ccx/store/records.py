@@ -197,6 +197,29 @@ def commit_host_turn_settlement(
     raise RecordConflict("host settlement changed during bounded rebase")
 
 
+def commit_late_settlement_context(target: str, *, turn_ref: str, context: dict) -> bool:
+    """Fill in a settled turn's ``pending`` context; nothing else may change.
+
+    False when that turn is no longer the latest settled one, or already has
+    a reading.
+    """
+    from ccx.store.root import RecordConflict
+    store = _uuid_claude_store()
+    last = store.record(target).get("lastSettledTurn")
+    if (not isinstance(last, dict) or last.get("turnRef") != turn_ref
+            or not isinstance(last.get("context"), dict)
+            or last["context"].get("state") != "pending"):
+        return False
+    try:
+        store.mutate_record(
+            target, patches={"lastSettledTurn": {**last, "context": context}},
+            expect={"lastSettledTurn": last},
+        )
+    except RecordConflict:
+        return False
+    return True
+
+
 _HOST_TERMINAL_STATES = frozenset({S.DEAD, S.CRASHED, S.IDLE_KILLED, S.BUDGET_STOPPED})
 
 

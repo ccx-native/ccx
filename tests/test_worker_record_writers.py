@@ -601,3 +601,30 @@ def test_host_a_transient_clear_noop_does_not_change_regular_patch_revision(pair
     absent = store.mutate_record(A, removals=("waitingFor", "activeCap"))
     assert absent["recordRevision"] == same["recordRevision"]
     assert absent["workerId"] == A and absent["native"] == before["native"]
+
+
+def test_late_settlement_context_only_fills_the_latest_pending_turn(pair):
+    from ccx.workers import WorkerClient
+
+    def settle(ref, prior, context):
+        return records.commit_host_turn_settlement(
+            A, turn_ref=ref, prior_turns=prior, outcome="completed",
+            settled_at_ms=1_700_000_010_000 + prior, context=context)
+
+    first, second = ("ccx-turn:claude:v1:" + name for name in ("one", "two"))
+    pending = {"state": "pending", "tokens_used": None, "as_of_ms": 1}
+    known = {"state": "known", "tokens_used": 149_544, "as_of_ms": 1}
+    before = settle(first, 0, pending)
+    assert records.commit_late_settlement_context(A, turn_ref=first, context=known)
+    after = records.read_record(A)
+    assert after["lastSettledTurn"] == {**before["lastSettledTurn"], "context": known}
+    assert after["lastSettledAt"] == before["lastSettledAt"]
+    assert after["stats"] == before["stats"]
+    context = WorkerClient().context(f"claude:{A}")
+    assert (context["tokens_used"], context["as_of_turn_ref"]) == (149_544, first)
+    # An existing reading stays, and an older turn never overwrites a newer one.
+    assert not records.commit_late_settlement_context(
+        A, turn_ref=first, context={**known, "tokens_used": 5})
+    settle(second, 1, pending)
+    assert not records.commit_late_settlement_context(A, turn_ref=first, context=known)
+    assert records.read_record(A)["lastSettledTurn"]["context"] == pending

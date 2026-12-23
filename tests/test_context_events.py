@@ -187,3 +187,43 @@ def test_claude_idle_without_settlement_keeps_the_newer_statusline():
     assert ctx["tokens_used"] == 5000
     assert current_context(record, engine="claude", live=observed,
                            transcript=observed)["tokens_used"] == 1000
+
+
+def _row(stamp_ms, **event):
+    from datetime import datetime, timezone
+    stamp = datetime.fromtimestamp(stamp_ms / 1000, timezone.utc).isoformat()
+    return (json.dumps({"timestamp": stamp, **event}) + "\n").encode()
+
+
+def _usage_row(stamp_ms, tokens):
+    return _row(stamp_ms, type="assistant", message={
+        "usage": {"input_tokens": 4, "cache_read_input_tokens": tokens - 4}})
+
+
+def test_late_settlement_read_takes_only_the_settled_turns_usage(tmp_path):
+    from ccx.claude.context import read_claude_settlement_context
+
+    settled = 1_700_000_010_000
+    path = tmp_path / "native.jsonl"
+    path.write_bytes(_usage_row(settled - 60_000, 111))  # the previous turn
+    start = path.stat().st_size
+
+    def add(raw):
+        with path.open("ab") as out:
+            out.write(raw)
+
+    def read():
+        return read_claude_settlement_context(
+            str(path), start_offset=start, turn_ref="ref-1",
+            settled_ms=settled, not_after_ms=settled)
+
+    add(_row(settled - 9_000, type="user", message={"content": "go"}))
+    assert read()["state"] == "pending"  # what the host saw at Stop
+    add(_usage_row(settled + 1, 999))  # a later turn's reply
+    assert read()["state"] == "pending"
+    add(_usage_row(settled - 90, 149_544))  # this turn's reply, flushed late
+    add(_row(settled + 50, type="system", subtype="turn_duration"))
+    assert read() == {"state": "known", "tokens_used": 149_544,
+                      "as_of_ms": settled - 90, "as_of_turn_ref": "ref-1"}
+    add(_row(settled + 100, type="system", subtype="compact_boundary"))
+    assert read()["state"] == "unknown"

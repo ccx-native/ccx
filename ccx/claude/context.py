@@ -16,12 +16,16 @@ _SETTLEMENT_TAIL_BYTES = 256 * 1024
 
 def read_claude_settlement_context(
     path: str, *, start_offset: int | None, turn_ref: str, settled_ms: int,
+    not_after_ms: int | None = None,
 ) -> dict | None:
     """Best-effort bounded native tail for the exact in-flight managed turn.
 
     An unknown start fence is not license to borrow the previous turn's usage.
     Errors and unreadable/incomplete lines never block a settlement; the caller
     persists null when no trustworthy bounded reading can be made.
+
+    ``not_after_ms`` skips usage stamped later. A re-read after settlement
+    passes the settlement time, so it can't take a later turn's usage.
     """
     import os
     import stat
@@ -67,6 +71,8 @@ def read_claude_settlement_context(
                     "reason": "just_compacted", "as_of_ms": ms,
                     "as_of_turn_ref": turn_ref}
         if event.get("type") != "assistant":
+            continue
+        if not_after_ms is not None and ms > not_after_ms:
             continue
         message = event.get("message")
         usage = message.get("usage") if isinstance(message, dict) else None
