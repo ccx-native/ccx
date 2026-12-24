@@ -219,7 +219,7 @@ def test_compact_summary_is_never_a_user_message(tmp_path):
     del boundary["compactMetadata"]
     orphan = hist.project(claude_doc(tmp_path, events)).messages()
     assert [hist.tag(m) for m in orphan if m.role != "compact"] == ["U", "N[system]"]
-    assert orphan[-1].text == hist.strip_compact_wrapper(SUMMARY)
+    assert orphan[-1].text == SUMMARY
 
 
 def test_failed_tool_call_carries_command_description_and_error(tmp_path):

@@ -132,7 +132,7 @@ def test_anchored_summary_joins_its_boundary_on_every_page_cut(original_sources,
     assert records[2]["items"][0]["data"]["summary"] == "the summary"
 
 
-def test_a_page_that_holds_only_the_summary_marks_it(original_sources):
+def test_a_page_that_holds_only_the_summary_shows_a_note(original_sources):
     """A prompt between the two rows can put them in separate page windows."""
     store, _cwd = original_sources
     _append(Path(store.record(A)["transcript"]),
@@ -146,12 +146,28 @@ def test_a_page_that_holds_only_the_summary_marks_it(original_sources):
     assert "summary" not in _ids(whole)
     newest = WorkerClient().conversation_page(A, source_record_target=1)
     assert _ids(newest) == ["summary"]
-    assert newest["records"][0]["items"][0]["compactSummary"] is True
+    note = newest["records"][0]["items"][0]
+    assert (note["kind"], note["nativeType"], note["text"]) == (
+        "system-text", "compact_summary", "the summary")
 
 
-def test_the_compact_summary_mark_survives_a_minimal_item():
-    item = {"kind": "user-text", "id": "s", "text": "x" * 5000, "compactSummary": True}
-    assert P._public_item(item, item_budget=100)["compactSummary"] is True
+def test_peek_and_report_read_an_unlinked_summary_as_a_note(original_sources, capsys):
+    from ccx.cli import main as cli
+    store, _cwd = original_sources
+    _append(Path(store.record(A)["transcript"]),
+            _entry("user", "the real prompt", uuid="u0"), _entry("assistant", "THE ANSWER", uuid="a0"),
+            {"type": "system", "subtype": "compact_boundary", "uuid": "compact"},
+            {"type": "user", "uuid": "summary", "parentUuid": "att", "isCompactSummary": True,
+             "message": {"role": "user", "content": "the summary"}})
+    cli._main(["peek", A, "--json"])
+    peek = json.loads(capsys.readouterr().out)
+    assert peek["last_user"]["text"] == "the real prompt" and peek["turn_count"] == 1
+    assert "the summary" not in json.dumps(peek["recent_items"])
+    cli._main(["report", A])
+    assert capsys.readouterr().out.strip() == "THE ANSWER"
+    cli._main(["history", A, "--turns", "1"])
+    shown = capsys.readouterr().out
+    assert "N[system]" in shown and shown.count("══ #") == 1  # one compaction
 
 
 def test_cursor_original_scope_typed_refusals_and_same_fd_mutation(original_codex, monkeypatch):

@@ -99,8 +99,8 @@ All notable changes to ccx are documented here. The format follows
 - After most automatic compactions, Claude's summary appeared in the
   conversation as if the user had written it. It is now part of the
   compaction item, as after other compactions. If ccx can't tell which
-  compaction a summary belongs to, it stays a `user-text` item with
-  `compactSummary: true`.
+  compaction a summary belongs to, the summary is a `system-text` item with
+  `nativeType: "compact_summary"`.
 - When a Claude worker compacts after answering a prompt that ccx didn't
   send, `ccx report` still gives the answer. Before, it said there was no
   reply. The worker can also be forked, instead of being refused as busy.

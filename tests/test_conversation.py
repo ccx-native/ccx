@@ -1429,28 +1429,28 @@ def test_claude_conflicting_compact_links_are_not_guessed(tmp_path):
     other = {**rows[-1], "uuid": "other", "parentUuid": "boundary"}
     items = _build_rows(tmp_path, [*rows, other])  # one boundary, two summaries
     assert "summary" not in items[1]["data"]
-    assert [i["id"] for i in items if i.get("compactSummary")] == ["summary", "other"]
+    assert [i["id"] for i in items if i["nativeType"] == "compact_summary"] == ["summary", "other"]
 
     twin = {**rows[1], "uuid": "twin"}
     items = _build_rows(tmp_path, [*rows, twin])  # two boundaries, one summary
     assert not any("summary" in (i.get("data") or {}) for i in items)
-    assert [i["id"] for i in items if i.get("compactSummary")] == ["summary"]
+    assert [i["id"] for i in items if i["nativeType"] == "compact_summary"] == ["summary"]
 
 
 @pytest.mark.parametrize("metadata", [
     None, "x", {"preservedSegment": "x"}, {"preservedSegment": {"anchorUuid": 3}},
     {"preservedSegment": {"anchorUuid": "boundary"}},
 ])
-def test_claude_unlinked_compact_summary_keeps_its_text_and_is_marked(tmp_path, metadata):
+def test_claude_unlinked_compact_summary_is_a_note_with_its_text(tmp_path, metadata):
     rows = _anchored_compaction()
     rows[1]["compactMetadata"] = metadata if isinstance(metadata, dict) else {}
     text = "Ran <command-name>/x</command-name> earlier"
     rows[-1]["message"]["content"] = text
     items = _build_rows(tmp_path, rows)
     assert "summary" not in items[1]["data"]
-    assert items[2]["kind"] == "user-text" and items[2]["text"] == text
-    assert items[2]["compactSummary"] is True
-    assert "compactSummary" not in items[0]
+    assert (items[2]["kind"], items[2]["nativeType"]) == ("system-text", "compact_summary")
+    assert items[2]["text"] == text
+    assert [item["kind"] for item in items].count("user-text") == 1
 
 
 def test_claude_unlinked_compact_summary_does_not_split_its_turn(tmp_path):
@@ -1478,7 +1478,7 @@ def test_claude_unlinked_compact_summary_is_preserved_instead_of_dropped(tmp_pat
     }) + "\n")
     doc = build_claude(path)
     assert any(
-        item.get("kind") == "user-text"
+        item.get("kind") == "system-text"
         and item.get("id") == "orphan-summary"
         and item.get("text") == "ORPHAN SUMMARY MUST SURVIVE"
         for item in all_items(doc)
@@ -1507,7 +1507,8 @@ def test_claude_ambiguous_compact_summaries_are_not_guessed(tmp_path):
     items = list(all_items(doc))
     compact = next(item for item in items if item.get("nativeType") == "compact_boundary")
     assert "summary" not in compact["data"]
-    assert {item.get("text") for item in items if item.get("kind") == "user-text"} >= {"A", "B"}
+    assert {item.get("text") for item in items
+            if item.get("nativeType") == "compact_summary"} == {"A", "B"}
 
 
 def test_claude_unmatched_local_command_wrapper_remains_visible(tmp_path):

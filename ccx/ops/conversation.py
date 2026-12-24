@@ -925,15 +925,23 @@ def _normalize_claude_events(
                 btype = block.get("type")
                 if btype == "text":
                     text = block.get("text") or ""
-                    # A summary can quote a command; it is never one itself.
-                    compact_summary = bool(evt.get("isCompactSummary"))
-                    command = None if compact_summary else _command_from_text(text)
+                    if evt.get("isCompactSummary"):
+                        # No boundary could claim it. Not the user's words, and
+                        # not a second compact: a note in the turn it follows.
+                        if text.strip():
+                            target = current or open_turn()
+                            place(target, "output", _item(
+                                "system-text", "compact_summary", evt.get("uuid"),
+                                text=text,
+                            ))
+                            stamp(target, ts)
+                        continue
+                    command = _command_from_text(text)
                     if command is None and not text.strip():
                         continue
-                    # A hidden meta row (e.g. Claude's image-source note) or a
-                    # summary stays in the turn it follows instead of opening one.
-                    if (opened is None and current is not None
-                            and (evt.get("isMeta") or compact_summary)):
+                    # A hidden meta row (e.g. Claude's image-source note)
+                    # stays in the turn it follows instead of opening one.
+                    if opened is None and evt.get("isMeta") and current is not None:
                         opened = current
                     opened = opened or open_turn()
                     if command is not None:
@@ -948,8 +956,6 @@ def _normalize_claude_events(
                             # Claude Code's own injected rows (command caveats,
                             # skill bodies, peer and scheduled prompts).
                             **({"meta": True} if evt.get("isMeta") else {}),
-                            # A summary no boundary could claim: not the user's words.
-                            **({"compactSummary": True} if compact_summary else {}),
                         ))
                     stamp(opened, ts)
                 elif btype == "tool_result":
