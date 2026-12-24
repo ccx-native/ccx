@@ -499,3 +499,28 @@ def test_f1a_lineage_copy_proof_pure_and_existing_revive_never_recopies(
     assert rpc._respawn_locked(C) != 0
     assert forking.claude_fork_pending(store.record(C))
     assert store.native_activation(C)["state"] == "confirmed"
+
+
+def _compacted(original, sid, *before):
+    rows = [*before,
+            {"type": "system", "subtype": "compact_boundary", "uuid": "b", "sessionId": sid,
+             "compactMetadata": {"trigger": "auto"}},
+            {"type": "user", "uuid": "summary", "isCompactSummary": True, "sessionId": sid,
+             "message": {"content": "the summary"}}]
+    with original.open("a") as stream:
+        stream.writelines(json.dumps(row) + "\n" for row in rows)
+
+
+def test_fork_after_an_automatic_compact_copies_the_summary(sources):
+    store, original, _observed = sources
+    _compacted(original, store.record(A)["native"]["sessionId"])
+    assert forking.plan("claude:" + A)["fork_anchor"]["resumeAt"] == "summary"
+
+
+def test_fork_refuses_a_turn_that_compacted_and_goes_on(sources):
+    store, original, _observed = sources
+    sid = store.record(A)["native"]["sessionId"]
+    _compacted(original, sid, {"type": "user", "uuid": "u2", "sessionId": sid,
+                               "message": {"content": "more work"}})
+    with pytest.raises(OperationConflict, match="unfinished turn"):
+        forking.plan("claude:" + A)

@@ -307,3 +307,18 @@ def test_original_budget_clips_and_frontier_no_gaps(original_sources, monkeypatc
                                        if s == "oversize" else int(s[1:]))) == [
         "u0", *(f"a{i}" for i in range(10)), "tool", "oversize"
     ]
+
+
+@pytest.mark.parametrize("trigger", ["auto", "manual"])
+def test_latest_report_keeps_the_answer_given_before_a_compact(original_sources, trigger):
+    from ccx.ops.report import report_worker
+    store, _cwd = original_sources
+    rows = [_entry("user", "start", uuid="u0"), _entry("assistant", "THE ANSWER", uuid="a0"),
+            {"type": "system", "subtype": "compact_boundary", "uuid": "b",
+             "compactMetadata": {"trigger": trigger}},
+            {"type": "user", "uuid": "s", "parentUuid": "b", "isCompactSummary": True,
+             "message": {"role": "user", "content": "the summary"}}]
+    if trigger == "manual":
+        rows.append(_entry("user", "<command-name>/compact</command-name>", uuid="c"))
+    _append(Path(store.record(A)["transcript"]), *rows)
+    assert report_worker("claude:" + A)["text"] == "THE ANSWER"

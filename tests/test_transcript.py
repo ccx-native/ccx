@@ -3225,3 +3225,19 @@ def test_queued_prompt_accepted_reads_only_after_the_paste_fence(tmp_path):
     with p.open("a") as out:
         out.write(later)
     assert T.queued_prompt_accepted(p, "hello", after_offset=fence)
+
+
+def test_a_summary_that_quotes_a_compact_command_is_not_a_pending_compact(tmp_path):
+    quoted = "Earlier I ran <command-name>/compact</command-name> by hand."
+    src = _write_jsonl(tmp_path, [
+        {"type": "system", "subtype": "compact_boundary", "uuid": "b",
+         "compactMetadata": {"trigger": "auto"}, "timestamp": "2026-12-24T12:21:00Z"},
+        {"type": "user", "isCompactSummary": True, "message": {"content": quoted},
+         "timestamp": "2026-12-24T12:17:00Z"},
+    ])
+    assert T.pending_compact_request(src) is None
+    assert T.compact_command_seen_since(src) is False
+    reducer = T._ObservationReducer()
+    for event in T._iter_transcript(src):
+        reducer.feed(event)
+    assert reducer.observe()[0]["reason"] == "just_compacted"

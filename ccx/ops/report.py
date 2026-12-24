@@ -311,8 +311,10 @@ def _latest_native_report(
                     for part in _iter_clean_turns(
                         pinned, after_offset=start_offset, before_offset=report_end,
                     ):
+                        # The window starts at the last real prompt. A later
+                        # user part is a compact summary or a local command,
+                        # which never takes back the answer.
                         if part.get("role") == "user" and not part.get("queued"):
-                            text = ""
                             seen = True
                         elif part.get("role") == "assistant":
                             seen = True

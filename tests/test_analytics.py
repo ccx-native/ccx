@@ -606,3 +606,17 @@ def test_idless_repeated_tool_blocks_remain_individually_countable(tmp_path):
 
     assert doc["totals"]["tools"] == {"Bash": 2}
     assert doc["totals"]["byModel"]["claude-test"]["events"] == 2
+
+
+def test_analytics_does_not_count_a_compact_summary_as_a_prompt(tmp_path):
+    src = _write_jsonl(tmp_path / "session.jsonl", [
+        {"type": "user", "promptId": "p1", "message": {"content": "do work"}},
+        {"type": "system", "subtype": "compact_boundary", "uuid": "b"},
+        {"type": "user", "promptId": "p2", "isCompactSummary": True,
+         "message": {"content": "the summary"}},
+        {"type": "assistant", "message": {"id": "m", "model": "claude-test",
+                                          "usage": {"input_tokens": 7, "output_tokens": 1},
+                                          "content": [{"type": "text", "text": "done"}]}},
+    ])
+    result = A.compute_session_analytics({**_record(), "transcript": str(src)})
+    assert [(p["promptId"], p["tokens"]["input"]) for p in result["prompts"]] == [("p1", 7)]

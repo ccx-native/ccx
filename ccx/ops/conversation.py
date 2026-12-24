@@ -629,9 +629,11 @@ def _claude_structural_links(
     Returns ``(summary_by_boundary_index, consumed_summary_indexes,
     duplicate_local_command_indexes)``. No timestamp, adjacency, or prose
     heuristics participate. A summary belongs to the boundary that is its parent
-    or that names it as anchor: after some automatic compactions its parent is
-    an attachment row instead. Ambiguous/unlinked compact summaries remain
-    unconsumed so the ordinary normalization path preserves their text.
+    or that names it as anchor. Each covers rows the other doesn't: its parent is
+    the row written just before it, after most automatic compactions an
+    attachment, and some boundaries carry no anchor. Ambiguous/unlinked compact
+    summaries remain unconsumed so the ordinary normalization path preserves
+    their text.
     """
     boundaries: dict[str, set[int]] = {}  # by own uuid and by the summary they name
     summaries: list[tuple[int, str, list[str]]] = []
@@ -928,9 +930,10 @@ def _normalize_claude_events(
                     command = None if compact_summary else _command_from_text(text)
                     if command is None and not text.strip():
                         continue
-                    # A hidden meta row (e.g. Claude's image-source note)
-                    # stays in the turn it follows instead of opening one.
-                    if opened is None and evt.get("isMeta") and current is not None:
+                    # A hidden meta row (e.g. Claude's image-source note) or a
+                    # summary stays in the turn it follows instead of opening one.
+                    if (opened is None and current is not None
+                            and (evt.get("isMeta") or compact_summary)):
                         opened = current
                     opened = opened or open_turn()
                     if command is not None:

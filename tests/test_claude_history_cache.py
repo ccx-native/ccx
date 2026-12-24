@@ -134,7 +134,7 @@ def test_sidecar_hashes_private_link_groups(source):
             _boundary(boundary), _summary("child", boundary), *_rows())
     assert check() == [0]
     data = _data(sidecar)
-    assert data["version"] == 3
+    assert data["version"] == 4
     assert len(data["keys"]) == 3  # command, boundary, summary
     raw = sidecar.read_text()
     for value in ("private-command", "private-argument", "private-prompt", boundary):
@@ -252,7 +252,7 @@ def test_corrupt_or_unverifiable_sidecar(source, damage):
         sidecar.write_bytes(b"broken")
     else:
         if damage == "version":
-            data["version"] = 2  # turns counted before anchors paired summaries
+            data["version"] = 3
         elif damage == "scope":
             data["scope"]["session_id"] = B
         elif damage == "offset":

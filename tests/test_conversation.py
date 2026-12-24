@@ -1413,7 +1413,7 @@ def _anchored_compaction(*, anchor="summary", parent="att-2", key="preservedSegm
 def _build_rows(tmp_path, rows):
     path = tmp_path / "rows.jsonl"
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-    return list(all_items(build_claude(path)))
+    return sorted(all_items(build_claude(path)), key=lambda item: item["ordinal"])
 
 
 @pytest.mark.parametrize("parent", ["att-2", "boundary"])
@@ -1451,6 +1451,18 @@ def test_claude_unlinked_compact_summary_keeps_its_text_and_is_marked(tmp_path, 
     assert items[2]["kind"] == "user-text" and items[2]["text"] == text
     assert items[2]["compactSummary"] is True
     assert "compactSummary" not in items[0]
+
+
+def test_claude_unlinked_compact_summary_does_not_split_its_turn(tmp_path):
+    rows = _anchored_compaction()
+    del rows[1]["compactMetadata"]
+    rows.append({"type": "assistant", "uuid": "after", "message": {
+        "id": "m", "content": [{"type": "text", "text": "still the same turn"}]}})
+    path = tmp_path / "rows.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    (turn,) = build_claude(path)["turns"]
+    ordered = sorted(turn["input"] + turn["output"], key=lambda item: item["ordinal"])
+    assert [item["id"] for item in ordered] == ["before", "boundary", "summary", "m"]
 
 
 def test_claude_unlinked_compact_summary_is_preserved_instead_of_dropped(tmp_path):

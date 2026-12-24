@@ -720,6 +720,8 @@ def compact_command_seen_since(
     """
     for evt in _iter_transcript(transcript_path, after_offset=after_offset):
         content = None
+        if evt.get("isCompactSummary"):
+            continue  # it can quote a command
         if evt.get("type") == "system" and evt.get("subtype") == "local_command":
             content = evt.get("content")
         elif evt.get("type") == "user":
@@ -752,6 +754,8 @@ def pending_compact_request(
         if evt.get("type") == "system" and evt.get("subtype") == "compact_boundary":
             pending = None
             continue
+        if evt.get("isCompactSummary"):
+            continue  # it can quote a command
 
         content = None
         if evt.get("type") == "system" and evt.get("subtype") == "local_command":
@@ -2481,6 +2485,8 @@ class _ObservationReducer:
         # Same rules as pending_compact_request.
         if kind == "system" and evt.get("subtype") == "compact_boundary":
             self.pending_compact = None
+            return
+        if evt.get("isCompactSummary"):
             return
         content = None
         if kind == "system" and evt.get("subtype") == "local_command":

@@ -348,6 +348,8 @@ def compute_session_analytics(
         msg = evt.get("message") or {}
         content = msg.get("content") if isinstance(msg, dict) else None
         if etype == "user":
+            if evt.get("isCompactSummary"):
+                continue  # not a prompt
             if _is_pure_tool_result(content):
                 for block in _content_blocks(content):
                     if block.get("type") == "tool_result" and block.get("is_error"):

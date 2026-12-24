@@ -15,7 +15,7 @@ from ccx.ops.conversation_paging import _source_transition_is_append_only
 from ccx.store.store import HISTORY_CHECKPOINT
 from ccx.store.worker_state import public_worker_state
 
-_VERSION = 3
+_VERSION = 4
 _ADVANCE_BYTES = 64 * 1024 * 1024
 _ADVANCE_TURNS = 200
 

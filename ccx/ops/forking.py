@@ -418,17 +418,19 @@ def _claude_point(store, owner, record: dict, deadline: float | None) -> dict:
         if not complete_end or complete_end != before.st_size:
             raise _conflict(record, "source_busy", "source native transcript is incomplete")
         malformed = {}
-        last = None
+        last = settled = None
         sid = record["native"]["sessionId"]
         for row in _rows(pinned, deadline, before_offset=complete_end, stats=malformed):
             if row.get("sessionId") != sid:
                 raise SessionUnavailable("Claude original native transcript has a foreign session")
             last = row
+            if not row.get("isCompactSummary"):
+                settled = row  # a summary doesn't tell whether the turn ended
         if malformed.get("malformedLines"):
             raise SessionUnavailable("Claude history is unreadable; inspect the source worker")
         if last is None:
             raise InvalidRequest("source has no Claude conversation to fork")
-        if _turn_open(last):
+        if _turn_open(settled or last):
             raise _conflict(
                 record, "source_busy",
                 "Source worker has an unfinished turn; wait for it to end or "
