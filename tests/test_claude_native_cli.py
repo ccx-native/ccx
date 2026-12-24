@@ -1277,3 +1277,61 @@ def test_usage_written_just_after_stop_still_reaches_the_settled_turn(
     finally:
         gate.touch()
         _stop_disposable_original(short_root)
+
+
+def test_an_automatic_compact_never_marks_its_running_turn_idle(
+    short_root, tmp_path, monkeypatch,
+):
+    """Claude fires SessionStart after compacting, in the middle of a turn."""
+    repo = Path(__file__).resolve().parent.parent
+    wrapper = tmp_path / "auto-compact-claude"
+    wrapper.write_text(
+        "#!/bin/sh\nexec " + shlex.quote(sys.executable) + " "
+        + shlex.quote(str(repo / "tests" / "fake_claude.py")) + ' "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o700)
+    gate = tmp_path / "finish-turn"
+    env = {**os.environ, "CCX_ROOT": str(short_root),
+           "CLAUDE_CONFIG_DIR": str(tmp_path / "provider-home"),
+           "CCX_CLAUDE_BIN": str(wrapper), "CCX_SPAWN_SCOPE": "0",
+           "CCX_BOOT_TIMEOUT_S": "15", "FAKE_MODE": "",
+           "FAKE_AUTO_COMPACT_GATE": str(gate),
+           "FAKE_LOG": str(tmp_path / "stdin.log"), "PYTHONPATH": str(repo)}
+    for name in ("CCX_SELF_SHORT", "CCX_SELF_WORKER_ID", "CCX_SELF_ENGINE"):
+        env.pop(name, None)
+    monkeypatch.setattr(constants, "CCX_ROOT", short_root)
+
+    def call(*args):
+        return subprocess.run(
+            [sys.executable, "-B", "-m", "ccx", *args], env=env,
+            cwd=str(repo), capture_output=True, text=True, timeout=25)
+
+    def until(check, timeout=15):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if value := check():
+                return value
+            time.sleep(.05)
+        raise AssertionError(store.record(A))
+
+    try:
+        new = ("new", "--engine", "claude", "--cwd", str(tmp_path), "--worker-id", A, "--json")
+        created = call(*new)
+        assert created.returncode in (0, 3), (created.stdout, created.stderr)
+        store = require_ccx_active(short_root)
+        until(lambda: store.record(A)["lifecycle"].get("nativeStartProof"))
+        if store.native_activation(A)["state"] != "confirmed":
+            again = call(*new)
+            assert again.returncode == 0, (again.stdout, again.stderr)
+        sent = call("send", A, "compacts by itself mid-turn", "--no-wait", "--json")
+        assert sent.returncode == 0, (sent.stdout, sent.stderr)
+        until((tmp_path / "compacted").exists)
+        assert store.record(A)["lifecycle"]["state"] == "busy"
+        waited = call("wait", A, "--timeout", "1")
+        assert waited.returncode == 6, (waited.stdout, waited.stderr)
+        gate.touch()
+        until((tmp_path / "typed").exists)
+        until(lambda: store.record(A)["lifecycle"]["state"] == "idle")
+        assert store.record(A)["lastSettledTurn"]["outcome"] == "completed"
+    finally:
+        gate.touch()
+        _stop_disposable_original(short_root)

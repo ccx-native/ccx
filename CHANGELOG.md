@@ -21,6 +21,9 @@ All notable changes to ccx are documented here. The format follows
 
 ### Fixed
 
+- A Claude worker that compacts by itself in the middle of a turn no longer
+  shows as `idle` while it keeps working. Before, a wait could return early
+  and a message could be sent into the running turn.
 - Claude workers whose host died mid-turn now show as failed and can receive a new message.
 - ccx now works with its root on Linux NFS, including Amazon EFS. Some
   store locks failed there with "Bad file descriptor" (codexd could not

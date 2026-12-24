@@ -411,6 +411,27 @@ while True:
                             "content": [{"type": "text", "text": answer}]}})
                     hook("Stop", {"last_assistant_message": answer})
             continue
+        if text.strip() == "compacts by itself mid-turn":
+            hook("UserPromptSubmit", {"prompt": text})
+            native_row({"type": "user", "message": {"content": text}})
+            hook("PreToolUse", {"tool_name": "Read", "tool_use_id": "before-compact"})
+            hook("PostToolUse", {"tool_name": "Read", "tool_use_id": "before-compact"})
+            hook("SessionStart", {"session_id": SESSION_ID, "source": "compact"})
+            native_row({"type": "system", "subtype": "compact_boundary", "uuid": "auto-boundary",
+                        "compactMetadata": {"trigger": "auto"}})
+            gate = Path(os.environ["FAKE_AUTO_COMPACT_GATE"])
+            gate.with_name("compacted").touch()
+            until = time.monotonic() + 20
+            while not gate.exists() and time.monotonic() < until:
+                time.sleep(.04)
+            native_row({"type": "assistant", "message": {"content": [
+                {"type": "text", "text": "done after compacting"}]}})
+            hook("Stop", {"last_assistant_message": "done after compacting"})
+            # Then somebody types /compact in the terminal: no Stop follows it.
+            hook("UserPromptSubmit", {"prompt": "/compact keep the plan"})
+            hook("SessionStart", {"session_id": SESSION_ID, "source": "compact"})
+            gate.with_name("typed").touch()
+            continue
         if text.strip() == "successor UPS during observed idle grace":
             # The original A is an accepted CCX send, not an unrelated fake
             # user turn: preserve the original prompt for receipt attribution.

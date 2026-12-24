@@ -724,6 +724,7 @@ def _run_host(args):
         # While active, the host watches the transcript for compact_boundary or
         # a local-command no-op and returns to IDLE without expecting Stop.
         "compacting": None,
+        "compact_typed": False,  # the latest prompt was a hand-typed /compact
         # Armed when a compact is aborted with its `/compact` text still in the
         # editor: {"unstuck_at": float|None, "cleared_at": float|None}. Drains
         # that residue once the worker is idle, so the next send cannot paste
@@ -2034,10 +2035,17 @@ def _run_host(args):
             state["turn_prompt_ids"].append(pid)
         if event_name == "SessionStart":
             request_refresh()
-            if state.get("compacting") is None:
+            # Claude also fires this when it compacts by itself inside a turn.
+            # That turn goes on, so only its own end may release the worker.
+            # A /compact typed in the terminal is over by now.
+            compacted_mid_turn = (data.get("source") == "compact"
+                                  and state.get("active_turn_ref")
+                                  and not state["compact_typed"])
+            if state.get("compacting") is None and not compacted_mid_turn:
                 set_state(S.IDLE)
         elif event_name == "UserPromptSubmit":
             prompt = (data or {}).get("prompt")
+            state["compact_typed"] = str(prompt or "").lstrip().startswith("/compact")
             # The relay captured this fence inside the hook process before
             # returning control to Claude. Never replace a missing relay fence
             # with a later host-side stat: a busy host loop can observe the file
