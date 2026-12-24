@@ -226,6 +226,8 @@ def _project_item(item: dict, base: dict, cron: dict | None) -> Message | None:
     kind, native_type = item.get("kind"), item.get("nativeType")
     text = item.get("text") if isinstance(item.get("text"), str) else ""
     if kind == "user-text":
+        if item.get("compactSummary"):
+            return Message(**base, role="notify", kind="system", text=strip_compact_wrapper(text))
         if cron is not None:
             return Message(**base, role="notify", kind="cron", text=text)
         if item.get("meta"):

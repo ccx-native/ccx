@@ -47,6 +47,7 @@ _PAGE_IDENTITY_STUB_MAX_ITEMS = 64
 _PROTECTED_ITEM_FIELDS = frozenset({
     "kind", "id", "nativeType", "name", "status", "callId",
     "clientId", "origin", "model", "phase", "unpaired", "delivery",
+    "compactSummary",
 })
 _PROTECTED_SUMMARY_FIELDS = frozenset({"verb", "target", "description"})
 

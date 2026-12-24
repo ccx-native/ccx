@@ -207,6 +207,21 @@ def test_claude_meta_rows_are_not_user_messages(tmp_path):
     assert ("N[system]", "Base directory for t") in tags
 
 
+def test_compact_summary_is_never_a_user_message(tmp_path):
+    boundary = {"type": "system", "subtype": "compact_boundary", "uuid": "b", "timestamp": _ts(1),
+                "compactMetadata": {"preservedSegment": {"anchorUuid": "s"}}}
+    events = [_user("u1", "real prompt", 0), boundary,
+              _user("s", SUMMARY, 1, isCompactSummary=True, parentUuid="attachment")]
+    linked = hist.project(claude_doc(tmp_path, events)).messages()
+    assert [hist.tag(m) for m in linked if m.role != "compact"] == ["U"]
+    assert linked[-1].role == "compact" and linked[-1].out == hist.strip_compact_wrapper(SUMMARY)
+
+    del boundary["compactMetadata"]
+    orphan = hist.project(claude_doc(tmp_path, events)).messages()
+    assert [hist.tag(m) for m in orphan if m.role != "compact"] == ["U", "N[system]"]
+    assert orphan[-1].text == hist.strip_compact_wrapper(SUMMARY)
+
+
 def test_failed_tool_call_carries_command_description_and_error(tmp_path):
     h = hist.project(claude_doc(tmp_path))
     tool = next(m for m in h.messages() if m.role == "tool" and "pytest" in (m.cmd or ""))

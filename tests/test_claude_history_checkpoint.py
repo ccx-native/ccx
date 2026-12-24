@@ -22,6 +22,10 @@ def _summary(uid, parent):
     return _user(uid, "summary", 5, isCompactSummary=True, parentUuid=parent)
 
 
+def _anchor(uid, summary):
+    return {**_boundary(uid), "compactMetadata": {"preservedSegment": {"anchorUuid": summary}}}
+
+
 def _wrapped(uid, args="one"):
     return _user(uid, f"<command-name>/test</command-name><command-args>{args}</command-args>",
                  6, promptId="p")
@@ -184,8 +188,21 @@ def test_exact_link_groups_and_prefix_keys(tmp_path):
         ("boundary", "d"), ("summary", "d"), ("plain", "p", "/test", "one"),
         ("summary", "later"), ("boundary", "later"),
         ("boundary", "twice"), ("summary", "twice"),
+        *(("summary-id", uid) for uid in ("s", "orphan", "s1", "s2", "reverse", "s3")),
     }
     assert not {"duplicate", "s", "reverse"} & {s.uuid for s in starts}
+
+
+def test_an_anchor_group_blocks_the_cut_between_its_rows(tmp_path):
+    path = tmp_path / "session.jsonl"
+    path.write_bytes(_lines([
+        _user("first", "start", 0), _anchor("b", "s"), _user("between", "turn", 1),
+        _summary("s", "att-1"), _user("free", "next", 2), _summary("r", "att-2"),
+        _user("reverse", "turn", 3), _anchor("c", "r"), _user("last", "end", 4),
+    ]))
+    starts = _all_cuts(path)
+    assert [s.uuid for s in starts if s.safe] == ["first", "free", "last"]
+    assert not {"s", "r"} & {s.uuid for s in starts}
 
 
 def test_default_window_with_prefix_compaction_and_idle_gap(tmp_path):
@@ -282,6 +299,9 @@ def test_replay_during_growth(tmp_path):
     ([_summary("s", "c")], _boundary("c")),
     ([_boundary("c"), _summary("s", "c")], _summary("again", "c")),
     ([_boundary("c"), _summary("s", "c")], _boundary("c")),
+    ([_anchor("c", "s")], _summary("s", "attachment")),
+    ([_summary("s", "attachment")], _anchor("c", "s")),
+    ([_anchor("c", "s"), _summary("s", "attachment")], _anchor("again", "s")),
     ([_user("plain", "/test one", 1, promptId="p")], _wrapped("wrapper")),
 ])
 def test_growth_can_invalidate_a_previously_safe_cut(tmp_path, prefix, appended):

@@ -102,6 +102,58 @@ def test_native_source_counts_cursor_walk_compaction_tool_join_and_complete_eof(
     assert not (constants.CCX_ROOT / "sessions").exists()
 
 
+def _walk(worker, target):
+    client, cursor, records = WorkerClient(), None, []
+    for _ in range(40):
+        page = client.conversation_page(worker, cursor=cursor, source_record_target=target)
+        records = page["records"] + records
+        cursor = page["older_cursor"]
+        if cursor is None:
+            return records
+    raise AssertionError("cursor must progress to the earliest native source")
+
+
+@pytest.mark.parametrize("target", [1, 2, 3, 40])
+def test_anchored_summary_joins_its_boundary_on_every_page_cut(original_sources, target):
+    store, _cwd = original_sources
+    _append(Path(store.record(A)["transcript"]),
+            _entry("user", "start", uuid="u0"), _entry("assistant", "one", uuid="a0"),
+            {"type": "system", "subtype": "compact_boundary", "uuid": "compact",
+             "parentUuid": None, "content": "Conversation compacted",
+             "compactMetadata": {"preservedSegment": {"anchorUuid": "summary"}}},
+            {"type": "attachment", "uuid": "att", "parentUuid": "compact",
+             "attachment": {"type": "environment"}},
+            {"type": "user", "uuid": "summary", "parentUuid": "att", "isCompactSummary": True,
+             "message": {"role": "user", "content": "the summary"}},
+            _entry("assistant", "two", uuid="a1"), _entry("user", "next", uuid="u1"),
+            _entry("assistant", "three", uuid="a2"))
+    records = _walk(A, target)
+    assert [r["source_record_id"] for r in records] == ["u0", "a0", "compact", "a1", "u1", "a2"]
+    assert records[2]["items"][0]["data"]["summary"] == "the summary"
+
+
+def test_a_page_that_holds_only_the_summary_marks_it(original_sources):
+    """A prompt between the two rows can put them in separate page windows."""
+    store, _cwd = original_sources
+    _append(Path(store.record(A)["transcript"]),
+            _entry("user", "start", uuid="u0"),
+            {"type": "system", "subtype": "compact_boundary", "uuid": "compact",
+             "compactMetadata": {"preservedSegment": {"anchorUuid": "summary"}}},
+            *(_entry("user", f"p{i}", uuid=f"p{i}") for i in range(4)),
+            {"type": "user", "uuid": "summary", "parentUuid": "att", "isCompactSummary": True,
+             "message": {"role": "user", "content": "the summary"}})
+    whole = WorkerClient().conversation_page(A)
+    assert "summary" not in _ids(whole)
+    newest = WorkerClient().conversation_page(A, source_record_target=1)
+    assert _ids(newest) == ["summary"]
+    assert newest["records"][0]["items"][0]["compactSummary"] is True
+
+
+def test_the_compact_summary_mark_survives_a_minimal_item():
+    item = {"kind": "user-text", "id": "s", "text": "x" * 5000, "compactSummary": True}
+    assert P._public_item(item, item_budget=100)["compactSummary"] is True
+
+
 def test_cursor_original_scope_typed_refusals_and_same_fd_mutation(original_codex, monkeypatch):
     store, cwd, _codex_worker, _thread_id = original_codex
     native_a = Path(store.record(A)["transcript"])

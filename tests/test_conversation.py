@@ -1394,6 +1394,65 @@ def test_claude_observed_compaction_shape_pairs_summary_by_parent_identity():
     assert visible_compact_inputs[0]["id"] == "compact-prompt"
 
 
+def _anchored_compaction(*, anchor="summary", parent="att-2", key="preservedSegment"):
+    """Some automatic compactions: attachments sit between boundary and summary."""
+    return [
+        {"type": "user", "uuid": "before", "message": {"role": "user", "content": "work"}},
+        {"type": "system", "subtype": "compact_boundary", "uuid": "boundary",
+         "parentUuid": None, "content": "Conversation compacted",
+         "compactMetadata": {"trigger": "auto", "preTokens": 10, key: {"anchorUuid": anchor}}},
+        {"type": "attachment", "uuid": "att-1", "parentUuid": "boundary",
+         "attachment": {"type": "environment"}},
+        {"type": "attachment", "uuid": "att-2", "parentUuid": "att-1",
+         "attachment": {"type": "date"}},
+        {"type": "user", "uuid": "summary", "parentUuid": parent, "isCompactSummary": True,
+         "message": {"role": "user", "content": "THE SUMMARY"}},
+    ]
+
+
+def _build_rows(tmp_path, rows):
+    path = tmp_path / "rows.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return list(all_items(build_claude(path)))
+
+
+@pytest.mark.parametrize("parent", ["att-2", "boundary"])
+@pytest.mark.parametrize("key", ["preservedSegment", "preservedMessages"])
+def test_claude_boundary_anchor_names_its_summary(tmp_path, key, parent):
+    items = _build_rows(tmp_path, _anchored_compaction(key=key, parent=parent))
+    assert [item["id"] for item in items] == ["before", "boundary"]
+    assert items[1]["data"]["summary"] == "THE SUMMARY"
+
+
+def test_claude_conflicting_compact_links_are_not_guessed(tmp_path):
+    rows = _anchored_compaction()
+    other = {**rows[-1], "uuid": "other", "parentUuid": "boundary"}
+    items = _build_rows(tmp_path, [*rows, other])  # one boundary, two summaries
+    assert "summary" not in items[1]["data"]
+    assert [i["id"] for i in items if i.get("compactSummary")] == ["summary", "other"]
+
+    twin = {**rows[1], "uuid": "twin"}
+    items = _build_rows(tmp_path, [*rows, twin])  # two boundaries, one summary
+    assert not any("summary" in (i.get("data") or {}) for i in items)
+    assert [i["id"] for i in items if i.get("compactSummary")] == ["summary"]
+
+
+@pytest.mark.parametrize("metadata", [
+    None, "x", {"preservedSegment": "x"}, {"preservedSegment": {"anchorUuid": 3}},
+    {"preservedSegment": {"anchorUuid": "boundary"}},
+])
+def test_claude_unlinked_compact_summary_keeps_its_text_and_is_marked(tmp_path, metadata):
+    rows = _anchored_compaction()
+    rows[1]["compactMetadata"] = metadata if isinstance(metadata, dict) else {}
+    text = "Ran <command-name>/x</command-name> earlier"
+    rows[-1]["message"]["content"] = text
+    items = _build_rows(tmp_path, rows)
+    assert "summary" not in items[1]["data"]
+    assert items[2]["kind"] == "user-text" and items[2]["text"] == text
+    assert items[2]["compactSummary"] is True
+    assert "compactSummary" not in items[0]
+
+
 def test_claude_unlinked_compact_summary_is_preserved_instead_of_dropped(tmp_path):
     path = tmp_path / "unlinked-compact-summary.jsonl"
     path.write_text(json.dumps({

@@ -134,8 +134,8 @@ def test_sidecar_hashes_private_link_groups(source):
             _boundary(boundary), _summary("child", boundary), *_rows())
     assert check() == [0]
     data = _data(sidecar)
-    assert data["version"] == 2
-    assert len(data["keys"]) == 2
+    assert data["version"] == 3
+    assert len(data["keys"]) == 3  # command, boundary, summary
     raw = sidecar.read_text()
     for value in ("private-command", "private-argument", "private-prompt", boundary):
         assert value not in raw
@@ -161,7 +161,7 @@ def test_advance_after_200_turns_merges_prefix(source):
     assert new["prefix_max_ms"] == saved["prefix_max_ms"]
     assert set(new["keys"]) == {
         cache._checksum(("p", "/test", "one")), cache._checksum(("first",)),
-        cache._checksum(("second",))}
+        cache._checksum(("second",)), cache._checksum(("child",))}
     assert check() == [new["offset"]]
     _append(path, _wrapped("crossing"))
     assert check() == [new["offset"], 0]
@@ -252,7 +252,7 @@ def test_corrupt_or_unverifiable_sidecar(source, damage):
         sidecar.write_bytes(b"broken")
     else:
         if damage == "version":
-            data["version"] = 1
+            data["version"] = 2  # turns counted before anchors paired summaries
         elif damage == "scope":
             data["scope"]["session_id"] = B
         elif damage == "offset":

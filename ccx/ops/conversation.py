@@ -527,7 +527,8 @@ class _ClaudeTurnStart:
 
 
 def _link_group(key: _ClaudeLink) -> tuple:
-    # Boundaries and summaries share an identity, as do plain and wrapped commands.
+    # Boundaries and summaries share an identity (either one's uuid), as do plain
+    # and wrapped commands.
     return key[1:]
 
 
@@ -610,6 +611,15 @@ def _claude_fingerprint(evt: dict) -> str:
     ).encode("utf-8")).hexdigest()
 
 
+def _compact_anchors(evt: dict) -> set[str]:
+    """The summary uuids a compact boundary names, normally just one."""
+    meta = evt.get("compactMetadata")
+    segments = [meta.get(key) for key in ("preservedSegment", "preservedMessages")
+                ] if isinstance(meta, dict) else []
+    anchors = [s.get("anchorUuid") for s in segments if isinstance(s, dict)]
+    return {anchor for anchor in anchors if isinstance(anchor, str) and anchor}
+
+
 def _claude_structural_links(
     events: list[dict],
     link_rows: list[tuple[int, _ClaudeLink]] | None = None,
@@ -618,11 +628,13 @@ def _claude_structural_links(
 
     Returns ``(summary_by_boundary_index, consumed_summary_indexes,
     duplicate_local_command_indexes)``. No timestamp, adjacency, or prose
-    heuristics participate. Ambiguous/unlinked compact summaries remain
+    heuristics participate. A summary belongs to the boundary that is its parent
+    or that names it as anchor: after some automatic compactions its parent is
+    an attachment row instead. Ambiguous/unlinked compact summaries remain
     unconsumed so the ordinary normalization path preserves their text.
     """
-    boundaries: dict[str, list[int]] = {}
-    summaries: dict[str, list[tuple[int, str]]] = {}
+    boundaries: dict[str, set[int]] = {}  # by own uuid and by the summary they name
+    summaries: list[tuple[int, str, list[str]]] = []
     seen_plain_commands: dict[str, set[tuple[str, str | None]]] = {}
     duplicate_commands: set[int] = set()
 
@@ -631,10 +643,13 @@ def _claude_structural_links(
             continue
         if evt.get("type") == "system" and evt.get("subtype") == "compact_boundary":
             boundary_id = evt.get("uuid")
+            keys = [("anchor", anchor) for anchor in sorted(_compact_anchors(evt))]
             if isinstance(boundary_id, str) and boundary_id:
-                boundaries.setdefault(boundary_id, []).append(index)
+                keys.append(("boundary", boundary_id))
+            for key in keys:
+                boundaries.setdefault(key[1], set()).add(index)
                 if link_rows is not None:
-                    link_rows.append((index, ("boundary", boundary_id)))
+                    link_rows.append((index, key))
             continue
 
         if evt.get("type") != "user" or evt.get("isMeta"):
@@ -642,16 +657,13 @@ def _claude_structural_links(
         message = evt.get("message") if isinstance(evt.get("message"), dict) else {}
         content = message.get("content")
         if evt.get("isCompactSummary"):
-            parent = evt.get("parentUuid")
-            if (
-                isinstance(parent, str)
-                and parent
-                and isinstance(content, str)
-                and content.strip()
-            ):
-                summaries.setdefault(parent, []).append((index, content))
+            if isinstance(content, str) and content.strip():
+                keys = [(kind, value) for kind, value in (
+                    ("summary", evt.get("parentUuid")), ("summary-id", evt.get("uuid")),
+                ) if isinstance(value, str) and value]
+                summaries.append((index, content, [value for _, value in keys]))
                 if link_rows is not None:
-                    link_rows.append((index, ("summary", parent)))
+                    link_rows.extend((index, key) for key in keys)
             continue
 
         if not isinstance(content, str):
@@ -674,13 +686,19 @@ def _claude_structural_links(
 
     summary_by_boundary_index: dict[int, str] = {}
     consumed_summary_indexes: set[int] = set()
-    for boundary_id, summary_rows in summaries.items():
-        boundary_rows = boundaries.get(boundary_id) or []
-        if len(boundary_rows) != 1 or len(summary_rows) != 1:
-            continue
-        summary_index, summary_text = summary_rows[0]
-        summary_by_boundary_index[boundary_rows[0]] = summary_text
-        consumed_summary_indexes.add(summary_index)
+    claims: dict[int, list[tuple[int, str]]] = {}
+    contested: set[int] = set()
+    for index, text, ids in summaries:
+        linked = set().union(*(boundaries.get(value, ()) for value in ids))
+        for boundary_index in linked:
+            claims.setdefault(boundary_index, []).append((index, text))
+        if len(linked) > 1:
+            contested.add(index)
+    for boundary_index, claimants in claims.items():
+        summary_index, summary_text = claimants[0]
+        if len(claimants) == 1 and summary_index not in contested:
+            summary_by_boundary_index[boundary_index] = summary_text
+            consumed_summary_indexes.add(summary_index)
 
     return summary_by_boundary_index, consumed_summary_indexes, duplicate_commands
 
@@ -905,7 +923,9 @@ def _normalize_claude_events(
                 btype = block.get("type")
                 if btype == "text":
                     text = block.get("text") or ""
-                    command = _command_from_text(text)
+                    # A summary can quote a command; it is never one itself.
+                    compact_summary = bool(evt.get("isCompactSummary"))
+                    command = None if compact_summary else _command_from_text(text)
                     if command is None and not text.strip():
                         continue
                     # A hidden meta row (e.g. Claude's image-source note)
@@ -925,6 +945,8 @@ def _normalize_claude_events(
                             # Claude Code's own injected rows (command caveats,
                             # skill bodies, peer and scheduled prompts).
                             **({"meta": True} if evt.get("isMeta") else {}),
+                            # A summary no boundary could claim: not the user's words.
+                            **({"compactSummary": True} if compact_summary else {}),
                         ))
                     stamp(opened, ts)
                 elif btype == "tool_result":
