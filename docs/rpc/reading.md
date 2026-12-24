@@ -45,6 +45,18 @@ Both reads accept `max_tool_result_bytes` to bound tool output; defaults are
 16384 for conversation pages and 65536 for transcripts. Inspect `completeness`
 and record truncations instead of assuming each tool result is complete.
 
+### Compactions
+
+A compaction is a `system-text` item with `nativeType: "compact_boundary"`
+(Claude) or `"contextCompaction"` (Codex). On Claude, its `data` can include
+`summary`, `preTokens`, `postTokens` and `trigger`: `auto` when Claude
+compacted by itself, `manual` for `/compact`, including one requested through
+ccx. If `trigger` is missing or null, as on Codex, the cause is unknown.
+
+If ccx can't tell which compaction a Claude summary belongs to, the summary is
+a `system-text` item with `nativeType: "compact_summary"` and its text in
+`text`. It isn't another compaction.
+
 ## Events
 
 `worker.events` returns `events`, `next_cursor`, `has_more`, `gap`, `timed_out`
@@ -73,6 +85,11 @@ may be replayed. Make event processing tolerant of duplicates.
 `runtime` is `live`, `gone` or `unknown` (always `unknown` on macOS). An empty
 page or unknown runtime does not prove the worker has stopped. Events can
 trigger a fresh `worker.wait` or `turn.reconcile`; they do not replace those results.
+
+On `compact.started` and `compact.ended`, `operation_id` identifies a compaction
+requested through ccx (Antigravity sets it only on the start event). Codex also
+sends these events for other compactions, with `operation_id: null`. Claude
+doesn't: find those in the [conversation](#compactions).
 
 For `background.changed`, `context.changed` and `message.completed` fields and
 how to start a live view with `worker.inspect`, see

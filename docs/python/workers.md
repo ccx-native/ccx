@@ -125,7 +125,8 @@ results.
   own transcript next to it unless `include_native=False`.
 
 `max_tool_result_bytes` cuts long tool outputs. `completeness` says if anything
-was cut or couldn't be read.
+was cut or couldn't be read. To recognize a compaction and what caused it, see
+[Compactions](../rpc/reading.md#compactions).
 
 ### `events(worker, ...)` and `follow(worker, ...)`
 
@@ -157,7 +158,7 @@ Every event has `kind`, `type` (the engine's own name), `ts`, `cursor`, and
 | `tool.started` | `tool`, `tool_use_id`, `input_preview` |
 | `tool.finished` | `tool`, `tool_use_id`, `ok`, `duration_ms`, `result_preview` |
 | `input.requested` / `input.resolved` | `request`, `request_id`, Codex `decision` |
-| `compact.started` / `compact.ended` | `outcome` on the end event |
+| `compact.started` / `compact.ended` | `outcome` on the end event; `operation_id` if [requested through ccx](../rpc/reading.md#events). Claude sends these events only for those |
 | `delivery.changed` | Codex: `delivery_id`, `status`; a cue to check that delivery again |
 | `background.changed` | `transition`, `item`, `summary` |
 | `context.changed` | `context` |
